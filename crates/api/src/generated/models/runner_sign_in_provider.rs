@@ -19,12 +19,15 @@ use serde::{Deserialize, Serialize};
 pub enum RunnerSignInProvider {
     #[serde(rename = "claude_code")]
     ClaudeCode,
+    #[serde(rename = "codex")]
+    Codex,
 }
 
 impl std::fmt::Display for RunnerSignInProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Self::ClaudeCode => write!(f, "claude_code"),
+            Self::Codex => write!(f, "codex"),
         }
     }
 }

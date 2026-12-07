@@ -1,17 +1,14 @@
 //! `useful account credential`: what Useful Machinery may do as the member at other providers, a
-//! grant of either kind over the grants resource, and the member's token of a token service or
+//! grant over the grants resource, and the member's token of a token service or
 //! stored secret, which a leaf reaches through `integration_token`. The resources admit only active humans, so
 //! every leaf takes a human session only.
 
 mod accounts;
-pub(in crate::cli) mod binding;
 pub(in crate::cli) mod browser;
-pub(super) mod codex_login;
 pub(in crate::cli) mod confirmation;
 pub(in crate::cli) mod consent;
 mod create;
 mod list;
-pub(super) mod material;
 mod organization;
 pub(in crate::cli) mod output;
 mod program;
@@ -36,13 +33,11 @@ use useful_api::{
     CredentialOwner, GrantApi, GrantFailure, IntegrationToken, IntegrationTokenKind,
     IntegrationTokenName, IntegrationTokenOwner, MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi,
     MemberGrantFailure, MemberGrantKind, MemberGrantProvider, MemberGrantState, RunnerSignIn,
-    ServedGrantProvider, ServedTokenService,
+    RunnerSignInProvider, ServedGrantProvider, ServedTokenService,
 };
 use useful_human_auth::Deployment;
 
 use confirmation::Stated;
-
-pub(in crate::cli) use create::host_supplies;
 
 pub(super) const ABOUT: &str = "Manage what Useful Machinery may do as you at other providers";
 
@@ -165,9 +160,8 @@ const GRANT_HELP: &str = "Provider you hold one credential of, a credential's ID
 // As the `useful runner` commands word a runner they take by ID or name.
 pub(in crate::cli) const RUNNER_HELP: &str = "Runner ID or exact name";
 
-/// A grant as a command names it: its ID, `pgr_` for an OAuth grant and `agl_` for a native
-/// one, or the wire name of a provider the member holds one grant of, which is any provider
-/// id or `claude_code`.
+/// A grant as a command names it: its `pgr_` ID or the wire name of a provider. An `rsi_` ID or the name of either coding agent
+/// selects a runner sign-in.
 #[derive(Clone, Debug)]
 enum GrantArg {
     Id(String),
@@ -177,12 +171,18 @@ enum GrantArg {
 }
 
 impl GrantArg {
-    fn claude_code(&self) -> bool {
-        matches!(self, Self::Provider(provider) if provider == CLAUDE_CODE)
+    fn agent(&self) -> Option<RunnerSignInProvider> {
+        match self {
+            Self::Provider(provider) if provider == CLAUDE_CODE => {
+                Some(RunnerSignInProvider::ClaudeCode)
+            }
+            Self::Provider(provider) if provider == CODEX => Some(RunnerSignInProvider::Codex),
+            _ => None,
+        }
     }
 
     fn runner_sign_in(&self) -> bool {
-        self.claude_code() || matches!(self, Self::RunnerSignIn(_))
+        self.agent().is_some() || matches!(self, Self::RunnerSignIn(_))
     }
 
     /// The token service the name can name: a provider name that is no built-in provider's,
@@ -193,24 +193,10 @@ impl GrantArg {
             Self::Id(_) | Self::Provider(_) | Self::Secret(_) | Self::RunnerSignIn(_) => None,
         }
     }
-
-    /// Whether the grant named is a native one, as its name alone tells: an `agl_` ID, or a
-    /// coding agent's provider.
-    fn native(&self) -> bool {
-        match self {
-            Self::Id(id) => id.starts_with("agl_"),
-            Self::Secret(_) | Self::RunnerSignIn(_) => false,
-            Self::Provider(provider) => {
-                MemberGrantProvider::from_wire(provider).is_some_and(|provider| {
-                    provider.kind() == MemberGrantKind::ProviderCredentialKindNative
-                })
-            }
-        }
-    }
 }
 
-/// The argument a leaf looks up, with a named organization only for a provider name other
-/// than Claude Code's, whose sign-ins belong to runners.
+/// The argument a leaf looks up, with a named organization for provider names that select
+/// grants and tokens.
 struct CredentialSelection<'a> {
     name: &'a GrantArg,
     organization: Option<String>,
@@ -218,7 +204,7 @@ struct CredentialSelection<'a> {
 
 impl<'a> CredentialSelection<'a> {
     fn new(name: &'a GrantArg, org: &OrgArgs) -> Result<Self, CommandFailure> {
-        let organization = if matches!(name, GrantArg::Provider(_)) && !name.claude_code() {
+        let organization = if matches!(name, GrantArg::Provider(_)) && name.agent().is_none() {
             org.named_in_process()?.map(|named| named.organization)
         } else {
             None
@@ -234,16 +220,14 @@ fn parse_grant(value: &str) -> Result<GrantArg, String> {
     if useful_support::valid_typed_id(value, "rsi_") {
         return Ok(GrantArg::RunnerSignIn(value.to_owned()));
     }
-    if useful_support::valid_typed_id(value, "pgr_")
-        || useful_support::valid_typed_id(value, "agl_")
-    {
+    if useful_support::valid_typed_id(value, "pgr_") {
         return Ok(GrantArg::Id(value.to_owned()));
     }
     if useful_api::valid_provider_id(value) || value == CLAUDE_CODE {
         return Ok(GrantArg::Provider(value.to_owned()));
     }
     Err(
-        "credential must be an exact pgr_, agl_, itk_ or rsi_ identifier, as useful account credential list prints it, or a \
+        "credential must be an exact pgr_, itk_ or rsi_ identifier, as useful account credential list prints it, or a \
          provider name: claude_code, or a lowercase letter followed by at most 62 lowercase \
          letters, digits, dots and hyphens, such as github"
             .to_owned(),
@@ -258,9 +242,9 @@ fn selected(grant: Option<GrantArg>, secret: Option<String>) -> Option<GrantArg>
 }
 
 fn check_sign_in_runner(name: &GrantArg, runner: Option<&str>) -> Result<(), CommandFailure> {
-    if runner.is_some() && !name.claude_code() {
+    if runner.is_some() && name.agent().is_none() {
         return Err(CommandFailure::with_exit_code(
-            anyhow::anyhow!("--runner applies only when the credential is named as claude_code"),
+            anyhow::anyhow!("--runner applies only with the credential name claude_code or codex"),
             ExitCode::UsageError,
         ));
     }
@@ -278,6 +262,7 @@ fn read_sign_in<F: super::super::JsonOutputKind>(
     runner: Option<&str>,
     family: output::Family,
 ) -> anyhow::Result<Result<RunnerSignIn, ExitCode>> {
+    let agent = target.agent();
     let read = with_api(deployment, options, |api| {
         if let GrantArg::RunnerSignIn(id) = target {
             return api.get_runner_sign_in(id).map(|sign_in| vec![sign_in]);
@@ -285,13 +270,14 @@ fn read_sign_in<F: super::super::JsonOutputKind>(
         let mut sign_ins: Vec<_> = sign_in::every_sign_in(api)?
             .into_iter()
             .filter(|sign_in| {
-                runner.is_none_or(|runner| {
-                    if useful_support::valid_typed_id(runner, "rnr_") {
-                        sign_in.runner_id == runner
-                    } else {
-                        sign_in.runner_name == runner
-                    }
-                })
+                agent == Some(sign_in.provider)
+                    && runner.is_none_or(|runner| {
+                        if useful_support::valid_typed_id(runner, "rnr_") {
+                            sign_in.runner_id == runner
+                        } else {
+                            sign_in.runner_name == runner
+                        }
+                    })
             })
             .collect();
         if sign_ins.iter().any(|sign_in| sign_in.ended_at.is_none()) {
@@ -300,21 +286,15 @@ fn read_sign_in<F: super::super::JsonOutputKind>(
         Ok(sign_ins)
     })?;
     let api_url = deployment.fingerprint().api_url();
-    Ok(match read {
-        Ok(mut candidates) if candidates.len() == 1 => Ok(candidates.remove(0)),
-        Ok(candidates) if !candidates.is_empty() => Err(output::write_ambiguous_sign_ins(
-            api_url,
-            &candidates,
-            family,
-            options.json,
-        )?),
-        Ok(_) | Err(MemberGrantFailure::GrantNotFound) => Err(output::write_missing_sign_in(
-            api_url,
-            runner,
-            family,
-            options.json,
-        )?),
-        Err(failure) => {
+    Ok(match (read, agent) {
+        (Ok(mut candidates), _) if candidates.len() == 1 => Ok(candidates.remove(0)),
+        (Ok(candidates), Some(agent)) if !candidates.is_empty() => Err(
+            output::write_ambiguous_sign_ins(api_url, agent, &candidates, family, options.json)?,
+        ),
+        (Ok(_), _) | (Err(MemberGrantFailure::GrantNotFound), _) => Err(
+            output::write_missing_sign_in(api_url, agent, runner, family, options.json)?,
+        ),
+        (Err(failure), _) => {
             Err(family.write(api_url, &output::report(api_url, &failure), options.json)?)
         }
     })
@@ -338,7 +318,7 @@ fn resolve(
 ) -> Result<Resolved, MemberGrantFailure> {
     let provider = match grant {
         GrantArg::Id(id) => return api.get(id).map(|grant| Resolved::Grant(Box::new(grant))),
-        GrantArg::Provider(provider) if !grant.claude_code() => provider.as_str(),
+        GrantArg::Provider(provider) if grant.agent().is_none() => provider.as_str(),
         GrantArg::Provider(_) => return Err(MemberGrantFailure::GrantNotFound),
         GrantArg::Secret(_) | GrantArg::RunnerSignIn(_) => {
             return Err(MemberGrantFailure::GrantNotFound);
@@ -350,31 +330,17 @@ fn resolve(
         .collect();
     if let Some(named) = organization.filter(|_| !held.is_empty()) {
         let organization = organization::named(api, named)?;
-        let id = Some(organization.id.as_str());
-        let row = if held
-            .iter()
-            .any(|grant| grant.kind == MemberGrantKind::ProviderCredentialKindOAuth)
-        {
-            let served = api.served_integrations()?;
-            let replaces = served
-                .as_ref()
-                .is_some_and(|served| serves_row(&served.providers, provider, &organization.id));
-            *token_services = Some(
-                served
-                    .map(|served| served.token_services)
-                    .unwrap_or_default(),
-            );
-            replaces.then_some(organization.id.as_str())
-        } else {
-            None
-        };
-        held.retain(|grant| {
-            let expected = match grant.kind {
-                MemberGrantKind::ProviderCredentialKindOAuth => row,
-                MemberGrantKind::ProviderCredentialKindNative => id,
-            };
-            grant.organization_id.as_deref() == expected
-        });
+        let served = api.served_integrations()?;
+        let replaces = served
+            .as_ref()
+            .is_some_and(|served| serves_row(&served.providers, provider, &organization.id));
+        *token_services = Some(
+            served
+                .map(|served| served.token_services)
+                .unwrap_or_default(),
+        );
+        let row = replaces.then_some(organization.id.as_str());
+        held.retain(|grant| grant.organization_id.as_deref() == row);
     }
     match held.len() {
         0 => Err(MemberGrantFailure::GrantNotFound),
@@ -402,14 +368,13 @@ pub(in crate::cli) struct HeldCredentials {
     pub(in crate::cli) github_organization: Option<context::Organization>,
 }
 
-/// The member's unrevoked grants and, when requested, their sign-ins. Read native and
-/// organization-managed GitHub grants in the organization in effect, and any Codex login
-/// on the selected runner. Read the GitHub provider rows only when the workflow calls for it.
+/// The member's unrevoked grants and, when requested, their sign-ins. Read organization-managed
+/// GitHub grants in the organization in effect. Read the GitHub provider
+/// rows only when the workflow calls for it.
 pub(in crate::cli) fn held(
     deployment: &Deployment,
     policy: useful_api::HttpTransportPolicy,
     organization: Option<&str>,
-    runner: Option<&str>,
     read_sign_ins: bool,
     needs_github: bool,
 ) -> anyhow::Result<Result<HeldCredentials, MemberGrantFailure>> {
@@ -420,22 +385,12 @@ pub(in crate::cli) fn held(
         let grants = every_grant(api)?
             .into_iter()
             .filter(unrevoked)
-            .filter(|grant| match grant.kind {
-                MemberGrantKind::ProviderCredentialKindNative
-                    if grant.provider == CODEX
-                        && runner
-                            .is_some_and(|runner| grant.runner_id.as_deref() == Some(runner)) =>
-                {
-                    true
-                }
-                MemberGrantKind::ProviderCredentialKindOAuth
-                    if grant.provider.as_str() != "github" || grant.organization_id.is_none() =>
-                {
-                    true
-                }
-                _ => organization.as_ref().is_none_or(|organization| {
-                    grant.organization_id.as_deref() == Some(organization.id.as_str())
-                }),
+            .filter(|grant| {
+                grant.provider != "github"
+                    || grant.organization_id.is_none()
+                    || organization.as_ref().is_none_or(|organization| {
+                        grant.organization_id.as_deref() == Some(organization.id.as_str())
+                    })
             })
             .collect();
         let sign_ins = if read_sign_ins {
@@ -461,7 +416,7 @@ fn unrevoked(grant: &MemberGrant) -> bool {
     grant.state != MemberGrantState::CredentialStateRevoked
 }
 
-/// Every grant of the member, of both kinds, OAuth grants first.
+/// Every OAuth grant of the member, keeping the order Cloud sends.
 fn every_grant(api: &MemberGrantApi) -> Result<Vec<MemberGrant>, MemberGrantFailure> {
     let invalid = MemberGrantFailure::InvalidResponse {
         credential_rejected: false,
@@ -524,7 +479,7 @@ pub(in crate::cli) fn replayed<T>(
     }
 }
 
-/// What a mutating leaf acts on: a grant of either kind, or the member's token of a token
+/// What a mutating leaf acts on: an OAuth grant, or the member's token of a token
 /// service or secret.
 pub(in crate::cli) enum Subject {
     Grant(Box<MemberGrant>),

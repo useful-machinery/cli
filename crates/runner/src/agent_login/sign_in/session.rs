@@ -1,15 +1,18 @@
-//! In-memory state of one login process. The key and code never leave its task.
+//! In-memory state of one login process. The private key and opened submission code
+//! stay in its task.
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use opentelemetry::KeyValue;
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use super::directories::{SignInDirectories, StagingDirectory};
 use super::program::{LoginCause, LoginFailure, LoginStage, LoginStatus, SignInProgram};
-use super::wire::{FailureReason, OpenSession, SessionProgress, SessionReport, SessionState};
+use super::wire::{
+    FailureReason, Method, OpenSession, Provider, SessionProgress, SessionReport, SessionState,
+};
 use crate::telemetry::{Outcome, Recorder, attribute};
 
 /// The record a login writes when it fails for a cause its closed reason does not say.
@@ -20,6 +23,10 @@ enum Progress {
     #[default]
     Starting,
     Awaiting(SessionProgress),
+    AwaitingBrowserPrompt {
+        report: SessionProgress,
+        completed: Option<LoginStatus>,
+    },
     Completed(LoginStatus),
     Failed(FailureReason),
 }
@@ -32,6 +39,7 @@ pub(super) struct CompletedSession {
 /// The in-flight session's handle and its report at the time of an exchange.
 pub(super) struct SessionDriver {
     pub(super) sign_in_id: String,
+    pub(super) provider: Provider,
     pub(super) prior_generation: Option<u64>,
     progress: Arc<Mutex<Progress>>,
     code: Option<oneshot::Sender<Vec<u8>>>,
@@ -53,9 +61,11 @@ impl SessionDriver {
         session: &OpenSession,
         prior_generation: Option<u64>,
         recorder: &Arc<Recorder>,
+        browser_permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
         let mut driver = Self {
             sign_in_id: session.sign_in_id.clone(),
+            provider: session.provider,
             prior_generation,
             progress: Arc::default(),
             code: None,
@@ -63,7 +73,7 @@ impl SessionDriver {
             stop: None,
         };
         let program = match program {
-            // The earlier process's key and stdin are both gone.
+            // The earlier login process is gone.
             _ if !matches!(session.state, SessionState::Starting) => {
                 return driver.failed(FailureReason::SignInIncomplete);
             }
@@ -83,39 +93,78 @@ impl SessionDriver {
             }
         };
         let directory = stage.directory();
+        if let Err(failure) = program.prepare_home(&directory) {
+            record_failure(recorder, failure);
+            return driver.failed(failure.reason);
+        }
         let progress = Arc::clone(&driver.progress);
         let recorder = Arc::clone(recorder);
         let id = session.id.clone();
         let (method, sso) = (session.method, session.sso);
         let (send, receive) = oneshot::channel();
         let (stop, mut stopped) = oneshot::channel::<StagingDirectory>();
-        driver.code = Some(send);
+        if !matches!(method, Method::DeviceCode) {
+            driver.code = Some(send);
+        }
         driver.stage = Some(stage);
         driver.stop = Some(stop);
         runtime.spawn(async move {
-            let awaiting = Arc::clone(&progress);
-            let login = program.login(&directory, method, sso, &id, receive, move |report| {
-                *awaiting.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Progress::Awaiting(report);
-            });
-            // Either arm drops the login, which stops its program.
-            let handed = tokio::select! {
-                biased;
-                handed = &mut stopped => handed.ok(),
-                result = login => {
-                    let result = result.map_err(|failure| {
-                        record_failure(&recorder, failure);
-                        failure.reason
-                    });
-                    *progress.lock().unwrap_or_else(PoisonError::into_inner) = match result {
-                        Ok(status) => Progress::Completed(status),
-                        Err(reason) => Progress::Failed(reason),
+            let awaiting = |report| {
+                *progress.lock().unwrap_or_else(PoisonError::into_inner) =
+                    if matches!(method, Method::Browser) {
+                        Progress::AwaitingBrowserPrompt {
+                            report,
+                            completed: None,
+                        }
+                    } else {
+                        Progress::Awaiting(report)
                     };
-                    // A driver that ends from here on keeps its directory.
-                    stopped.close();
-                    stopped.try_recv().ok()
+            };
+            let mut browser = None;
+            let login = async {
+                match method {
+                    Method::DeviceCode => program.device_login(&directory, awaiting).await,
+                    Method::Browser => {
+                        let child = browser.insert(program.spawn_browser(&directory)?);
+                        program
+                            .browser_login(&directory, child, &id, receive, awaiting)
+                            .await
+                    }
+                    Method::Claudeai | Method::Console => {
+                        program
+                            .claude_login(&directory, method, sso, &id, receive, awaiting)
+                            .await
+                    }
                 }
             };
+            let (result, mut handed) = tokio::select! {
+                biased;
+                handed = &mut stopped => (None, handed.ok()),
+                result = login => (Some(result), None),
+            };
+            if let Some(mut child) = browser {
+                // Reap the browser process before another login can bind its port.
+                let _ = child.kill().await;
+            }
+            if let Some(result) = result {
+                let mut progress = progress.lock().unwrap_or_else(PoisonError::into_inner);
+                match result {
+                    Ok(status) => match &mut *progress {
+                        Progress::AwaitingBrowserPrompt { completed, .. } => {
+                            *completed = Some(status)
+                        }
+                        _ => *progress = Progress::Completed(status),
+                    },
+                    Err(failure) => {
+                        record_failure(&recorder, failure);
+                        *progress = Progress::Failed(failure.reason);
+                    }
+                }
+                // A driver that ends from here on keeps its directory.
+                stopped.close();
+                handed = stopped.try_recv().ok();
+            }
+            drop(browser_permit);
             if let Some(stage) = handed {
                 // Removing a directory blocks, so it leaves the executor.
                 let _ = tokio::task::spawn_blocking(move || drop(stage)).await;
@@ -135,10 +184,28 @@ impl SessionDriver {
         }
     }
 
+    pub(super) fn observe_cloud_state(&self, state: SessionState) {
+        if matches!(
+            state,
+            SessionState::AwaitingCode | SessionState::CodeSubmitted
+        ) {
+            let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+            // Cloud accepts completion only after acknowledging the browser prompt.
+            if matches!(*progress, Progress::AwaitingBrowserPrompt { .. })
+                && let Progress::AwaitingBrowserPrompt { report, completed } =
+                    mem::take(&mut *progress)
+            {
+                *progress = completed.map_or(Progress::Awaiting(report), Progress::Completed);
+            }
+        }
+    }
+
     pub(super) fn report(&self, id: &str) -> Option<SessionReport> {
         let progress = match &*self.progress.lock().unwrap_or_else(PoisonError::into_inner) {
             Progress::Starting => return None,
-            Progress::Awaiting(report) => report.clone(),
+            Progress::Awaiting(report) | Progress::AwaitingBrowserPrompt { report, .. } => {
+                report.clone()
+            }
             Progress::Completed(_) => SessionProgress::Completed,
             Progress::Failed(failure_reason) => SessionProgress::Failed {
                 failure_reason: *failure_reason,
@@ -199,10 +266,18 @@ mod tests {
     use crate::telemetry::test_recorder;
 
     fn open_session(state: &str) -> OpenSession {
-        let mut fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../../../../../tests/fixtures/runner-credential-sign-ins/v1/response.json"
-        ))
-        .unwrap();
+        let fixture = if state == "awaiting_approval" {
+            include_bytes!(
+                "../../../../../tests/fixtures/runner-credential-sign-ins/v1/response-codex.json"
+            )
+            .as_slice()
+        } else {
+            include_bytes!(
+                "../../../../../tests/fixtures/runner-credential-sign-ins/v1/response.json"
+            )
+            .as_slice()
+        };
+        let mut fixture: serde_json::Value = serde_json::from_slice(fixture).unwrap();
         fixture["sessions"][0]["state"] = state.into();
         if state != "code_submitted" {
             fixture["sessions"][0]
@@ -248,6 +323,7 @@ mod tests {
                 &session,
                 None,
                 &recorder,
+                None,
             );
             with_watchdog(capture.wait_for_event(SESSION_EVENT))
                 .await
@@ -270,12 +346,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restarted_runner_fails_open_sessions_that_already_have_a_key() {
+    async fn a_restarted_runner_fails_open_sessions_that_already_started() {
         let root = tempfile::tempdir().unwrap();
         let directories =
             SignInDirectories::open(&LoginDirectory::beside(&root.path().join("state"))).unwrap();
         let (recorder, _capture) = test_recorder("sign-in-session");
-        for state in ["code_submitted", "awaiting_code"] {
+        for state in ["code_submitted", "awaiting_code", "awaiting_approval"] {
             let session = &open_session(state);
             let driver = SessionDriver::start(
                 &Handle::current(),
@@ -284,6 +360,7 @@ mod tests {
                 session,
                 None,
                 &recorder,
+                None,
             );
             let report = driver.report(&session.id).unwrap();
             assert!(matches!(

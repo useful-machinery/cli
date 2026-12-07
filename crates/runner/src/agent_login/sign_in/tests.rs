@@ -1,8 +1,11 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::sync::{OnceLock, Weak};
 
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
+use super::wire::SessionReport;
 use super::*;
 use crate::agent_login::readiness::LastUse;
 use crate::control_protocol::{AgentLoginProvider, SignInState as LoginState};
@@ -11,9 +14,188 @@ use crate::service::with_watchdog;
 const ADA: &str = "rsi_00000000000000000000000001";
 const BOB: &str = "rsi_00000000000000000000000002";
 const SESSION: &str = "rss_00000000000000000000000001";
+const CODEX_ANSWER: &[u8] = include_bytes!(
+    "../../../../../tests/fixtures/runner-credential-sign-ins/v1/response-codex.json"
+);
+
+fn decode_answer(answer: &Value) -> Result<SignInAnswer, CloudFailure> {
+    SignInAnswer::decode(&serde_json::to_vec(answer).unwrap())
+}
+
+#[test]
+fn sign_in_answers_accept_codex_device_and_browser_sessions() {
+    let answer = SignInAnswer::decode(CODEX_ANSWER).unwrap();
+    assert_eq!(answer.sign_ins.len(), 1);
+    assert_eq!(answer.sessions.len(), 2);
+
+    let mut answer: Value = serde_json::from_slice(CODEX_ANSWER).unwrap();
+    answer["sessions"][0]["state"] = "awaiting_approval".into();
+    assert!(decode_answer(&answer).is_ok());
+
+    answer["sessions"][0]["sealedCode"] = answer["sessions"][1]["sealedCode"].clone();
+    assert!(matches!(
+        decode_answer(&answer),
+        Err(CloudFailure::InvalidResponse)
+    ));
+}
+
+#[test]
+fn sign_in_answers_refuse_mismatched_providers_and_methods() {
+    let codex: Value = serde_json::from_slice(CODEX_ANSWER).unwrap();
+    let mut answer = codex.clone();
+    answer["sessions"][0]["method"] = "claudeai".into();
+    assert!(matches!(
+        decode_answer(&answer),
+        Err(CloudFailure::InvalidResponse)
+    ));
+
+    answer = codex.clone();
+    answer["signIns"][0]["provider"] = "claude_code".into();
+    answer["sessions"][0]["provider"] = "claude_code".into();
+    assert!(matches!(
+        decode_answer(&answer),
+        Err(CloudFailure::InvalidResponse)
+    ));
+
+    answer = codex.clone();
+    answer["sessions"][0]["sso"] = true.into();
+    assert!(matches!(
+        decode_answer(&answer),
+        Err(CloudFailure::InvalidResponse)
+    ));
+
+    answer = codex;
+    answer["signIns"][0]["provider"] = "claude_code".into();
+    assert!(matches!(
+        decode_answer(&answer),
+        Err(CloudFailure::InvalidResponse)
+    ));
+}
+
+#[test]
+fn device_code_progress_matches_the_runner_report_fixture() {
+    let request: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../tests/fixtures/runner-credential-sign-ins/v1/request-device-code.json"
+    ))
+    .unwrap();
+    let report = SessionReport {
+        id: "rss_00000000000000000000000002".to_owned(),
+        progress: SessionProgress::AwaitingApproval {
+            authorization_url: "https://auth.openai.com/codex/device".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(report).unwrap(),
+        request["sessions"][0]
+    );
+}
+
+#[test]
+fn an_unavailable_codex_program_leaves_a_claude_session_running() {
+    let root = tempfile::tempdir().unwrap();
+    let sign_ins_owner = Arc::new(OnceLock::<Weak<SignIns>>::new());
+    let observed_sign_ins = Arc::clone(&sign_ins_owner);
+    let (send_report, receive_report) = oneshot::channel();
+    let send_report = Mutex::new(Some(send_report));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_park(move || {
+            // The session has run as far as it can without more input.
+            if let Some(sign_ins) = observed_sign_ins.get().and_then(Weak::upgrade)
+                && let Some(claude) = sign_ins.state.lock().unwrap().sessions.get(SESSION)
+                && let Some(report) = claude.report(SESSION)
+                && let Some(send_report) = send_report.lock().unwrap().take()
+            {
+                let _ = send_report.send(report);
+            }
+        })
+        .build()
+        .unwrap();
+    let executable = root.path().join("claude");
+    fs::write(
+        &executable,
+        b"#!/bin/sh\n\
+          test \"$*\" = 'auth login' || exit 1\n\
+          printf '%s\\n' 'https://claude.ai/oauth/authorize'\n\
+          read -r code\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let sign_ins = Arc::new(
+        SignIns::open(
+            runtime.handle().clone(),
+            &LoginDirectory::beside(&root.path().join("state.json")),
+            Some(SignInProgram::new(&executable)),
+            None,
+            crate::telemetry::test_recorder("sign-ins").0,
+        )
+        .unwrap(),
+    );
+    sign_ins_owner.set(Arc::downgrade(&sign_ins)).unwrap();
+    let mut answer: Value = serde_json::from_slice(CODEX_ANSWER).unwrap();
+    let codex_session = answer["sessions"][0]["id"].as_str().unwrap().to_owned();
+    answer["sessions"][1] = json!({
+        "id": SESSION,
+        "signInId": BOB,
+        "provider": "claude_code",
+        "method": "claudeai",
+        "sso": false,
+        "state": "starting",
+    });
+    let mut state = sign_ins.state.lock().unwrap();
+    state.report_due = true;
+    sign_ins
+        .exchange_locked(
+            |_| decode_answer(&answer),
+            None,
+            &LoginHolds::default(),
+            &mut state,
+        )
+        .unwrap();
+    let codex_report = state.sessions[&codex_session]
+        .report(&codex_session)
+        .unwrap();
+    let codex_report = serde_json::to_value(codex_report).unwrap();
+    assert_eq!(codex_report["state"], "failed");
+    assert_eq!(codex_report["failureReason"], "program_unavailable");
+    drop(state);
+    let claude_report = runtime
+        .block_on(with_watchdog(receive_report))
+        .expect("Claude Code should reach the authorization prompt")
+        .expect("the runtime should deliver the report");
+    let claude_report = serde_json::to_value(claude_report).unwrap();
+    assert_eq!(claude_report["state"], "awaiting_code");
+    assert_eq!(
+        claude_report["authorizationUrl"],
+        "https://claude.ai/oauth/authorize"
+    );
+}
+
+#[test]
+fn a_later_answer_cannot_change_a_sessions_provider() {
+    let fixture = Fixture::new();
+    let mut answer: Value = serde_json::from_slice(CODEX_ANSWER).unwrap();
+    let mut state = fixture.sign_ins.state.lock().unwrap();
+    fixture
+        .sign_ins
+        .exchange_locked(|_| decode_answer(&answer), None, &fixture.holds, &mut state)
+        .unwrap();
+    answer["sessions"] = json!([]);
+    answer["signIns"][0]["provider"] = "claude_code".into();
+    assert_eq!(
+        fixture.sign_ins.exchange_locked(
+            |_| decode_answer(&answer),
+            None,
+            &fixture.holds,
+            &mut state,
+        ),
+        Err(ExchangeFailure::Cloud(CloudFailure::InvalidResponse))
+    );
+}
 
 struct Fixture {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     runtime: tokio::runtime::Runtime,
     sign_ins: SignIns,
     holds: LoginHolds,
@@ -29,6 +211,7 @@ impl Fixture {
         let sign_ins = SignIns::open(
             runtime.handle().clone(),
             &LoginDirectory::beside(&root.path().join("state.json")),
+            None,
             None,
             crate::telemetry::test_recorder("sign-ins").0,
         )
@@ -48,15 +231,19 @@ impl Fixture {
             .unwrap();
             sign_ins
                 .directories
-                .install(&stage, SESSION, id, 1)
+                .install(&stage, SESSION, id, 1, Provider::ClaudeCode)
                 .unwrap();
-            state
-                .held
-                .push(readiness(id.to_owned(), 1, &signed_in(), None));
+            state.held.push(readiness(
+                id.to_owned(),
+                1,
+                Provider::ClaudeCode,
+                &signed_in(),
+                None,
+            ));
         }
         drop(state);
         Self {
-            _root: root,
+            root,
             runtime,
             sign_ins,
             holds: LoginHolds::default(),
@@ -135,6 +322,183 @@ fn signed_in() -> LoginStatus {
     }
 }
 
+#[test]
+fn installed_codex_sign_in_uses_codex_for_status_and_logout() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let executable = root.path().join("codex");
+    fs::write(
+        &executable,
+        b"#!/bin/sh\n\
+          test \"$CODEX_HOME\" = . && test -z \"$CLAUDE_CONFIG_DIR\" || exit 2\n\
+          case \"$*\" in\n\
+            'login status') printf '%s\\n' 'status is determined by the exit code'; test -f signed-in ;;\n\
+            'logout') test -f installed && printf '%s' logged-out > ../logout-marker ;;\n\
+            *) exit 2 ;;\n\
+          esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let sign_ins = SignIns::open(
+        runtime.handle().clone(),
+        &LoginDirectory::beside(&root.path().join("state.json")),
+        None,
+        Some(SignInProgram::codex(&executable)),
+        crate::telemetry::test_recorder("sign-ins").0,
+    )
+    .unwrap();
+    let holds = LoginHolds::default();
+    let stage = sign_ins.directories.stage(SESSION).unwrap();
+    let staging = sign_ins.directories.staging_path(SESSION);
+    fs::write(staging.join("signed-in"), b"").unwrap();
+    fs::write(staging.join("installed"), b"").unwrap();
+    let mut state = sign_ins.state.lock().unwrap();
+    state.first_answer = true;
+    state.report_due = true;
+    state.pending.insert(
+        ADA.to_owned(),
+        PendingInstall {
+            session_id: SESSION.to_owned(),
+            generation: 1,
+            provider: Provider::Codex,
+            completed: CompletedSession {
+                stage,
+                status: signed_in(),
+            },
+        },
+    );
+    let mut answer = json!({
+        "schemaVersion": 1,
+        "signIns": [{"id": ADA, "generation": 1, "provider": "codex"}],
+        "sessions": [],
+    });
+    sign_ins
+        .exchange_locked(|_| decode_answer(&answer), None, &holds, &mut state)
+        .unwrap();
+    assert_eq!(state.held[0].provider, AgentLoginProvider::Codex);
+    drop(state);
+    assert!(
+        sign_ins
+            .hold(
+                &holds,
+                "wrong-agent",
+                LoginHold {
+                    assignment_id: "assignment".to_owned(),
+                    command_epoch: 1,
+                    provider: AgentLoginProvider::ClaudeCode,
+                    agent_login_id: ADA.to_owned(),
+                    generation: 1,
+                },
+                false,
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .is_none()
+    );
+    let directory = sign_ins.directories.path(ADA);
+    let mut state = sign_ins.state.lock().unwrap();
+    let mut refresh = |answer: &Value| {
+        let mut report = Value::Null;
+        sign_ins
+            .exchange_locked(
+                |request| {
+                    report = serde_json::to_value(request).unwrap();
+                    decode_answer(answer)
+                },
+                Some(&[]),
+                &holds,
+                &mut state,
+            )
+            .unwrap();
+        report
+    };
+    let report = refresh(&answer);
+    assert_eq!(report["signIns"][0]["state"], "signed_in");
+    assert!(report["signIns"][0].get("loginExpiresAt").is_none());
+    fs::remove_file(directory.join("signed-in")).unwrap();
+    assert_eq!(refresh(&answer)["signIns"][0]["state"], "signed_out");
+    answer["signIns"] = json!([]);
+    refresh(&answer);
+    assert_eq!(
+        fs::read(directory.with_file_name("logout-marker")).unwrap(),
+        b"logged-out"
+    );
+    assert!(!directory.exists());
+    assert!(
+        !directory
+            .with_file_name(format!(".generation-{ADA}"))
+            .exists()
+    );
+
+    assert_eq!(refresh(&answer)["signIns"], json!([]));
+}
+
+#[test]
+fn opening_the_store_upgrades_a_legacy_claude_sign_in_once() {
+    let fixture = Fixture::new();
+    let directory = fixture.sign_ins.directories.path(ADA);
+    let record = directory.with_file_name(format!(".generation-{ADA}"));
+    let mismatched_record = directory.with_file_name(format!(".generation-{BOB}"));
+    let metadata = fs::metadata(&directory).unwrap();
+    let old_fields = format!("1 {} {}", metadata.dev(), metadata.ino());
+    fs::write(&record, format!("{old_fields}\n")).unwrap();
+    fs::write(&mismatched_record, format!("{old_fields}\n")).unwrap();
+
+    let login = LoginDirectory::beside(&fixture.root.path().join("state.json"));
+    let (claude, codex) = fake_sign_in_program(fixture.root.path());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let sign_ins = SignIns::open(
+        runtime.handle().clone(),
+        &login,
+        Some(claude),
+        Some(codex),
+        crate::telemetry::test_recorder("sign-ins").0,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        format!("{old_fields} claude_code\n")
+    );
+    assert_eq!(
+        fs::read_to_string(&mismatched_record).unwrap(),
+        format!("{old_fields}\n")
+    );
+    let rewritten = fs::metadata(&record).unwrap();
+    SignInDirectories::open(&login).unwrap();
+    assert_eq!(fs::metadata(&record).unwrap().ino(), rewritten.ino());
+
+    let mut state = sign_ins.state.lock().unwrap();
+    sign_ins
+        .exchange_locked(
+            |request| {
+                let report = serde_json::to_value(request).unwrap();
+                assert_eq!(report["signIns"].as_array().unwrap().len(), 1);
+                assert_eq!(report["signIns"][0]["id"], ADA);
+                assert_eq!(report["signIns"][0]["generation"], 1);
+                assert_eq!(report["signIns"][0]["state"], "signed_in");
+                assert!(report["signIns"][0].get("provider").is_none());
+                decode_answer(&json!({
+                    "schemaVersion": 1,
+                    "signIns": [{"id": ADA, "generation": 1, "provider": "claude_code"}],
+                    "sessions": [],
+                }))
+            },
+            Some(&[]),
+            &fixture.holds,
+            &mut state,
+        )
+        .unwrap();
+    assert!(directory.is_dir());
+    assert_eq!(state.held[0].provider, AgentLoginProvider::ClaudeCode);
+}
+
 #[tokio::test]
 async fn store_operations_keep_using_the_opened_directory_after_relocation() {
     let root = tempfile::tempdir().unwrap();
@@ -143,7 +507,9 @@ async fn store_operations_keep_using_the_opened_directory_after_relocation() {
     let store = SignInDirectories::open(&login_directory).unwrap();
     let stage = store.stage(SESSION).unwrap();
     fs::write(store.staging_path(SESSION).join("original"), b"retained").unwrap();
-    store.install(&stage, SESSION, ADA, 1).unwrap();
+    store
+        .install(&stage, SESSION, ADA, 1, Provider::ClaudeCode)
+        .unwrap();
     drop(stage);
 
     let retained = root.path().join("retained-store");
@@ -159,7 +525,9 @@ async fn store_operations_keep_using_the_opened_directory_after_relocation() {
     let stage = store.stage(SESSION).unwrap();
     let retained_stage = retained.join(format!(".staging-{SESSION}"));
     fs::write(retained_stage.join("updated"), b"new generation").unwrap();
-    store.install(&stage, SESSION, ADA, 2).unwrap();
+    store
+        .install(&stage, SESSION, ADA, 2, Provider::ClaudeCode)
+        .unwrap();
     drop(stage);
     let installed = store.installed(ADA).unwrap().unwrap();
     assert_eq!(installed.generation, 2);
@@ -238,6 +606,7 @@ fn a_held_renewal_keeps_the_old_generation_until_the_last_release() {
         PendingInstall {
             session_id: SESSION.to_owned(),
             generation: 2,
+            provider: Provider::ClaudeCode,
             completed: CompletedSession {
                 stage,
                 status: signed_in(),

@@ -379,7 +379,7 @@ impl CredentialRequirement {
             }
             CredentialKind::Codex => {
                 return format!(
-                    "Sign {title} in on the runner host as the user that runs useful runner serve, or give the runner your own login with useful account credential connect codex --runner RUNNER.{} Name the runner with --runner RUNNER to check it.",
+                    "Sign in to Codex on the runner with useful account credential connect codex --runner RUNNER.{} Name the runner with --runner RUNNER to check it.",
                     key_action(),
                 );
             }

@@ -30,33 +30,6 @@ fn process() -> EnvironmentSnapshot {
 }
 
 #[test]
-fn codex_checks_use_the_runners_home_and_apply_the_mode_to_other_names() {
-    let state = tempfile::tempdir().unwrap();
-    let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
-    let home = directory
-        .codex_home(crate::service::FAKE_AGENT_LOGIN_ID)
-        .unwrap();
-    let mut variables = process().variables().clone();
-    variables.insert(CODEX_LOGIN_VARIABLE.into(), "/service/codex".into());
-    let process = EnvironmentSnapshot::new(variables);
-    for mode in [None, Some(CredentialMode::Cloud)] {
-        let environment = checked_environment(&process, mode, &home);
-        assert_eq!(
-            environment.variable(OsStr::new(CODEX_LOGIN_VARIABLE)),
-            Some(home.as_os_str())
-        );
-        assert_eq!(
-            environment.variable(OsStr::new("GH_TOKEN")),
-            mode.is_none().then_some(OsStr::new("service-gh-token"))
-        );
-        assert_eq!(
-            environment.variable(OsStr::new("SERVICE_OTHER")),
-            Some(OsStr::new("kept"))
-        );
-    }
-}
-
-#[test]
 fn a_declared_bedrock_check_uses_its_host_configuration_without_another_login() {
     #[derive(Clone)]
     struct CheckClock;
@@ -78,7 +51,6 @@ fn a_declared_bedrock_check_uses_its_host_configuration_without_another_login() 
     }
 
     let fixture = tempfile::tempdir().unwrap();
-    let directory = LoginDirectory::beside(&fixture.path().join("runner-state.json"));
     let script = fixture.path().join("claude");
     let capture = fixture.path().join("environment");
     fs::write(
@@ -101,10 +73,7 @@ exit 1
     );
     let check = ProgramLoginCheck {
         claude_code: Some(ValidatedClaudeCodeInstallation::fixture(script)),
-        codex: None,
         process: EnvironmentSnapshot::new(variables),
-        directory,
-        client_version: Arc::from("test"),
         clock: CheckClock,
     };
     let _outcome = check.check_declaration(ClaudeCodeCloudProvider::Bedrock);

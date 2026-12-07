@@ -8,12 +8,10 @@ pub(super) const OAUTH_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
 const GLOBEX_OAUTH_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abe";
 pub(super) const REVOKED_OAUTH_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abd";
 pub(super) const NATIVE_GRANT_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
-const OTHER_NATIVE_GRANT_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
 pub(super) const IDENTITY_ID: &str = "idn_01k0z6r1w8f4jy2m7q9v3x5abc";
 pub(super) const ORGANIZATION_ID: &str = "org_01k0z6r1w8f4jy2m7q9v3x5abc";
 pub(super) const RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abc";
 pub(super) const ENDED_RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abd";
-const RUN_ID: &str = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
 const EMAIL: &str = "ada@example.test";
 // Material no fixture is meant to carry: every grant below carries it in a member no model
 // names, so it stands for anything a response might wrongly add.
@@ -104,55 +102,6 @@ pub(super) fn oauth_grant(id: &str, provider: &str, state: &str) -> serde_json::
 
 pub(super) fn oauth_grant_unauthorized(id: &str) -> serde_json::Value {
     oauth_grant(id, "github", "active")
-}
-
-// A Codex grant whose binding is absent.
-fn native_grant(id: &str, state: &str) -> serde_json::Value {
-    serde_json::json!({
-        "id": id,
-        "kind": "native",
-        "provider": "codex",
-        "state": state,
-        "owner": "member",
-        "custody": "stored",
-        "audience": "all_runs",
-        "generation": 2,
-        "createdAt": "2026-11-01T09:00:00Z",
-        "organizationId": ORGANIZATION_ID,
-        "label": "build laptop",
-        "recordSchemaVersion": 1,
-        "keyVersion": 1,
-        "importedAt": "2026-11-02T10:00:00Z",
-        "removals": []
-    })
-}
-
-// A bound Codex grant that its runner reported accepted at its last use,
-// with a removal for an earlier binding that ended during a run.
-pub(super) fn native_grant_in_use() -> serde_json::Value {
-    let mut grant = native_grant(NATIVE_GRANT_ID, "active");
-    grant["runnerId"] = RUNNER_ID.into();
-    grant["delivery"] = serde_json::json!({
-        "generation": 2, "deliveredAt": "2026-11-02T10:06:00Z"
-    });
-    grant["report"] = serde_json::json!({
-        "state": "delivered",
-        "generation": 2,
-        "lastUse": "accepted",
-        "reportedAt": "2026-11-02T10:07:00Z"
-    });
-    grant["removals"] = serde_json::json!([{
-        "runnerId": ENDED_RUNNER_ID,
-        "delivery": {"generation": 1, "deliveredAt": "2026-11-01T09:11:00Z"},
-        "endedAt": "2026-11-03T09:00:00Z",
-        "removal": {"state": "pending"},
-        "stop": {
-            "runId": RUN_ID,
-            "cancellationRequestId": "cmd_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "requestedAt": "2026-11-03T09:00:01Z"
-        }
-    }]);
-    grant
 }
 
 pub(super) fn identities(items: serde_json::Value) -> Vec<u8> {
@@ -261,8 +210,7 @@ pub(super) fn assert_next_actions_name_the_grant_commands(text: &str) {
     }
 }
 
-// The two pages of the member's grants: an active GitHub grant, then an active Codex grant and
-// a revoked Linear grant.
+// The two pages of the member's grants: an active GitHub grant, then a revoked Linear grant.
 fn two_pages() -> [Vec<u8>; 2] {
     [
         page(
@@ -270,10 +218,7 @@ fn two_pages() -> [Vec<u8>; 2] {
             Some("grants-2"),
         ),
         page(
-            &[
-                native_grant(NATIVE_GRANT_ID, "active"),
-                oauth_grant(REVOKED_OAUTH_GRANT_ID, "linear", "revoked"),
-            ],
+            &[oauth_grant(REVOKED_OAUTH_GRANT_ID, "linear", "revoked")],
             None,
         ),
     ]
@@ -286,7 +231,42 @@ const LIST_SECOND_PAGE: &str =
 pub(super) const READ_IDENTITIES: &str =
     "GET /api/v1/me/identities?limit=200&vocabulary=2 HTTP/1.1";
 const READ_ORGANIZATION: &str = "GET /api/v1/organizations/org_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
+pub(super) const READ_ACME: &str = "GET /api/v1/organizations/acme HTTP/1.1";
 const READ_USES: &str = "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc/uses?limit=20&vocabulary=2 HTTP/1.1";
+
+#[test]
+fn list_resolves_the_organization_of_a_members_oauth_credential() {
+    let mut oauth = oauth_grant(OAUTH_GRANT_ID, "github", "active");
+    oauth["organizationId"] = ORGANIZATION_ID.into();
+    let (server, _directory, credential) = prepared(vec![
+        page(&[oauth], None),
+        predating_served(),
+        nothing_held(),
+        sign_in_page(&[]),
+        organization(),
+        identities(ada()),
+    ]);
+    let output = run_grant(&server, &credential, &["list", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let listed = json_output(&output);
+    let credentials = listed["providerCredentials"].as_array().unwrap();
+    let ids: Vec<_> = credentials
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [OAUTH_GRANT_ID]);
+    assert_eq!(
+        request_lines(&server.finish()),
+        [
+            LIST_FIRST_PAGE,
+            READ_SERVED,
+            LIST_SECRETS,
+            LIST_SIGN_INS,
+            READ_ORGANIZATION,
+            READ_IDENTITIES
+        ]
+    );
+}
 
 #[test]
 fn list_prints_each_grant_with_its_account_and_status_and_names_the_rest() {
@@ -296,7 +276,6 @@ fn list_prints_each_grant_with_its_account_and_status_and_names_the_rest() {
         responses.push(predating_served());
         responses.push(nothing_held());
         responses.push(sign_in_page(&[]));
-        responses.push(organization());
         responses.push(identities(ada()));
     }
     let (server, _directory, credential) = prepared(responses);
@@ -329,21 +308,6 @@ fn list_prints_each_grant_with_its_account_and_status_and_names_the_rest() {
                     "createdAt": "2026-11-01T08:00:00Z",
                     "runnerState": "ready",
                     "nextAction": "none"
-                },
-                {
-                    "id": NATIVE_GRANT_ID,
-                    "provider": "codex",
-                    "kind": "native",
-                    "owner": "member",
-                    "custody": "stored",
-                    "audience": "all_runs",
-                    "account": {"kind": "organization", "id": ORGANIZATION_ID, "name": "acme"},
-                    "label": "build laptop",
-                    "state": "active",
-                    "generation": 2,
-                    "createdAt": "2026-11-01T09:00:00Z",
-                    "runnerState": "not_delivered",
-                    "nextAction": "disconnect"
                 }
             ],
             // A deployment that predates the served read serves no token service, so no token
@@ -354,7 +318,8 @@ fn list_prints_each_grant_with_its_account_and_status_and_names_the_rest() {
             "notConnected": [
                 not_connected("gitlab.com"),
                 not_connected("linear"),
-                not_connected("claude_code")
+                not_connected("claude_code"),
+                not_connected("codex")
             ]
         })
     );
@@ -363,8 +328,7 @@ fn list_prints_each_grant_with_its_account_and_status_and_names_the_rest() {
     assert_eq!(human.status.code(), Some(0));
     let text = stdout(&human);
     let (grants, rest) = text.split_once("── not connected ──").unwrap();
-    let (oauth, native) = grants.split_once(NATIVE_GRANT_ID).unwrap();
-    assert!(!oauth.lines().any(|line| line.starts_with("organization:")));
+    assert!(!grants.lines().any(|line| line.starts_with("organization:")));
     for name in [
         OAUTH_GRANT_ID,
         "provider: github",
@@ -375,21 +339,10 @@ fn list_prints_each_grant_with_its_account_and_status_and_names_the_rest() {
         "generation: 1",
         "runner state: ready",
     ] {
-        assert!(oauth.contains(name), "missing {name:?} in\n{text}");
-    }
-    for name in [
-        "provider: codex",
-        "kind: native",
-        "acme",
-        ORGANIZATION_ID,
-        "generation: 2",
-        "runner state: not_delivered",
-        "next action: disconnect",
-    ] {
-        assert!(native.contains(name), "missing {name:?} in\n{text}");
+        assert!(grants.contains(name), "missing {name:?} in\n{text}");
     }
     assert!(!grants.contains("authorizations:"), "{text}");
-    for name in ["gitlab.com", "linear", "claude_code"] {
+    for name in ["gitlab.com", "linear", "claude_code", "codex"] {
         assert!(rest.contains(name), "missing {name:?} in\n{text}");
     }
     assert!(!text.contains(REVOKED_OAUTH_GRANT_ID), "{text}");
@@ -403,27 +356,19 @@ fn list_prints_each_grant_with_its_account_and_status_and_names_the_rest() {
         READ_SERVED,
         LIST_SECRETS,
         LIST_SIGN_INS,
-        READ_ORGANIZATION,
         READ_IDENTITIES,
     ];
-    assert_eq!(request_lines(&requests[..7]), expected);
-    assert_eq!(request_lines(&requests[7..]), expected);
+    assert_eq!(request_lines(&requests[..6]), expected);
+    assert_eq!(request_lines(&requests[6..]), expected);
 }
 
 #[test]
 fn an_account_the_member_cannot_name_is_printed_by_its_id() {
     let (server, _directory, credential) = prepared(vec![
-        page(
-            &[
-                oauth_grant(OAUTH_GRANT_ID, "github", "active"),
-                native_grant(NATIVE_GRANT_ID, "active"),
-            ],
-            None,
-        ),
+        page(&[oauth_grant(OAUTH_GRANT_ID, "github", "active")], None),
         predating_served(),
         nothing_held(),
         sign_in_page(&[]),
-        problem("404 Not Found", 404, "not-found"),
         identities(serde_json::json!([])),
     ]);
     let output = run_grant(&server, &credential, &["list", "--json"]);
@@ -434,10 +379,6 @@ fn an_account_the_member_cannot_name_is_printed_by_its_id() {
         document["providerCredentials"][0]["account"],
         serde_json::json!({"kind": "identity", "id": IDENTITY_ID})
     );
-    assert_eq!(
-        document["providerCredentials"][1]["account"],
-        serde_json::json!({"kind": "organization", "id": ORGANIZATION_ID})
-    );
     let requests = server.finish();
     assert_member_requests(&requests);
     assert_eq!(
@@ -447,32 +388,9 @@ fn an_account_the_member_cannot_name_is_printed_by_its_id() {
             READ_SERVED,
             LIST_SECRETS,
             LIST_SIGN_INS,
-            READ_ORGANIZATION,
             READ_IDENTITIES
         ]
     );
-}
-
-#[test]
-fn list_prints_the_bound_codex_state_and_delivery_on_the_credential() {
-    let codex = native_grant_in_use();
-    let (server, _directory, credential) = prepared(vec![
-        page(std::slice::from_ref(&codex), None),
-        predating_served(),
-        nothing_held(),
-        sign_in_page(&[]),
-        organization(),
-    ]);
-    let output = run_grant(&server, &credential, &["list", "--json"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let listed = &json_output(&output)["providerCredentials"][0];
-    assert_eq!(listed["runnerId"], RUNNER_ID);
-    assert_eq!(listed["runnerState"], "ready");
-    assert_eq!(listed["nextAction"], "none");
-    assert_eq!(listed["delivery"], codex["delivery"]);
-    assert!(listed.get("authorizations").is_none(), "{listed}");
-    assert!(listed.get("access").is_none(), "{listed}");
-    server.finish();
 }
 
 #[test]
@@ -493,348 +411,6 @@ fn list_shows_an_active_oauth_credential_without_authorization_as_ready() {
     assert!(listed.get("authorizations").is_none(), "{listed}");
     assert!(listed.get("access").is_none(), "{listed}");
     server.finish();
-}
-
-#[test]
-fn list_maps_native_runner_reports_to_states_and_actions() {
-    for (report_state, generation, last_use, runner_state, action) in [
-        (
-            "stale_generation",
-            Some(1),
-            None,
-            "not_delivered",
-            "sync_runner",
-        ),
-        (
-            "cloud_unavailable",
-            None,
-            None,
-            "not_delivered",
-            "sync_runner",
-        ),
-        (
-            "unsupported_target",
-            None,
-            None,
-            "not_delivered",
-            "check_target",
-        ),
-        ("delivered", Some(2), None, "unverified", "none"),
-        (
-            "delivered",
-            Some(1),
-            Some("accepted"),
-            "pending",
-            "wait_for_runner",
-        ),
-    ] {
-        let mut grant = native_grant_in_use();
-        let mut report = serde_json::json!({
-            "state": report_state,
-            "reportedAt": "2026-11-02T10:07:00Z"
-        });
-        if let Some(generation) = generation {
-            report["generation"] = generation.into();
-        }
-        if let Some(last_use) = last_use {
-            report["lastUse"] = last_use.into();
-        }
-        grant["report"] = report;
-        let (server, _directory, credential) = prepared(vec![
-            page(&[grant], None),
-            predating_served(),
-            nothing_held(),
-            sign_in_page(&[]),
-            organization(),
-        ]);
-
-        let output = run_grant(&server, &credential, &["list", "--json"]);
-
-        assert!(
-            output.status.success(),
-            "{report_state}: {}",
-            stderr(&output)
-        );
-        let listed = json_output(&output);
-        let grant = &listed["providerCredentials"][0];
-        assert_eq!(grant["id"], NATIVE_GRANT_ID, "{listed}");
-        assert_eq!(grant["runnerId"], RUNNER_ID, "{grant}");
-        assert_eq!(grant["runnerState"], runner_state, "{grant}");
-        assert_eq!(grant["nextAction"], action, "{grant}");
-        assert_eq!(
-            request_lines(&server.finish()),
-            [
-                LIST_FIRST_PAGE,
-                READ_SERVED,
-                LIST_SECRETS,
-                LIST_SIGN_INS,
-                READ_ORGANIZATION
-            ]
-        );
-    }
-}
-
-#[test]
-fn show_prints_a_native_credentials_exchange_and_removals() {
-    let grant = native_grant_in_use();
-    let (server, _directory, credential) = prepared(vec![
-        one(&grant),
-        organization(),
-        one(&grant),
-        organization(),
-    ]);
-    let json = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID, "--json"]);
-    let human = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID]);
-
-    assert_eq!(
-        json.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&json.stderr)
-    );
-    let binding = &grant;
-    let ended = &grant["removals"][0];
-    assert_eq!(
-        json_output(&json),
-        serde_json::json!({
-            "schemaVersion": 1,
-            "deployment": server.api_url,
-            "outcome": "shown",
-            "credential": {
-                "id": NATIVE_GRANT_ID,
-                "provider": "codex",
-                "kind": "native",
-                "runnerId": RUNNER_ID,
-                "owner": "member",
-                    "custody": "stored",
-                    "audience": "all_runs",
-                "account": {"kind": "organization", "id": ORGANIZATION_ID, "name": "acme"},
-                "label": "build laptop",
-                "state": "active",
-                "generation": 2,
-                "createdAt": "2026-11-01T09:00:00Z",
-                "delivery": binding["delivery"],
-                "report": binding["report"],
-                "lastUse": "accepted",
-                "runnerState": "ready",
-                "nextAction": "none",
-                "recordSchemaVersion": 1,
-                "keyVersion": 1,
-                "importedAt": "2026-11-02T10:00:00Z",
-                "removals": [{
-                    "runnerId": ended["runnerId"],
-                    "endedAt": ended["endedAt"],
-                    "removal": ended["removal"],
-                    "stop": ended["stop"]
-                }]
-            }
-        })
-    );
-
-    assert_eq!(human.status.code(), Some(0));
-    let text = stdout(&human);
-    let (in_force, ended) = text.split_once("removals: 1").unwrap();
-    for name in [
-        "delivered: generation 2 at 2026-11-02T10:06:00Z",
-        "reported: delivered, generation 2 at 2026-11-02T10:07:00Z",
-        "last use: accepted",
-        "runner state: ready",
-    ] {
-        assert!(in_force.contains(name), "missing {name:?} in\n{text}");
-    }
-    // A native grant issues no token, so its detail lists no uses.
-    assert!(!text.contains("uses:"), "{text}");
-    for name in [
-        ENDED_RUNNER_ID,
-        "ended: 2026-11-03T09:00:00Z",
-        "removal: pending",
-        RUN_ID,
-    ] {
-        assert!(ended.contains(name), "missing {name:?} in\n{text}");
-    }
-
-    let requests = server.finish();
-    assert_member_requests(&requests);
-    let read =
-        "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
-    assert_eq!(
-        request_lines(&requests),
-        [read, READ_ORGANIZATION, read, READ_ORGANIZATION]
-    );
-}
-
-#[test]
-fn show_prints_the_credential_mode_command_for_a_foreign_login() {
-    let mut grant = native_grant_in_use();
-    grant["report"] = serde_json::json!({
-        "state": "foreign_login",
-        "reportedAt": "2026-11-02T10:07:00Z"
-    });
-    let (server, _directory, credential) = prepared(vec![one(&grant), organization()]);
-    let output = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID]);
-    server.finish();
-
-    assert_eq!(output.status.code(), Some(0));
-    let text = stdout(&output);
-    let next_action = text
-        .lines()
-        .find(|line| line.contains("next action: resolve_service_login"))
-        .unwrap_or_else(|| panic!("missing resolve_service_login next action in\n{text}"));
-    assert!(
-        next_action.contains("`useful runner credentials`"),
-        "{next_action}"
-    );
-}
-
-// A confirmed removal stays visible beside the current binding, even on the same runner.
-#[test]
-fn show_prints_a_runners_confirmed_removal_beside_its_current_binding() {
-    const CONFIRMED_AT: &str = "2026-11-02T09:30:00Z";
-    let mut grant = native_grant_in_use();
-    grant["removals"] = serde_json::json!([{
-        "runnerId": RUNNER_ID,
-        "delivery": {"generation": 1, "deliveredAt": "2026-11-01T09:11:00Z"},
-        "endedAt": "2026-11-02T09:00:00Z",
-        "removal": {"state": "confirmed", "confirmedAt": CONFIRMED_AT}
-    }]);
-    let (server, _directory, credential) = prepared(vec![
-        one(&grant),
-        organization(),
-        one(&grant),
-        organization(),
-    ]);
-    let json = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID, "--json"]);
-    let human = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID]);
-
-    assert_eq!(
-        json.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&json.stderr)
-    );
-    let shown = json_output(&json);
-    assert_eq!(shown["credential"]["runnerId"], RUNNER_ID);
-    let removal = &shown["credential"]["removals"][0];
-    assert_eq!(removal["runnerId"], RUNNER_ID);
-    assert_eq!(removal["removal"]["confirmedAt"], CONFIRMED_AT);
-
-    assert_eq!(human.status.code(), Some(0));
-    let text = stdout(&human);
-    let (in_force, ended) = text.split_once("removals: 1").unwrap();
-    assert!(in_force.contains(RUNNER_ID), "{text}");
-    let removal = format!("removal: confirmed at {CONFIRMED_AT}");
-    for name in [RUNNER_ID, removal.as_str()] {
-        assert!(ended.contains(name), "missing {name:?} in\n{text}");
-    }
-    server.finish();
-}
-
-// `list` and `show` print the last use a runner reported for a native grant and, where Cloud holds
-// it, when; a last use with no time prints alone.
-#[test]
-fn list_and_show_print_last_use_from_the_native_credentials_binding() {
-    const LAST_USE_AT: &str = "2026-11-02T10:06:30Z";
-    let untimed = native_grant_in_use();
-    let mut timed = untimed.clone();
-    timed["report"]["lastUseAt"] = LAST_USE_AT.into();
-    const RESET_AT: &str = "2099-11-02T11:00:00Z";
-    let mut exhausted = timed.clone();
-    exhausted["state"] = "needs_attention".into();
-    exhausted["reason"] = "exhausted".into();
-    exhausted["resetsAt"] = RESET_AT.into();
-    exhausted["report"]["lastUse"] = "exhausted".into();
-    exhausted["report"]["resetsAt"] = RESET_AT.into();
-    let cases = [
-        (
-            timed,
-            format!("last use: accepted at {LAST_USE_AT}"),
-            "ready",
-            "none",
-        ),
-        (untimed, "last use: accepted".to_owned(), "ready", "none"),
-        (
-            exhausted,
-            format!("last use: exhausted at {LAST_USE_AT}"),
-            "exhausted",
-            "wait_for_reset",
-        ),
-    ];
-    for (grant, last_use, runner_state, next_action) in &cases {
-        let (server, _directory, credential) = prepared(vec![
-            one(grant),
-            organization(),
-            one(grant),
-            organization(),
-            page(std::slice::from_ref(grant), None),
-            predating_served(),
-            nothing_held(),
-            sign_in_page(&[]),
-            organization(),
-            page(std::slice::from_ref(grant), None),
-            predating_served(),
-            nothing_held(),
-            sign_in_page(&[]),
-            organization(),
-        ]);
-        let detail_json = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID, "--json"]);
-        let detail = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID]);
-        let summary_json = run_grant(&server, &credential, &["list", "--json"]);
-        let summary = run_grant(&server, &credential, &["list"]);
-        for output in [&detail_json, &detail, &summary_json, &summary] {
-            assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
-        }
-        let report = &grant["report"];
-
-        // `show` carries the report as Cloud showed it and prints the last use with the
-        // exchange.
-        let detail_json = json_output(&detail_json);
-        let shown = &detail_json["credential"];
-        assert_eq!(shown["report"], *report);
-        assert_eq!(shown["lastUse"], report["lastUse"]);
-        assert_eq!(shown.get("resetsAt"), grant.get("resetsAt"));
-        let text = stdout(&detail);
-        let (in_force, _) = text.split_once("removals: 1").unwrap();
-        assert!(
-            in_force.lines().any(|line| line.trim() == last_use),
-            "missing {last_use:?} in\n{text}"
-        );
-        assert!(
-            in_force.contains(&format!("runner state: {runner_state}")),
-            "{text}"
-        );
-
-        if report.get("resetsAt").is_some() {
-            for output in [&detail, &summary] {
-                let text = stdout(output);
-                assert!(
-                    text.lines()
-                        .any(|line| line.contains(*next_action) && line.contains(RESET_AT)),
-                    "{text}"
-                );
-            }
-        }
-        let summary_json = json_output(&summary_json);
-        let listed = &summary_json["providerCredentials"][0];
-        assert_eq!(listed["runnerId"], RUNNER_ID);
-        assert_eq!(listed["runnerState"], *runner_state);
-        assert_eq!(listed["nextAction"], *next_action);
-        assert_eq!(listed["lastUse"], report["lastUse"]);
-        assert_eq!(listed.get("lastUseAt"), report.get("lastUseAt"));
-        assert_eq!(listed.get("resetsAt"), grant.get("resetsAt"));
-        let text = stdout(&summary);
-        let lines: Vec<_> = text.lines().map(str::trim).collect();
-        let runner = lines
-            .iter()
-            .position(|line| *line == format!("runner: {RUNNER_ID}"))
-            .unwrap_or_else(|| panic!("no runner in\n{text}"));
-        assert_eq!(lines[runner + 1], last_use, "{text}");
-        assert_eq!(
-            lines[runner + 2],
-            format!("runner state: {runner_state}"),
-            "{text}"
-        );
-        server.finish();
-    }
 }
 
 #[test]
@@ -1245,14 +821,14 @@ fn a_provider_name_resolves_to_the_members_one_unrevoked_grant_of_it() {
         page(
             &[
                 oauth_grant(OAUTH_GRANT_ID, "github", "active"),
-                native_grant(OTHER_NATIVE_GRANT_ID, "revoked"),
-                native_grant(NATIVE_GRANT_ID, "active"),
+                oauth_grant(REVOKED_OAUTH_GRANT_ID, "github", "revoked"),
             ],
             None,
         ),
-        organization(),
+        uses(&[]),
+        identities(ada()),
     ]);
-    let output = run_grant(&server, &credential, &["show", "codex", "--json"]);
+    let output = run_grant(&server, &credential, &["show", "github", "--json"]);
 
     assert_eq!(
         output.status.code(),
@@ -1262,12 +838,12 @@ fn a_provider_name_resolves_to_the_members_one_unrevoked_grant_of_it() {
     );
     let document = json_output(&output);
     assert_eq!(document["outcome"], "shown");
-    assert_eq!(document["credential"]["id"], NATIVE_GRANT_ID);
+    assert_eq!(document["credential"]["id"], OAUTH_GRANT_ID);
     let requests = server.finish();
     assert_member_requests(&requests);
     assert_eq!(
         request_lines(&requests),
-        [LIST_FIRST_PAGE, READ_ORGANIZATION]
+        [LIST_FIRST_PAGE, READ_USES, READ_IDENTITIES]
     );
 }
 
@@ -1275,8 +851,8 @@ fn a_provider_name_resolves_to_the_members_one_unrevoked_grant_of_it() {
 fn a_provider_name_with_no_grant_is_not_found_and_one_with_several_is_refused_naming_them() {
     let several_grants = page(
         &[
-            native_grant(NATIVE_GRANT_ID, "active"),
-            native_grant(OTHER_NATIVE_GRANT_ID, "active"),
+            oauth_grant(OAUTH_GRANT_ID, "github", "active"),
+            oauth_grant(GLOBEX_OAUTH_GRANT_ID, "github", "active"),
         ],
         None,
     );
@@ -1287,9 +863,9 @@ fn a_provider_name_with_no_grant_is_not_found_and_one_with_several_is_refused_na
         problem("404 Not Found", 404, "credential-not-found"),
     ]);
     let none = run_grant(&server, &credential, &["show", "claude_code", "--json"]);
-    let several = run_grant(&server, &credential, &["show", "codex"]);
-    let several_json = run_grant(&server, &credential, &["show", "codex", "--json"]);
-    let unknown = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID, "--json"]);
+    let several = run_grant(&server, &credential, &["show", "github"]);
+    let several_json = run_grant(&server, &credential, &["show", "github", "--json"]);
+    let unknown = run_grant(&server, &credential, &["show", OAUTH_GRANT_ID, "--json"]);
 
     assert_eq!(none.status.code(), Some(1));
     assert_eq!(json_output(&none)["outcome"], "credential_not_found");
@@ -1300,7 +876,7 @@ fn a_provider_name_with_no_grant_is_not_found_and_one_with_several_is_refused_na
     assert_eq!(several.status.code(), Some(2));
     assert!(several.stdout.is_empty());
     let stderr = String::from_utf8(several.stderr).unwrap();
-    for id in [NATIVE_GRANT_ID, OTHER_NATIVE_GRANT_ID] {
+    for id in [OAUTH_GRANT_ID, GLOBEX_OAUTH_GRANT_ID] {
         assert!(stderr.contains(id), "missing {id} in\n{stderr}");
     }
 
@@ -1309,7 +885,7 @@ fn a_provider_name_with_no_grant_is_not_found_and_one_with_several_is_refused_na
     assert_eq!(document["outcome"], "credential_ambiguous");
     assert_eq!(
         document["credentialIds"],
-        serde_json::json!([NATIVE_GRANT_ID, OTHER_NATIVE_GRANT_ID])
+        serde_json::json!([OAUTH_GRANT_ID, GLOBEX_OAUTH_GRANT_ID])
     );
 
     let requests = server.finish();
@@ -1319,12 +895,14 @@ fn a_provider_name_with_no_grant_is_not_found_and_one_with_several_is_refused_na
 
 #[test]
 fn a_grant_that_is_no_grant_id_nor_provider_is_refused_before_anything_is_sent() {
-    let (server, _directory, credential) = prepared(vec![]);
+    let (server, _directory, credential) =
+        prepared(vec![problem("403 Forbidden", 403, "forbidden")]);
     let too_long = "a".repeat(64);
     for grant in [
         "grt_01k0z6r1w8f4jy2m7q9v3x5abc",
         "pgr_",
         "agl_not-an-id",
+        NATIVE_GRANT_ID,
         "GitHub",
         "bit_bucket",
         "1password",
@@ -1334,7 +912,14 @@ fn a_grant_that_is_no_grant_id_nor_provider_is_refused_before_anything_is_sent()
         assert_eq!(output.status.code(), Some(2), "{grant}");
         assert!(output.stdout.is_empty(), "{grant}");
     }
-    assert!(server.finish().is_empty());
+    assert_only_list_reached_server(server, &credential);
+}
+
+fn assert_only_list_reached_server(server: ScriptedServer, credential: &Path) {
+    // The fixture has one answer. Only the list probe should see it.
+    let probe = run_grant(&server, credential, &["list", "--json"]);
+    assert_eq!(request_lines(&server.finish()), [LIST_FIRST_PAGE]);
+    assert_eq!(json_output(&probe)["outcome"], "forbidden");
 }
 
 // Any name of the provider id shape may name a provider, so one the member holds no grant of
@@ -1588,8 +1173,6 @@ fn a_service_api_key_is_refused() {
 const LINEAR_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abe";
 const OTHER_ORGANIZATION_ID: &str = "org_01k0z6r1w8f4jy2m7q9v3x5abd";
 pub(super) const NEW_RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abe";
-const CANCELLATION_REQUEST_ID: &str = "cmd_01k0z6r1w8f4jy2m7q9v3x5abc";
-
 pub(super) fn request_body(request: &str) -> serde_json::Value {
     serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
@@ -1662,147 +1245,6 @@ fn disconnect_requires_confirmation_and_a_valid_target_before_anything_is_sent()
     assert!(server.finish().is_empty());
 }
 
-// A Codex grant whose binding ended while the runner was serving a run, as the
-// grant is read after the change.
-fn native_grant_deauthorized() -> serde_json::Value {
-    let mut grant = native_grant_in_use();
-    let binding = grant.as_object_mut().unwrap();
-    let mut ended = serde_json::json!({
-        "runnerId": binding.remove("runnerId").unwrap(),
-        "delivery": binding.remove("delivery").unwrap(),
-        "report": binding.remove("report").unwrap(),
-    });
-    ended["endedAt"] = "2026-11-06T09:00:00Z".into();
-    ended["removal"] = serde_json::json!({"state": "pending"});
-    ended["stop"] = serde_json::json!({
-        "runId": RUN_ID,
-        "cancellationRequestId": CANCELLATION_REQUEST_ID,
-        "requestedAt": "2026-11-06T09:00:01Z"
-    });
-    grant["removals"] = serde_json::json!([ended]);
-    grant
-}
-
-fn native_grant_revoked() -> serde_json::Value {
-    let mut grant = native_grant_deauthorized();
-    grant["state"] = "revoked".into();
-    grant["revokedAt"] = "2026-11-06T09:00:00Z".into();
-    let earlier = native_grant_in_use()["removals"][0].clone();
-    grant["removals"].as_array_mut().unwrap().push(earlier);
-    grant
-}
-
-#[test]
-fn revoke_erases_a_native_grant_and_reports_each_runners_removal_and_stop() {
-    let delete = "DELETE /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc HTTP/1.1";
-    let read =
-        "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
-    let after = native_grant_revoked();
-    let (server, _directory, credential) = prepared(vec![
-        page(&[native_grant_in_use()], None),
-        deleted(),
-        one(&after),
-        one(&native_grant_in_use()),
-        Vec::new(),
-        deleted(),
-        one(&after),
-        one(&after),
-        organization(),
-    ]);
-    let human = run_grant(&server, &credential, &["disconnect", "codex", "--yes"]);
-    let json = run_grant(
-        &server,
-        &credential,
-        &["disconnect", NATIVE_GRANT_ID, "--yes", "--json"],
-    );
-
-    assert_eq!(human.status.code(), Some(0), "{}", stderr(&human));
-    assert_stated_by_the_refusal(
-        &statement(&human, NATIVE_GRANT_ID),
-        &refusal_without_yes(&server, &credential, &["disconnect", "codex"]),
-    );
-    let text = stdout(&human);
-    for name in [
-        RUNNER_ID,
-        ENDED_RUNNER_ID,
-        "removal: pending",
-        RUN_ID,
-        CANCELLATION_REQUEST_ID,
-    ] {
-        assert!(text.contains(name), "missing {name:?} in\n{text}");
-    }
-    // Each runner with its removal state and stop, then what those say, each a paragraph of
-    // its own: what a removal confirms, how to follow a stop, and that the session at the
-    // provider is not ended. Their wording is not a contract; the command one names is.
-    let (_, runners) = text
-        .split_once("removals: 2\n")
-        .unwrap_or_else(|| panic!("no runners in\n{text}"));
-    let mut paragraphs = runners.split("\n\n");
-    let block = paragraphs.next().unwrap();
-    for runner in [RUNNER_ID, ENDED_RUNNER_ID] {
-        assert!(block.contains(&format!("runner: {runner}")), "{text}");
-    }
-    assert_eq!(block.matches("removal: pending").count(), 2, "{text}");
-    assert_eq!(block.matches(CANCELLATION_REQUEST_ID).count(), 2, "{text}");
-    let notes: Vec<_> = paragraphs.collect();
-    assert_eq!(notes.len(), 3, "{text}");
-    assert!(
-        notes
-            .iter()
-            .flat_map(|note| note.lines())
-            .any(|line| line.trim() == "useful workflow run cancel RUN --wait"),
-        "{text}"
-    );
-
-    assert_eq!(json.status.code(), Some(0), "{}", stderr(&json));
-    let document = json_output(&json);
-    assert_eq!(document["outcome"], "revoked");
-    assert_eq!(document["credentialId"], NATIVE_GRANT_ID);
-    assert_eq!(document["kind"], "native");
-    let shown = run_grant(&server, &credential, &["show", NATIVE_GRANT_ID, "--json"]);
-    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
-    let shown = json_output(&shown);
-    for rendered in [&document, &shown["credential"]] {
-        assert!(rendered.get("endedAuthorizations").is_none(), "{rendered}");
-        let removals = rendered["removals"].as_array().expect("removals");
-        let ended = after["removals"].as_array().unwrap();
-        assert_eq!(removals.len(), ended.len());
-        for (rendered, ended) in removals.iter().zip(ended) {
-            for field in ["runnerId", "endedAt", "removal", "stop"] {
-                assert_eq!(rendered[field], ended[field], "{field}");
-            }
-            assert!(rendered.get("id").is_none(), "{rendered}");
-            assert!(rendered.get("createdAt").is_none(), "{rendered}");
-        }
-    }
-    assert!(shown["credential"].get("runnerState").is_none(), "{shown}");
-
-    let requests = server.finish();
-    assert_member_requests(&requests);
-    assert_eq!(
-        request_lines(&requests),
-        [
-            LIST_FIRST_PAGE,
-            delete,
-            read,
-            read,
-            delete,
-            delete,
-            read,
-            read,
-            READ_ORGANIZATION
-        ]
-    );
-    assert_ne!(
-        header_value(&requests[1], "idempotency-key"),
-        header_value(&requests[4], "idempotency-key")
-    );
-    assert_eq!(
-        header_value(&requests[4], "idempotency-key"),
-        header_value(&requests[5], "idempotency-key")
-    );
-}
-
 #[test]
 fn revoke_revokes_an_oauth_grant_without_reading_it_after() {
     let (server, _directory, credential) = prepared(vec![
@@ -1848,7 +1290,7 @@ fn revoke_revokes_an_oauth_grant_without_reading_it_after() {
 fn disconnect_reports_a_credential_that_is_not_held() {
     let response = problem("404 Not Found", 404, "credential-not-found");
     let (server, _directory, credential) = prepared(vec![response.clone(), response]);
-    let args = ["disconnect", NATIVE_GRANT_ID, "--yes"];
+    let args = ["disconnect", OAUTH_GRANT_ID, "--yes"];
     let json = run_grant(&server, &credential, &[&args[..], &["--json"]].concat());
     let human = run_grant(&server, &credential, &args);
 
@@ -1858,7 +1300,7 @@ fn disconnect_reports_a_credential_that_is_not_held() {
     assert!(stderr(&human).contains("useful account credential list"));
     let requests = server.finish();
     assert_member_requests(&requests);
-    assert_eq!(request_lines(&requests), [READ_NATIVE, READ_NATIVE]);
+    assert_eq!(request_lines(&requests), [READ_OAUTH, READ_OAUTH]);
 }
 
 const GLOBEX_RUNNER_ID: &str = "rnr_01k0z6r1w8f4jy2m7q9v3x5abf";
@@ -1927,8 +1369,6 @@ fn acme_runners_with_build_1() -> Vec<u8> {
     ])
 }
 
-const READ_NATIVE: &str =
-    "GET /api/v2/me/provider-credentials/agl_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
 const READ_OAUTH: &str =
     "GET /api/v2/me/provider-credentials/pgr_01k0z6r1w8f4jy2m7q9v3x5abc?vocabulary=2 HTTP/1.1";
 
@@ -3562,15 +3002,9 @@ fn reconnect_consents_again_and_exits_1_when_the_consent_made_another_grant() {
 
 #[test]
 fn reconnect_refuses_a_revoked_grant_and_an_option_its_provider_does_not_take() {
-    let directory = tempfile::tempdir().unwrap();
-    let login = private_file(directory.path(), "auth.json", CODEX_MATERIAL.as_bytes());
-    let login = login.to_str().unwrap();
     let (server, _directory, credential) = prepared(vec![
         one(&oauth_grant(OAUTH_GRANT_ID, "github", "revoked")),
         one(&oauth_grant(OAUTH_GRANT_ID, "github", "active")),
-        one(&oauth_grant(OAUTH_GRANT_ID, "github", "active")),
-        one(&native_grant(NATIVE_GRANT_ID, "active")),
-        one(&claude_grant(OTHER_NATIVE_GRANT_ID, "active")),
     ]);
     let revoked = run_grant(
         &server,
@@ -3579,62 +3013,19 @@ fn reconnect_refuses_a_revoked_grant_and_an_option_its_provider_does_not_take() 
     );
     assert_eq!(revoked.status.code(), Some(1), "{}", stderr(&revoked));
     assert_eq!(events(&revoked)[0]["outcome"], "credential_not_found");
-    for args in [
-        &["reconnect", OAUTH_GRANT_ID, "--from-file", login][..],
-        &["reconnect", OAUTH_GRANT_ID, "--device"],
-        &["reconnect", NATIVE_GRANT_ID, "--no-wait"],
-        &["reconnect", OTHER_NATIVE_GRANT_ID, "--no-wait"],
-    ] {
-        let output = run_grant(&server, &credential, args);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-        assert!(output.stdout.is_empty(), "{args:?}");
-        if args[1] == OTHER_NATIVE_GRANT_ID {
-            assert!(
-                stderr(&output)
-                    .contains("useful account credential connect claude_code --runner RUNNER"),
-                "{}",
-                stderr(&output)
-            );
-        }
-    }
-    let read_claude = format!(
-        "GET /api/v2/me/provider-credentials/{OTHER_NATIVE_GRANT_ID}?vocabulary=2 HTTP/1.1"
-    );
-    assert_eq!(
-        request_lines(&server.finish()),
-        [
-            READ_OAUTH,
-            READ_OAUTH,
-            READ_OAUTH,
-            READ_NATIVE,
-            &read_claude
-        ]
-    );
-}
 
-// `useful account credential connect codex`: Codex's own sign-in in a private home, or an auth.json the
-// member names, imported for one organization. The fake `codex` and the member's home with its
-// ambient Codex login are at the end of this file.
+    let file = run_grant(
+        &server,
+        &credential,
+        &["reconnect", OAUTH_GRANT_ID, "--from-file", "token"],
+    );
+    assert_eq!(file.status.code(), Some(2), "{}", stderr(&file));
+    assert!(file.stdout.is_empty());
+    assert_eq!(request_lines(&server.finish()), [READ_OAUTH, READ_OAUTH]);
+}
 
 const GLOBEX_ORGANIZATION_ID: &str = "org_01k0z6r1w8f4jy2m7q9v3x5abe";
-const THIRD_NATIVE_GRANT_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abe";
 pub(super) const LIST_MEMBERSHIPS: &str = "GET /api/v1/me/memberships?limit=200 HTTP/1.1";
-const LIST_NATIVE: &str =
-    "GET /api/v2/me/provider-credentials?kind=native&limit=200&vocabulary=2 HTTP/1.1";
-const IMPORT_GRANT: &str = "POST /api/v2/me/provider-credential-imports HTTP/1.1";
-pub(super) const READ_ACME: &str = "GET /api/v1/organizations/acme HTTP/1.1";
-
-fn replace_line(grant_id: &str) -> String {
-    format!("POST /api/v2/me/provider-credentials/{grant_id}/generations HTTP/1.1")
-}
-
-// The member's memberships: an active one in each organization named, and an ended one, which
-// names no slug and makes no organization the member's.
 pub(super) fn memberships(organizations: &[(&str, &str)]) -> Vec<u8> {
     let mut items: Vec<_> = organizations
         .iter()
@@ -3670,138 +3061,31 @@ fn only_acme() -> Vec<u8> {
     memberships(&[(ORGANIZATION_ID, "acme")])
 }
 
-fn codex_grant(id: &str, organization_id: &str, state: &str) -> serde_json::Value {
-    let mut grant = native_grant(id, state);
-    grant["organizationId"] = organization_id.into();
-    if state != "revoked" {
-        grant["runnerId"] = if organization_id == GLOBEX_ORGANIZATION_ID {
-            GLOBEX_RUNNER_ID.into()
-        } else {
-            RUNNER_ID.into()
-        };
-    }
-    grant
-}
+const GRANT_RECONNECT: &[&str] = &["account", "credential", "reconnect"];
 
-// A coding agent's provider and the material the import of its login sends.
-type Login = (&'static str, &'static str);
-const CODEX: Login = ("codex", CODEX_MATERIAL);
-
-// The grant of the provider an import or a replacement answers with, echoing the request's key.
-fn stored(login: Login, status: &str, generation: i64) -> Vec<u8> {
-    stored_in(ORGANIZATION_ID, login, status, generation)
-}
-
-fn stored_in(
-    organization_id: &str,
-    (provider, _): Login,
-    status: &str,
-    generation: i64,
-) -> Vec<u8> {
-    let mut grant = codex_grant(NATIVE_GRANT_ID, organization_id, "active");
-    grant["provider"] = provider.into();
-    grant["generation"] = generation.into();
-    grant["runnerId"] = if organization_id == GLOBEX_ORGANIZATION_ID {
-        GLOBEX_RUNNER_ID.into()
-    } else {
-        RUNNER_ID.into()
-    };
-    http_response_with_headers(
-        status,
-        Some("application/json"),
-        &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
-        &serde_json::to_vec(&with_material(grant)).unwrap(),
-    )
-}
-
-/// Runs `useful account credential connect` from the member's `home` with the fake `program`, when
-/// there is one, and the opener on `PATH`, and standard input `input`. Whatever the outcome, the
-/// member's home is as it was, the temporary sign-in directory is gone and no login reached the
-/// output.
-fn run_native(
+fn run_runner_sign_in(
     server: &ScriptedServer,
     credential: &Path,
     home: &AmbientHome,
-    program: Option<&FakeProgram>,
     place: Place,
     args: &[&str],
     input: Input<'_>,
 ) -> Output {
-    let fake = Fake {
-        program,
-        environment: &[],
-    };
-    run_fake(server, credential, home, fake, place, args, input)
-}
-
-/// The leading words of `useful account credential reconnect`.
-const GRANT_RECONNECT: &[&str] = &["account", "credential", "reconnect"];
-
-/// Runs `useful account credential reconnect` with `args` as [`run_native`] runs `create`, where this
-/// machine has a browser.
-fn run_reconnect(
-    server: &ScriptedServer,
-    credential: &Path,
-    home: &AmbientHome,
-    program: Option<&FakeProgram>,
-    args: &[&str],
-    input: Input<'_>,
-) -> Output {
     let opener = Opener::new(0);
-    let programs: Vec<_> = program.into_iter().collect();
-    let fakes = Fakes {
-        opener: &opener,
-        programs: &programs,
-        environment: &[],
-        checkout: None,
-    };
-    let arguments = [GRANT_RECONNECT, args].concat();
-    let output = run_programs(
+    run_programs(
         server,
         credential,
         home,
-        fakes,
-        Place::Desktop,
-        &arguments,
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        place,
+        &[GRANT_CREATE, args].concat(),
         input,
-    );
-    assert!(opener.opened(0).is_empty());
-    output
-}
-
-/// The fake sign-in program on `PATH`, when there is one, and the variables that choose how it
-/// behaves.
-#[derive(Clone, Copy)]
-struct Fake<'a> {
-    program: Option<&'a FakeProgram>,
-    environment: &'a [(&'a str, &'a str)],
-}
-
-/// [`run_native`] with the variables of `fake` set besides.
-fn run_fake(
-    server: &ScriptedServer,
-    credential: &Path,
-    home: &AmbientHome,
-    Fake {
-        program,
-        environment,
-    }: Fake<'_>,
-    place: Place,
-    args: &[&str],
-    input: Input<'_>,
-) -> Output {
-    let opener = Opener::new(0);
-    let programs: Vec<_> = program.into_iter().collect();
-    let fakes = Fakes {
-        opener: &opener,
-        programs: &programs,
-        environment,
-        checkout: None,
-    };
-    let arguments = [GRANT_CREATE, args].concat();
-    let output = run_programs(server, credential, home, fakes, place, &arguments, input);
-    assert!(opener.opened(0).is_empty());
-    output
+    )
 }
 
 /// The opener and the fake sign-in programs on `PATH`, and the variables that choose how they
@@ -3826,7 +3110,7 @@ struct Checkout<'a> {
 enum Input<'a> {
     /// Nothing: standard input is null, so it is no terminal.
     Null,
-    /// These bytes on a pipe, such as a Claude Code sign-in code or a Codex login.
+    /// These bytes on a pipe, such as a Claude Code sign-in code.
     Piped(&'a [u8]),
     /// A terminal these bytes are typed on.
     Typed(&'a [u8]),
@@ -3850,7 +3134,7 @@ fn typed_output(command: &mut Command, typed: &[u8]) -> Output {
 }
 
 /// Runs `useful` with `arguments`, its command's leading words first, from the member's `home` with
-/// `fakes` and standard input `input`, and checks what [`run_native`] promises of its outcome.
+/// `fakes` and standard input `input`, then checks the ambient logins and output.
 fn run_programs(
     server: &ScriptedServer,
     credential: &Path,
@@ -3893,680 +3177,9 @@ fn run_programs(
             child.wait_with_input(Some(input)).unwrap()
         }
     };
-    assert_no_secret_output(
-        &output,
-        &[
-            SENTINEL,
-            TOKEN,
-            CODEX_SENTINEL,
-            AMBIENT_MARKER,
-            &encoded(CODEX_MATERIAL.as_bytes()),
-        ],
-    );
+    assert_no_secret_output(&output, &[SENTINEL, TOKEN, AMBIENT_MARKER]);
     home.assert_untouched_and_clean();
     output
-}
-
-fn assert_imported(request: &str, runner: &str, (provider, material): Login) {
-    assert!(
-        request.starts_with(&format!("{IMPORT_GRANT}\r\n")),
-        "{request}"
-    );
-    assert!(!header_value(request, "idempotency-key").is_empty());
-    assert_eq!(
-        request_body(request),
-        serde_json::json!({
-            "runnerId": runner,
-            "provider": provider,
-            "recordSchemaVersion": 1,
-            "material": encoded(material.as_bytes())
-        })
-    );
-}
-
-#[test]
-fn create_codex_signs_in_in_a_private_codex_home_and_imports_the_login_it_wrote() {
-    for args in [
-        &["codex", "--runner", RUNNER_ID][..],
-        &["codex", "--runner", RUNNER_ID, "--login", "--json"],
-    ] {
-        let (server, _directory, credential) = prepared(vec![
-            serving_every(),
-            nothing_held(),
-            stored(CODEX, "201 Created", 1),
-        ]);
-        let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-        let home = AmbientHome::new();
-        let output = run_native(
-            &server,
-            &credential,
-            &home,
-            Some(&codex),
-            Place::Desktop,
-            args,
-            Input::Null,
-        );
-
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-        if args.contains(&"--json") {
-            let events = events(&output);
-            assert_eq!(events.len(), 1, "{events:?}");
-            assert_eq!(events[0]["event"], "import_result");
-            assert_eq!(events[0]["outcome"], "imported");
-            assert_eq!(events[0]["credential"]["id"], NATIVE_GRANT_ID);
-            assert_eq!(events[0]["credential"]["generation"], 1);
-        } else {
-            let text = stdout(&output);
-            for fact in [
-                NATIVE_GRANT_ID,
-                "provider: codex",
-                "generation: 1",
-                RUNNER_ID,
-            ] {
-                assert!(text.contains(fact), "{fact}: {text}");
-            }
-        }
-        // The sign-in's own output reaches the member on standard error.
-        assert!(stderr(&output).contains("codex-sign-in-prompt"));
-        assert_eq!(codex.recorded("arguments").unwrap(), "login\n", "{args:?}");
-        let codex_home = std::path::PathBuf::from(codex.recorded("home").unwrap());
-        assert_ne!(codex_home, home.ambient_codex());
-        assert!(codex_home.starts_with(home.temporary.path()));
-        assert!(!codex_home.exists());
-        assert!(
-            codex.recorded("mode").unwrap().starts_with("drwx------"),
-            "{:?}",
-            codex.recorded("mode")
-        );
-        let requests = server.finish();
-        assert_eq!(
-            request_lines(&requests),
-            [READ_SERVED, LIST_NATIVE, IMPORT_GRANT],
-            "{args:?}"
-        );
-        assert_imported(&requests[2], RUNNER_ID, CODEX);
-    }
-}
-
-#[test]
-fn create_codex_signs_in_by_device_code_with_device_or_where_this_machine_has_no_browser() {
-    for (place, args) in [
-        (Place::Remote, &["codex", "--runner", RUNNER_ID][..]),
-        (
-            Place::Desktop,
-            &["codex", "--runner", RUNNER_ID, "--device"],
-        ),
-    ] {
-        let (server, _directory, credential) = prepared(vec![
-            serving_every(),
-            nothing_held(),
-            stored(CODEX, "201 Created", 1),
-        ]);
-        let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-        let home = AmbientHome::new();
-        let output = run_native(
-            &server,
-            &credential,
-            &home,
-            Some(&codex),
-            place,
-            args,
-            Input::Null,
-        );
-
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{place:?}: {}",
-            stderr(&output)
-        );
-        assert_eq!(
-            codex.recorded("arguments").unwrap(),
-            "login --device-auth\n",
-            "{place:?}"
-        );
-        assert!(stderr(&output).contains(DEVICE_CODE_PROMPT), "{place:?}");
-        let requests = server.finish();
-        assert_eq!(
-            request_lines(&requests),
-            [READ_SERVED, LIST_NATIVE, IMPORT_GRANT]
-        );
-        assert_imported(&requests[2], RUNNER_ID, CODEX);
-    }
-}
-
-#[test]
-fn codex_sign_in_skips_relative_directories_and_requires_an_executable_regular_file() {
-    let (server, _directory, credential) = prepared(vec![
-        serving_every(),
-        nothing_held(),
-        stored(CODEX, "201 Created", 1),
-    ]);
-    let opener = Opener::new(0);
-    let home = AmbientHome::new();
-    let relative = FakeProgram::codex(SignIn::Exits(87));
-    let not_executable = FakeProgram::codex(SignIn::Exits(88));
-    fs::set_permissions(
-        not_executable.bin.join("codex"),
-        Permissions::from_mode(0o644),
-    )
-    .unwrap();
-    let not_regular = tempfile::tempdir().unwrap();
-    fs::create_dir(not_regular.path().join("codex")).unwrap();
-    let executable = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let path = std::env::join_paths([
-        opener.directory.path(),
-        Path::new(relative.bin.file_name().unwrap()),
-        not_regular.path(),
-        not_executable.bin.as_path(),
-        executable.bin.as_path(),
-    ])
-    .unwrap();
-    let output = run_programs(
-        &server,
-        &credential,
-        &home,
-        Fakes {
-            opener: &opener,
-            programs: &[],
-            environment: &[("PATH", path.to_str().unwrap())],
-            checkout: Some(Checkout {
-                directory: relative._directory.path(),
-                git: not_regular.path(),
-            }),
-        },
-        Place::Desktop,
-        &[GRANT_CREATE, &["codex", "--runner", RUNNER_ID, "--json"]].concat(),
-        Input::Null,
-    );
-
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(executable.recorded("arguments").unwrap(), "login\n");
-    assert!(relative.recorded("arguments").is_none());
-    assert!(not_executable.recorded("arguments").is_none());
-    assert_eq!(events(&output)[0]["outcome"], "imported");
-    assert_eq!(
-        request_lines(&server.finish()),
-        [READ_SERVED, LIST_NATIVE, IMPORT_GRANT]
-    );
-}
-
-#[test]
-fn codex_uses_device_sign_in_when_ssh_or_an_empty_display_prevents_browser_use() {
-    for (environment, expected) in [
-        (
-            &[("DISPLAY", ":0"), ("SSH_CLIENT", "198.51.100.7 52000 22")][..],
-            "login --device-auth\n",
-        ),
-        (
-            &[("DISPLAY", ":0"), ("SSH_TTY", "/dev/pts/1")][..],
-            "login --device-auth\n",
-        ),
-        (
-            &[("DISPLAY", "")][..],
-            if cfg!(target_os = "linux") {
-                "login --device-auth\n"
-            } else {
-                "login\n"
-            },
-        ),
-    ] {
-        let (server, _directory, credential) = prepared(vec![
-            serving_every(),
-            nothing_held(),
-            stored(CODEX, "201 Created", 1),
-        ]);
-        let opener = Opener::new(0);
-        let home = AmbientHome::new();
-        let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-        let output = run_programs(
-            &server,
-            &credential,
-            &home,
-            Fakes {
-                opener: &opener,
-                programs: &[&codex],
-                environment,
-                checkout: None,
-            },
-            Place::Headless,
-            &[GRANT_CREATE, &["codex", "--runner", RUNNER_ID, "--json"]].concat(),
-            Input::Null,
-        );
-
-        assert!(
-            output.status.success(),
-            "{environment:?}: {}",
-            stderr(&output)
-        );
-        assert_eq!(
-            codex.recorded("arguments").unwrap(),
-            expected,
-            "{environment:?}"
-        );
-        assert_eq!(
-            request_lines(&server.finish()),
-            [READ_SERVED, LIST_NATIVE, IMPORT_GRANT]
-        );
-    }
-}
-
-#[test]
-fn create_codex_imports_a_named_file_or_standard_input_without_running_codex() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = private_file(directory.path(), "auth.json", CODEX_MATERIAL.as_bytes());
-    for (path, input) in [
-        (file.to_str().unwrap(), Input::Null),
-        ("-", Input::Piped(CODEX_MATERIAL.as_bytes())),
-    ] {
-        let (server, _directory, credential) =
-            prepared(vec![nothing_held(), stored(CODEX, "201 Created", 1)]);
-        let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-        let home = AmbientHome::new();
-        let output = run_native(
-            &server,
-            &credential,
-            &home,
-            Some(&codex),
-            Place::Desktop,
-            &["codex", "--runner", RUNNER_ID, "--from-file", path],
-            input,
-        );
-
-        assert_eq!(output.status.code(), Some(0), "{path}: {}", stderr(&output));
-        assert!(stdout(&output).contains(NATIVE_GRANT_ID));
-        assert_eq!(codex.recorded("arguments"), None, "{path}");
-        let requests = server.finish();
-        assert_eq!(request_lines(&requests), [LIST_NATIVE, IMPORT_GRANT]);
-        assert_imported(&requests[1], RUNNER_ID, CODEX);
-    }
-}
-
-#[test]
-fn reconnect_stores_a_named_codex_file_or_standard_input_as_the_grants_next_generation() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = private_file(directory.path(), "auth.json", CODEX_MATERIAL.as_bytes());
-    for (path, input) in [
-        (file.to_str().unwrap(), Input::Null),
-        ("-", Input::Piped(CODEX_MATERIAL.as_bytes())),
-    ] {
-        let (server, _directory, credential) = prepared(vec![
-            one(&codex_grant(NATIVE_GRANT_ID, ORGANIZATION_ID, "active")),
-            stored(CODEX, "200 OK", 3),
-        ]);
-        let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-        let home = AmbientHome::new();
-        let output = run_reconnect(
-            &server,
-            &credential,
-            &home,
-            Some(&codex),
-            &[NATIVE_GRANT_ID, "--from-file", path],
-            input,
-        );
-
-        assert_eq!(output.status.code(), Some(0), "{path}: {}", stderr(&output));
-        let text = stdout(&output);
-        for fact in [&format!("credential: {NATIVE_GRANT_ID}"), "generation: 3"] {
-            assert!(text.contains(fact), "{path}: {fact}: {text}");
-        }
-        assert_eq!(codex.recorded("arguments"), None, "{path}");
-        let requests = server.finish();
-        let replace = replace_line(NATIVE_GRANT_ID);
-        assert_eq!(request_lines(&requests), [READ_NATIVE, replace.as_str()]);
-        assert_eq!(
-            request_body(&requests[1]),
-            serde_json::json!({
-                "recordSchemaVersion": 1,
-                "material": encoded(CODEX_MATERIAL.as_bytes())
-            })
-        );
-    }
-}
-
-// `create codex` refuses a held grant, so the remedy of a sign-in `reconnect` started names
-// `reconnect` with the file, not the `create` that would send the member back here.
-#[test]
-fn reconnect_whose_codex_sign_in_fails_names_reconnect_with_a_file_as_the_remedy() {
-    let (server, _directory, credential) = prepared(vec![
-        one(&codex_grant(NATIVE_GRANT_ID, ORGANIZATION_ID, "active")),
-        serving_every(),
-    ]);
-    let home = AmbientHome::new();
-    // No `codex` is on `PATH`.
-    let output = run_reconnect(
-        &server,
-        &credential,
-        &home,
-        None,
-        &[NATIVE_GRANT_ID],
-        Input::Null,
-    );
-
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    let text = stderr(&output);
-    let again = format!("  useful account credential reconnect {NATIVE_GRANT_ID} --from-file PATH");
-    assert!(text.lines().any(|line| line == again), "{text}");
-    assert!(!text.contains("grant create"), "{text}");
-    assert_eq!(request_lines(&server.finish()), [READ_NATIVE, READ_SERVED]);
-}
-
-#[test]
-fn reconnect_checks_a_named_file_before_any_request() {
-    let directory = tempfile::tempdir().unwrap();
-    let malformed = private_file(directory.path(), "malformed", b"not a Codex login\n");
-    let malformed = malformed.to_str().unwrap();
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let home = AmbientHome::new();
-
-    // A malformed file is refused before anything is sent.
-    let (server, _directory, credential) = prepared(vec![]);
-    let output = run_reconnect(
-        &server,
-        &credential,
-        &home,
-        Some(&codex),
-        &["codex", "--from-file", malformed],
-        Input::Null,
-    );
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert_eq!(codex.recorded("arguments"), None);
-    assert!(server.finish().is_empty());
-}
-
-#[test]
-fn create_reports_an_import_cloud_refuses_with_exit_1_and_its_remedy() {
-    let directory = tempfile::tempdir().unwrap();
-    let file = private_file(directory.path(), "auth.json", CODEX_MATERIAL.as_bytes());
-    let file = file.to_str().unwrap();
-    for (refusal, outcome, remedy) in [
-        (
-            problem("400 Bad Request", 400, "credential-material-invalid"),
-            "material_invalid",
-            None,
-        ),
-        (
-            problem("409 Conflict", 409, "credential-runner-conflict"),
-            "runner_holds_login",
-            Some("useful account credential reconnect"),
-        ),
-        (
-            problem("404 Not Found", 404, "credential-runner-not-found"),
-            "runner_not_found",
-            Some("useful runner list"),
-        ),
-        (
-            problem("409 Conflict", 409, "quantity-limit-reached"),
-            "limit_reached",
-            Some("useful account credential disconnect"),
-        ),
-    ] {
-        for json in [false, true] {
-            let (server, _directory, credential) = prepared(vec![nothing_held(), refusal.clone()]);
-            let home = AmbientHome::new();
-            let mut args = vec!["codex", "--runner", RUNNER_ID, "--from-file", file];
-            if json {
-                args.push("--json");
-            }
-            let output = run_native(
-                &server,
-                &credential,
-                &home,
-                None,
-                Place::Desktop,
-                &args,
-                Input::Null,
-            );
-
-            assert_eq!(
-                output.status.code(),
-                Some(1),
-                "{outcome}: {}",
-                stderr(&output)
-            );
-            if json {
-                let events = events(&output);
-                assert_eq!(events.last().unwrap()["outcome"], outcome, "{events:?}");
-            } else {
-                let text = stderr(&output);
-                let commands: Vec<_> = text
-                    .lines()
-                    .map(str::trim_start)
-                    .filter(|line| line.starts_with("useful "))
-                    .collect();
-                match remedy {
-                    Some(command) => assert!(
-                        commands.iter().any(|line| line.starts_with(command)),
-                        "{outcome}: {text}"
-                    ),
-                    None => assert!(commands.is_empty(), "{outcome}: {text}"),
-                }
-            }
-            assert_eq!(
-                request_lines(&server.finish()),
-                [LIST_NATIVE, IMPORT_GRANT],
-                "{outcome}"
-            );
-        }
-    }
-}
-
-#[test]
-fn create_refuses_an_unsafe_file_or_an_option_the_provider_does_not_take_before_any_request() {
-    use std::os::unix::fs::symlink;
-    let directory = tempfile::tempdir().unwrap();
-    let path = |name: &str, contents: &[u8], mode: u32| {
-        let file = private_file(directory.path(), name, contents);
-        fs::set_permissions(&file, Permissions::from_mode(mode)).unwrap();
-        file.to_str().unwrap().to_owned()
-    };
-    let readable = path("readable.json", CODEX_MATERIAL.as_bytes(), 0o644);
-    let read_only = path("read-only.json", CODEX_MATERIAL.as_bytes(), 0o400);
-    let oversized = path("oversized.json", &vec![b' '; 32 * 1024 + 1], 0o600);
-    let array = path(
-        "array.json",
-        format!("[\"{CODEX_SENTINEL}\"]").as_bytes(),
-        0o600,
-    );
-    let string = path(
-        "string.json",
-        format!("\"{CODEX_SENTINEL}\"").as_bytes(),
-        0o600,
-    );
-    let login = path("auth.json", CODEX_MATERIAL.as_bytes(), 0o600);
-    let alias = directory.path().join("alias.json");
-    symlink(&login, &alias).unwrap();
-    let alias = alias.to_str().unwrap().to_owned();
-    let cases: [&[&str]; 16] = [
-        &["codex", "--runner", RUNNER_ID, "--from-file", &readable],
-        &["codex", "--runner", RUNNER_ID, "--from-file", &read_only],
-        &["codex", "--runner", RUNNER_ID, "--from-file", &alias],
-        &["codex", "--runner", RUNNER_ID, "--from-file", &oversized],
-        &["codex", "--runner", RUNNER_ID, "--from-file", &array],
-        &["codex", "--runner", RUNNER_ID, "--from-file", &string],
-        &["codex", "--runner", RUNNER_ID, "--login", "--device"],
-        &[
-            "codex",
-            "--runner",
-            RUNNER_ID,
-            "--from-file",
-            &login,
-            "--login",
-        ],
-        &["github", "--login"],
-        &["github", "--device"],
-        &["github", "--from-file", &login],
-        &["linear", "--from-file", &login],
-        &["gitlab.com", "--device"],
-        &["claude_code", "--from-file", &login],
-        &["claude_code", "--login"],
-        &["claude_code", "--device"],
-    ];
-    for args in cases {
-        let (server, _directory, credential) = prepared(vec![]);
-        let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-        let home = AmbientHome::new();
-        let output = run_native(
-            &server,
-            &credential,
-            &home,
-            Some(&codex),
-            Place::Desktop,
-            args,
-            Input::Null,
-        );
-
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{args:?}: {}",
-            stderr(&output)
-        );
-        assert!(output.stdout.is_empty(), "{args:?}");
-        // The remedy for a deployment provider names no organization, GitHub's included.
-        if args[0] == "github" {
-            assert!(!stderr(&output).contains("--org"), "{}", stderr(&output));
-        }
-        assert_eq!(codex.recorded("arguments"), None, "{args:?}");
-        assert!(server.finish().is_empty(), "{args:?}");
-    }
-}
-
-#[test]
-fn a_codex_sign_in_that_fails_stores_nothing_and_reports_provider_login_failed() {
-    let cases = [
-        ("exits nonzero", Some(SignIn::Exits(3))),
-        ("writes no login", Some(SignIn::WritesNothing)),
-        ("is interrupted", Some(SignIn::Interrupts)),
-        ("cannot be started", Some(SignIn::CannotStart)),
-        ("is not on PATH", None),
-    ];
-    for (case, sign_in) in cases {
-        let codex = sign_in.map(FakeProgram::codex);
-        for json in [false, true] {
-            let (server, _directory, credential) = prepared(vec![serving_every(), nothing_held()]);
-            let home = AmbientHome::new();
-            let args: &[&str] = if json {
-                &["codex", "--runner", RUNNER_ID, "--json"]
-            } else {
-                &["codex", "--runner", RUNNER_ID]
-            };
-            let output = run_native(
-                &server,
-                &credential,
-                &home,
-                codex.as_ref(),
-                Place::Desktop,
-                args,
-                Input::Null,
-            );
-
-            assert_eq!(output.status.code(), Some(1), "{case}: {}", stderr(&output));
-            if json {
-                let events = events(&output);
-                assert_eq!(events.len(), 1, "{case}: {events:?}");
-                assert_eq!(events[0]["outcome"], "provider_login_failed", "{case}");
-            } else {
-                assert!(output.stdout.is_empty(), "{case}");
-                assert!(stderr(&output).contains("--from-file"), "{case}");
-            }
-            assert_eq!(
-                request_lines(&server.finish()),
-                [READ_SERVED, LIST_NATIVE],
-                "{case}"
-            );
-        }
-    }
-}
-
-#[test]
-fn create_codex_imports_for_a_named_runner_and_lists_its_login() {
-    let directory = tempfile::tempdir().unwrap();
-    let login = private_file(directory.path(), "auth.json", CODEX_MATERIAL.as_bytes());
-    let mut grant = native_grant_in_use();
-    grant["audience"] = "owner_runs".into();
-    let mut elsewhere = grant.clone();
-    elsewhere["id"] = OTHER_NATIVE_GRANT_ID.into();
-    elsewhere["runnerId"] = NEW_RUNNER_ID.into();
-
-    let imported = http_response_with_headers(
-        "201 Created",
-        Some("application/json"),
-        &[("Idempotency-Key", ECHO_IDEMPOTENCY_KEY)],
-        &serde_json::to_vec(&with_material(grant.clone())).unwrap(),
-    );
-    let (server, _directory, credential) = prepared(vec![
-        only_acme(),
-        acme_runners_with_build_1(),
-        page(&[elsewhere], None),
-        imported,
-        page(&[grant], None),
-        predating_served(),
-        nothing_held(),
-        sign_in_page(&[]),
-        organization(),
-    ]);
-    let output = run_grant(
-        &server,
-        &credential,
-        &[
-            "connect",
-            "codex",
-            "--runner",
-            "build-1",
-            "--from-file",
-            login.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let listed = run_grant(&server, &credential, &["list", "--json"]);
-    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
-    let document = json_output(&listed);
-    assert_eq!(document["providerCredentials"][0]["runnerId"], RUNNER_ID);
-
-    let requests = server.finish();
-    let request = requests
-        .iter()
-        .find(|request| request.starts_with(IMPORT_GRANT))
-        .unwrap();
-    assert_eq!(request_body(request)["runnerId"], RUNNER_ID);
-    assert!(request_body(request).get("organization").is_none());
-}
-
-#[test]
-fn create_codex_requires_a_runner_and_refuses_a_second_login_there() {
-    let (server, _directory, credential) = prepared(vec![]);
-    let output = run_grant(&server, &credential, &["connect", "codex"]);
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("--runner"));
-    assert!(server.finish().is_empty());
-
-    let mut grant = native_grant_in_use();
-    grant["runnerId"] = RUNNER_ID.into();
-    let (server, _directory, credential) = prepared(vec![
-        serving_every(),
-        only_acme(),
-        acme_runners_with_build_1(),
-        page(&[grant], None),
-    ]);
-    let output = run_grant(
-        &server,
-        &credential,
-        &["connect", "codex", "--runner", "build-1"],
-    );
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("reconnect"));
-    assert!(
-        server
-            .finish()
-            .iter()
-            .all(|request| request.starts_with("GET "))
-    );
 }
 
 #[test]
@@ -4608,144 +3221,11 @@ fn create_of_an_oauth_provider_reads_no_organization_the_variable_names() {
     }
 }
 
-#[test]
-fn create_codex_refuses_the_login_held_on_the_runner_and_reconnect_renews_it() {
-    let held = || {
-        page(
-            &[
-                codex_grant(NATIVE_GRANT_ID, ORGANIZATION_ID, "active"),
-                codex_grant(OTHER_NATIVE_GRANT_ID, GLOBEX_ORGANIZATION_ID, "active"),
-                codex_grant(THIRD_NATIVE_GRANT_ID, ORGANIZATION_ID, "revoked"),
-            ],
-            None,
-        )
-    };
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let home = AmbientHome::new();
-
-    let (server, _directory, credential) = prepared(vec![serving_every(), held()]);
-    let refused = run_native(
-        &server,
-        &credential,
-        &home,
-        Some(&codex),
-        Place::Desktop,
-        &["codex", "--runner", RUNNER_ID],
-        Input::Null,
-    );
-    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
-    let text = stderr(&refused);
-    assert!(text.contains(&reconnect_line(NATIVE_GRANT_ID)), "{text}");
-    assert!(!text.contains(OTHER_NATIVE_GRANT_ID), "{text}");
-    assert_eq!(codex.recorded("arguments"), None);
-    assert_eq!(request_lines(&server.finish()), [READ_SERVED, LIST_NATIVE]);
-
-    // On a terminal too, with no question.
-    let (server, _directory, credential) = prepared(vec![serving_every(), held()]);
-    let opener = Opener::new(0);
-    let mut command = create_command(
-        &server,
-        &credential,
-        &opener,
-        Place::Desktop,
-        &["codex", "--runner", RUNNER_ID],
-    );
-    command
-        .env(
-            "PATH",
-            std::env::join_paths([opener.directory.path(), codex.bin.as_path()]).unwrap(),
-        )
-        .envs(home.variables());
-    let (transcript, output) = on_terminal(command, &[]);
-    assert_eq!(output.status.code(), Some(2), "{transcript}");
-    assert!(!transcript.contains("[y/N]"), "{transcript}");
-    assert!(
-        transcript.contains(&reconnect_line(NATIVE_GRANT_ID)),
-        "{transcript}"
-    );
-    assert_eq!(codex.recorded("arguments"), None);
-    assert_eq!(request_lines(&server.finish()), [READ_SERVED, LIST_NATIVE]);
-
-    // `reconnect` runs the sign-in and stores it as the grant's next generation; a lost answer
-    // is replayed once under the same key.
-    let (server, _directory, credential) = prepared(vec![
-        one(&codex_grant(NATIVE_GRANT_ID, ORGANIZATION_ID, "active")),
-        serving_every(),
-        Vec::new(),
-        stored(CODEX, "200 OK", 3),
-    ]);
-    let replaced = run_reconnect(
-        &server,
-        &credential,
-        &home,
-        Some(&codex),
-        &[NATIVE_GRANT_ID, "--json"],
-        Input::Null,
-    );
-    assert_eq!(replaced.status.code(), Some(0), "{}", stderr(&replaced));
-    let events = events(&replaced);
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0]["outcome"], "replaced");
-    assert_eq!(events[0]["credential"]["id"], NATIVE_GRANT_ID);
-    assert_eq!(events[0]["credential"]["generation"], 3);
-    assert_eq!(codex.recorded("arguments").unwrap(), "login\n");
-    let requests = server.finish();
-    let replace = replace_line(NATIVE_GRANT_ID);
-    assert_eq!(
-        request_lines(&requests),
-        [READ_NATIVE, READ_SERVED, &replace, &replace]
-    );
-    for request in &requests[2..] {
-        assert_eq!(
-            request_body(request),
-            serde_json::json!({
-                "recordSchemaVersion": 1,
-                "material": encoded(CODEX_MATERIAL.as_bytes())
-            })
-        );
-    }
-    assert_eq!(
-        header_value(&requests[2], "idempotency-key"),
-        header_value(&requests[3], "idempotency-key")
-    );
-}
-
-#[test]
-fn create_codex_starts_no_sign_in_without_a_session() {
-    let server = ScriptedServer::respond(vec![]);
-    let directory = private_credential_directory();
-    let credential = directory.path().join("credentials.json");
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let home = AmbientHome::new();
-    let output = run_native(
-        &server,
-        &credential,
-        &home,
-        Some(&codex),
-        Place::Desktop,
-        &["codex", "--runner", RUNNER_ID, "--json"],
-        Input::Null,
-    );
-
-    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
-    assert_eq!(events(&output)[0]["outcome"], "unauthenticated");
-    assert_eq!(codex.recorded("arguments"), None);
-    assert!(server.finish().is_empty());
-}
-
-// `useful account credential connect claude_code`: sign in on the named runner.
-
-fn claude_grant(id: &str, state: &str) -> serde_json::Value {
-    let mut grant = codex_grant(id, ORGANIZATION_ID, state);
-    grant["provider"] = "claude_code".into();
-    grant
-}
-
-fn sign_in_session(state: &str, method: &str, sso: bool) -> serde_json::Value {
+fn sign_in_session(provider: &str, state: &str, method: &str, sso: bool) -> serde_json::Value {
     json!({
         "id": sign_in::SESSION_ID,
         "runnerId": RUNNER_ID,
-        "provider": "claude_code",
+        "provider": provider,
         "method": method,
         "sso": sso,
         "state": state,
@@ -4754,13 +3234,13 @@ fn sign_in_session(state: &str, method: &str, sso: bool) -> serde_json::Value {
     })
 }
 
-fn sign_in_record() -> serde_json::Value {
+fn sign_in_record(provider: &str) -> serde_json::Value {
     json!({
         "id": sign_in::SIGN_IN_ID,
         "runnerId": RUNNER_ID,
         "runnerName": "build-1",
         "organizationId": ORGANIZATION_ID,
-        "provider": "claude_code",
+        "provider": provider,
         "generation": 1,
         "state": "active",
         "owner": "member",
@@ -4783,13 +3263,18 @@ fn sign_in_mutation(status: &str, body: serde_json::Value) -> Vec<u8> {
     )
 }
 
-fn completed_sign_in(method: &str, sso: bool, sign_in: serde_json::Value) -> [Vec<u8>; 4] {
-    let mut awaiting = sign_in_session("awaiting_code", method, sso);
+fn completed_sign_in(
+    provider: &str,
+    method: &str,
+    sso: bool,
+    sign_in: serde_json::Value,
+) -> [Vec<u8>; 4] {
+    let mut awaiting = sign_in_session(provider, "awaiting_code", method, sso);
     awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
     awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
     let mut submitted = awaiting.clone();
     submitted["state"] = json!("code_submitted");
-    let mut completed = sign_in_session("completed", method, sso);
+    let mut completed = sign_in_session(provider, "completed", method, sso);
     completed["signInId"] = sign_in["id"].clone();
     [
         sign_in_mutation("201 Created", awaiting),
@@ -4825,13 +3310,13 @@ fn ended_sign_in(mut sign_in: serde_json::Value, removal: &str) -> serde_json::V
 
 #[test]
 fn list_reports_runner_sign_ins_and_offers_to_connect_only_when_none_are_listed() {
-    let mut needs_attention = sign_in_record();
+    let mut needs_attention = sign_in_record("claude_code");
     needs_attention["state"] = json!("needs_attention");
     needs_attention["reason"] = json!("expired");
     needs_attention["report"] = json!({
         "state": "signed_out", "reportedAt": "2026-12-04T01:00:40Z"
     });
-    let mut other = sign_in_record();
+    let mut other = sign_in_record("claude_code");
     other["id"] = json!(OTHER_SIGN_IN_ID);
     other["runnerId"] = json!(ENDED_RUNNER_ID);
     other["runnerName"] = json!("build-2");
@@ -4840,11 +3325,10 @@ fn list_reports_runner_sign_ins_and_offers_to_connect_only_when_none_are_listed(
     let confirmed = ended_sign_in(other, "confirmed");
     let list = |sign_ins: &[serde_json::Value]| {
         [
-            page(&[claude_grant(NATIVE_GRANT_ID, "active")], None),
+            nothing_held(),
             predating_served(),
             nothing_held(),
             sign_in_page(sign_ins),
-            organization(),
         ]
     };
     let records = [needs_attention, pending, confirmed.clone()];
@@ -4914,21 +3398,14 @@ fn list_reports_runner_sign_ins_and_offers_to_connect_only_when_none_are_listed(
     assert!(human.contains("useful account credential connect claude_code --runner RUNNER"));
     assert_eq!(
         request_lines(&server.finish()),
-        [
-            LIST_FIRST_PAGE,
-            READ_SERVED,
-            LIST_SECRETS,
-            LIST_SIGN_INS,
-            READ_ORGANIZATION,
-        ]
-        .repeat(4)
+        [LIST_FIRST_PAGE, READ_SERVED, LIST_SECRETS, LIST_SIGN_INS,].repeat(4)
     );
 }
 
 #[test]
 fn show_resolves_one_sign_in_by_id_or_runner_and_explains_other_selections() {
-    let sign_in = sign_in_record();
-    let mut other = sign_in_record();
+    let sign_in = sign_in_record("claude_code");
+    let mut other = sign_in_record("claude_code");
     other["id"] = json!(OTHER_SIGN_IN_ID);
     other["runnerId"] = json!(ENDED_RUNNER_ID);
     other["runnerName"] = json!("build-2");
@@ -4987,7 +3464,7 @@ fn show_resolves_one_sign_in_by_id_or_runner_and_explains_other_selections() {
     );
     for (command, target) in [
         ("show", sign_in::SIGN_IN_ID),
-        ("reconnect", "codex"),
+        ("reconnect", OAUTH_GRANT_ID),
         ("disconnect", "github"),
     ] {
         let refused = run_grant(
@@ -5012,7 +3489,7 @@ fn show_resolves_one_sign_in_by_id_or_runner_and_explains_other_selections() {
 
 #[test]
 fn reconnect_claude_code_by_runner_uses_that_sign_in() {
-    let original = sign_in_record();
+    let original = sign_in_record("claude_code");
     let mut renewed = original.clone();
     renewed["generation"] = json!(2);
     let mut other = original.clone();
@@ -5020,7 +3497,7 @@ fn reconnect_claude_code_by_runner_uses_that_sign_in() {
     other["runnerId"] = json!(ENDED_RUNNER_ID);
     other["runnerName"] = json!("build-2");
     let mut responses = vec![sign_in_page(&[other, original])];
-    responses.extend(completed_sign_in("claudeai", false, renewed));
+    responses.extend(completed_sign_in("claude_code", "claudeai", false, renewed));
     let (server, _directory, credential) = prepared(responses);
     let opener = Opener::new(0);
     let output = run_programs(
@@ -5065,9 +3542,14 @@ fn reconnect_claude_code_by_runner_uses_that_sign_in() {
 // SC-SIGNIN-4
 #[test]
 fn a_member_connects_lists_and_disconnects_a_sign_in_then_sees_its_confirmed_removal() {
-    let sign_in = sign_in_record();
+    let sign_in = sign_in_record("claude_code");
     let mut responses = vec![only_acme(), acme_runners_with_build_1(), sign_in_page(&[])];
-    responses.extend(completed_sign_in("claudeai", false, sign_in.clone()));
+    responses.extend(completed_sign_in(
+        "claude_code",
+        "claudeai",
+        false,
+        sign_in.clone(),
+    ));
     responses.extend([
         page(&[], None),
         predating_served(),
@@ -5127,6 +3609,648 @@ fn a_member_connects_lists_and_disconnects_a_sign_in_then_sees_its_confirmed_rem
     assert!(!header_value(&requests[12], "idempotency-key").is_empty());
 }
 
+fn codex_device_session(state: &str) -> serde_json::Value {
+    let mut session = sign_in_session("codex", state, "device_code", false);
+    if state == "awaiting_approval" {
+        session["authorizationUrl"] = json!(sign_in::DEVICE_ADDRESS);
+        session["userCode"] = json!(sign_in::DEVICE_CODE);
+    }
+    session
+}
+
+fn completed_codex_device_sign_in() -> [Vec<u8>; 3] {
+    let mut completed = codex_device_session("completed");
+    completed["signInId"] = json!(sign_in::SIGN_IN_ID);
+    [
+        sign_in_mutation("201 Created", codex_device_session("awaiting_approval")),
+        polled(completed),
+        polled(sign_in_record("codex")),
+    ]
+}
+
+const CONNECT_CODEX_ON_BUILD_1: &[&str] =
+    &["codex", "--runner", "build-1", "--org", ORGANIZATION_ID];
+
+#[test]
+fn named_codex_sign_in_selection_shows_and_disconnects_only_codex_on_the_runner() {
+    let codex = sign_in_record("codex");
+    let mut other_codex = codex.clone();
+    other_codex["id"] = json!(OTHER_SIGN_IN_ID);
+    other_codex["runnerId"] = json!(ENDED_RUNNER_ID);
+    other_codex["runnerName"] = json!("build-2");
+    let mut claude = sign_in_record("claude_code");
+    claude["id"] = json!(CONFIRMED_SIGN_IN_ID);
+    let records = sign_in_page(&[claude, codex.clone(), other_codex]);
+    let (server, _directory, credential) = prepared(vec![
+        records.clone(),
+        records.clone(),
+        records.clone(),
+        records,
+        deleted(),
+        polled(ended_sign_in(codex, "pending")),
+    ]);
+    let shown = run_grant(
+        &server,
+        &credential,
+        &["show", "codex", "--runner", "build-1", "--json"],
+    );
+    assert_eq!(shown.status.code(), Some(0), "{}", stderr(&shown));
+    let document = json_output(&shown);
+    assert_eq!(document["signIn"]["id"], sign_in::SIGN_IN_ID);
+    assert_eq!(document["signIn"]["provider"], "codex");
+
+    let ambiguous = run_grant(&server, &credential, &["show", "codex", "--json"]);
+    assert_eq!(ambiguous.status.code(), Some(2), "{}", stderr(&ambiguous));
+    let document = json_output(&ambiguous);
+    assert_eq!(document["provider"], "codex");
+    assert_eq!(
+        document["runnerSignIns"],
+        json!([
+            {"id": sign_in::SIGN_IN_ID, "runnerId": RUNNER_ID, "runnerName": "build-1"},
+            {"id": OTHER_SIGN_IN_ID, "runnerId": ENDED_RUNNER_ID, "runnerName": "build-2"}
+        ])
+    );
+    let missing = run_grant(
+        &server,
+        &credential,
+        &["show", "codex", "--runner", "build-3"],
+    );
+    assert_eq!(missing.status.code(), Some(1), "{}", stderr(&missing));
+    assert!(stderr(&missing).contains("useful account credential connect codex --runner build-3"));
+
+    let disconnected = run_grant(
+        &server,
+        &credential,
+        &[
+            "disconnect",
+            "codex",
+            "--runner",
+            "build-1",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        disconnected.status.code(),
+        Some(0),
+        "{}",
+        stderr(&disconnected)
+    );
+    let document = json_output(&disconnected);
+    assert_eq!(document["signIn"]["id"], sign_in::SIGN_IN_ID);
+    assert_eq!(document["signIn"]["removal"]["state"], "pending");
+    assert_eq!(
+        request_lines(&server.finish()),
+        [
+            LIST_SIGN_INS,
+            LIST_SIGN_INS,
+            LIST_SIGN_INS,
+            LIST_SIGN_INS,
+            END_SIGN_IN,
+            READ_SIGN_IN
+        ]
+    );
+}
+
+#[test]
+fn named_codex_sign_in_reconnect_uses_device_approval_and_advances_its_generation() {
+    let original = sign_in_record("codex");
+    let mut renewed = original.clone();
+    renewed["generation"] = json!(2);
+    let mut claude = sign_in_record("claude_code");
+    claude["id"] = json!(OTHER_SIGN_IN_ID);
+    let mut completed = codex_device_session("completed");
+    completed["signInId"] = json!(sign_in::SIGN_IN_ID);
+    let (server, _directory, credential) = prepared(vec![
+        sign_in_page(&[claude, original]),
+        sign_in_mutation("201 Created", codex_device_session("awaiting_approval")),
+        polled(completed),
+        polled(renewed),
+    ]);
+    let output = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &Opener::new(0),
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Headless,
+        &[GRANT_RECONNECT, &["codex", "--runner", "build-1", "--json"]].concat(),
+        Input::Null,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let events = events(&output);
+    let result = &events.last().unwrap()["signIn"];
+    assert_eq!(result["id"], sign_in::SIGN_IN_ID);
+    assert_eq!(result["generation"], 2);
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_SIGN_INS,
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN
+        ]
+    );
+    let request = request_body(&requests[1]);
+    assert_eq!(request["runnerId"], RUNNER_ID);
+    assert_eq!(request["provider"], "codex");
+    assert_eq!(request["method"], "device_code");
+}
+
+#[test]
+fn codex_list_status_tracks_visible_sign_ins_and_names_the_reconnect_command() {
+    let mut codex = sign_in_record("codex");
+    codex["state"] = json!("needs_attention");
+    codex["reason"] = json!("refused");
+    codex["report"] = json!({
+        "state": "signed_out", "reportedAt": "2026-12-04T01:00:40Z"
+    });
+    let mut claude = sign_in_record("claude_code");
+    claude["id"] = json!(OTHER_SIGN_IN_ID);
+    let list = |sign_ins: &[serde_json::Value]| {
+        [
+            page(&[], None),
+            predating_served(),
+            nothing_held(),
+            sign_in_page(sign_ins),
+        ]
+    };
+    let records = [codex.clone(), claude.clone()];
+    let (server, _directory, credential) = prepared(
+        [
+            list(&records),
+            list(&records),
+            list(&[ended_sign_in(codex, "confirmed"), claude]),
+        ]
+        .concat(),
+    );
+    let listed = json_output(&run_grant(&server, &credential, &["list", "--json"]));
+    assert_eq!(listed["runnerSignIns"][0]["provider"], "codex");
+    assert_eq!(listed["runnerSignIns"][0]["nextAction"], "reconnect");
+    assert_eq!(listed["runnerSignIns"][1]["provider"], "claude_code");
+    assert!(
+        !listed["notConnected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["provider"] == "codex" || entry["provider"] == "claude_code")
+    );
+    let human = stdout(&run_grant(&server, &credential, &["list"]));
+    assert!(human.contains("useful account credential reconnect codex --runner build-1"));
+
+    let missing = json_output(&run_grant(&server, &credential, &["list", "--json"]));
+    assert_eq!(missing["runnerSignIns"].as_array().unwrap().len(), 1);
+    let missing_providers = missing["notConnected"].as_array().unwrap();
+    assert!(missing_providers.contains(&not_connected("codex")));
+    assert!(!missing_providers.contains(&not_connected("claude_code")));
+    assert_eq!(
+        request_lines(&server.finish()),
+        [LIST_FIRST_PAGE, READ_SERVED, LIST_SECRETS, LIST_SIGN_INS].repeat(3)
+    );
+}
+
+// SC-SIGNIN-17
+#[test]
+fn connect_codex_on_a_runner_waits_for_device_approval_without_reading_a_code() {
+    for json in [false, true] {
+        let mut completed = codex_device_session("completed");
+        completed["signInId"] = json!(sign_in::SIGN_IN_ID);
+        let (server, _directory, credential) = prepared(vec![
+            acme_runners_with_build_1(),
+            sign_in_page(&[sign_in_record("claude_code")]),
+            sign_in_mutation("201 Created", codex_device_session("starting")),
+            polled(codex_device_session("awaiting_approval")),
+            polled(codex_device_session("awaiting_approval")),
+            polled(completed),
+            polled(sign_in_record("codex")),
+        ]);
+        let mut args = CONNECT_CODEX_ON_BUILD_1.to_vec();
+        if json {
+            args.push("--json");
+        }
+        let output = run_create(
+            &server,
+            &credential,
+            &Opener::new(0),
+            Place::Headless,
+            &args,
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        if json {
+            let events = events(&output);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["outcome"], "awaiting_approval");
+            assert_eq!(events[0]["authorizationUrl"], sign_in::DEVICE_ADDRESS);
+            assert_eq!(events[0]["userCode"], sign_in::DEVICE_CODE);
+            assert_eq!(events[0]["method"], "device_code");
+            assert_eq!(events[1]["outcome"], "signed_in");
+            assert_eq!(events[1]["signIn"]["provider"], "codex");
+            assert_eq!(events[1]["signIn"]["runnerName"], "build-1");
+        } else {
+            let shown = stdout(&output);
+            assert_eq!(shown.matches(sign_in::DEVICE_ADDRESS).count(), 1, "{shown}");
+            assert_eq!(shown.matches(sign_in::DEVICE_CODE).count(), 1, "{shown}");
+            for value in ["--paste", "Codex", "build-1", sign_in::SIGN_IN_ID] {
+                assert!(shown.contains(value), "{shown}");
+            }
+        }
+        let requests = server.finish();
+        assert_eq!(
+            request_lines(&requests),
+            [
+                LIST_ACME_RUNNERS,
+                LIST_SIGN_INS,
+                START_SIGN_IN,
+                READ_SIGN_IN_SESSION,
+                READ_SIGN_IN_SESSION,
+                READ_SIGN_IN_SESSION,
+                READ_SIGN_IN,
+            ]
+        );
+        let request = request_body(&requests[2]);
+        assert_eq!(request["runnerId"], RUNNER_ID);
+        assert_eq!(request["provider"], "codex");
+        assert_eq!(request["method"], "device_code");
+    }
+}
+
+// SC-SIGNIN-18
+#[test]
+fn connect_codex_paste_submits_the_sealed_redirect_address() {
+    use ring::{agreement, rand};
+
+    let private =
+        agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rand::SystemRandom::new())
+            .unwrap();
+    let public = private.compute_public_key().unwrap();
+    let awaiting = codex_browser_awaiting_code(public.as_ref());
+    let mut submitted = awaiting.clone();
+    submitted["state"] = json!("code_submitted");
+    let mut completed = sign_in_session("codex", "completed", "browser", false);
+    completed["signInId"] = json!(sign_in::SIGN_IN_ID);
+    let (server, _directory, credential) = prepared(vec![
+        acme_runners_with_build_1(),
+        sign_in_page(&[]),
+        sign_in_mutation(
+            "201 Created",
+            sign_in_session("codex", "starting", "browser", false),
+        ),
+        polled(awaiting),
+        sign_in_mutation("200 OK", submitted),
+        polled(completed),
+        polled(sign_in_record("codex")),
+    ]);
+
+    let redirect = "http://localhost:1455/auth/callback?code=paste-fixture&state=runner-fixture";
+    let input = format!("{redirect}\nunused line\n");
+    let opener = Opener::new(0);
+    let output = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &opener,
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Desktop,
+        &[GRANT_CREATE, CONNECT_CODEX_ON_BUILD_1, &["--paste"]].concat(),
+        Input::Piped(input.as_bytes()),
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_no_secret_output(&output, &[redirect]);
+    let shown = stdout(&output);
+    assert_eq!(
+        shown.matches(CODEX_BROWSER_AUTHORIZATION_URL).count(),
+        1,
+        "{shown}"
+    );
+    assert!(shown.contains(sign_in::SIGN_IN_ID), "{shown}");
+    assert_eq!(
+        opener.opened(1),
+        [format!("1 {CODEX_BROWSER_AUTHORIZATION_URL}")]
+    );
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_ACME_RUNNERS,
+            LIST_SIGN_INS,
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            SIGN_IN_CODE,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN,
+        ]
+    );
+    let request = request_body(&requests[2]);
+    assert_eq!(request["provider"], "codex");
+    assert_eq!(request["method"], "browser");
+    let code = request_body(&requests[4]);
+    let sealed = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        code["sealedCode"].as_str().unwrap(),
+    )
+    .unwrap();
+    let opened = sign_in::open_code(private, public.as_ref(), sign_in::SESSION_ID, sealed);
+    assert_eq!(opened, redirect.as_bytes());
+}
+
+const CODEX_BROWSER_AUTHORIZATION_URL: &str =
+    "https://auth.openai.com/oauth/authorize?state=runner-fixture";
+
+fn codex_browser_awaiting_code(public_key: &[u8]) -> serde_json::Value {
+    let mut session = sign_in_session("codex", "awaiting_code", "browser", false);
+    session["authorizationUrl"] = json!(CODEX_BROWSER_AUTHORIZATION_URL);
+    session["runnerPublicKey"] = json!(encoded(public_key));
+    session
+}
+
+#[test]
+fn connect_codex_paste_cancels_without_submitting_an_invalid_redirect_address() {
+    for redirect in [
+        "https://localhost:1455/auth/callback?code=fixture&state=fixture",
+        "http://example.com:1455/auth/callback?code=fixture&state=fixture",
+        "http://localhost/auth/callback?code=fixture&state=fixture",
+        "http://localhost:1455/success",
+    ] {
+        let (server, _directory, credential) = prepared(vec![
+            acme_runners_with_build_1(),
+            sign_in_page(&[]),
+            sign_in_mutation("201 Created", codex_browser_awaiting_code(&[9; 32])),
+            sign_in_mutation(
+                "200 OK",
+                sign_in_session("codex", "cancelled", "browser", false),
+            ),
+        ]);
+        let output = run_runner_sign_in(
+            &server,
+            &credential,
+            &AmbientHome::new(),
+            Place::Headless,
+            &[CONNECT_CODEX_ON_BUILD_1, &["--paste", "--json"]].concat(),
+            Input::Piped(redirect.as_bytes()),
+        );
+
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_no_secret_output(&output, &[redirect]);
+        let events = events(&output);
+        assert_eq!(events[0]["outcome"], "awaiting_code");
+        assert_eq!(events[1]["outcome"], "address_invalid");
+        assert_eq!(
+            request_lines(&server.finish()),
+            [
+                LIST_ACME_RUNNERS,
+                LIST_SIGN_INS,
+                START_SIGN_IN,
+                CANCEL_SIGN_IN
+            ]
+        );
+    }
+}
+
+#[test]
+fn codex_refuses_removed_import_options_before_sending_requests() {
+    let (server, directory, credential) =
+        prepared(vec![problem("403 Forbidden", 403, "forbidden")]);
+    let file = private_file(directory.path(), "auth.json", br#"{"tokens": {}}"#);
+    let file = file.to_str().unwrap();
+    let attempts = [
+        &["connect", "codex", "--runner", "build-1", "--login"][..],
+        &["connect", "codex", "--runner", "build-1", "--device"],
+        &[
+            "connect",
+            "codex",
+            "--runner",
+            "build-1",
+            "--from-file",
+            file,
+        ],
+        &[
+            "reconnect",
+            "codex",
+            "--runner",
+            "build-1",
+            "--from-file",
+            file,
+        ],
+    ];
+    for args in attempts {
+        let output = run_grant(&server, &credential, args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert_only_list_reached_server(server, &credential);
+}
+
+#[test]
+fn connect_refuses_browser_sign_in_options_for_the_other_agent_before_requests() {
+    for (provider, option) in [
+        ("claude_code", "--paste"),
+        ("codex", "--console"),
+        ("codex", "--sso"),
+    ] {
+        let (server, _directory, credential) = prepared(vec![]);
+        let output = run_grant(
+            &server,
+            &credential,
+            &["connect", provider, "--runner", "build-1", option],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(server.finish().is_empty());
+    }
+}
+
+#[test]
+fn reconnect_refuses_the_other_agents_option_for_names_and_ids() {
+    for (agent, option) in [
+        ("claude_code", "--paste"),
+        ("codex", "--console"),
+        ("codex", "--sso"),
+    ] {
+        let (server, _directory, credential) = prepared(vec![]);
+        let output = run_grant(
+            &server,
+            &credential,
+            &["reconnect", agent, "--runner", "build-1", option],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains(option));
+        assert!(server.finish().is_empty());
+
+        let (server, _directory, credential) = prepared(vec![polled(sign_in_record(agent))]);
+        let output = run_grant(
+            &server,
+            &credential,
+            &["reconnect", sign_in::SIGN_IN_ID, option],
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains(option));
+        assert_eq!(request_lines(&server.finish()), [READ_SIGN_IN]);
+    }
+}
+
+#[test]
+fn reconnect_codex_paste_selects_the_browser_method_for_a_sign_in_id() {
+    let original = sign_in_record("codex");
+    let awaiting = codex_browser_awaiting_code(&[9; 32]);
+    let mut submitted = awaiting.clone();
+    submitted["state"] = json!("code_submitted");
+    let mut completed = sign_in_session("codex", "completed", "browser", false);
+    completed["signInId"] = json!(sign_in::SIGN_IN_ID);
+    let mut renewed = original.clone();
+    renewed["generation"] = json!(2);
+    let (server, _directory, credential) = prepared(vec![
+        polled(original),
+        sign_in_mutation("201 Created", awaiting),
+        sign_in_mutation("200 OK", submitted),
+        polled(completed),
+        polled(renewed),
+    ]);
+    let output = run_programs(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Fakes {
+            opener: &Opener::new(0),
+            programs: &[],
+            environment: &[],
+            checkout: None,
+        },
+        Place::Headless,
+        &[GRANT_RECONNECT, &[sign_in::SIGN_IN_ID, "--paste", "--json"]].concat(),
+        Input::Piped(b"http://127.0.0.1:1455/auth/callback?code=fixture&state=fixture\n"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let events = events(&output);
+    assert_eq!(events.last().unwrap()["signIn"]["generation"], 2);
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            READ_SIGN_IN,
+            START_SIGN_IN,
+            SIGN_IN_CODE,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN
+        ]
+    );
+    assert_eq!(request_body(&requests[1])["method"], "browser");
+}
+
+#[test]
+fn connect_codex_reports_a_device_session_that_ends_without_signing_in() {
+    for (state, outcome) in [
+        ("failed", "sign_in_failed"),
+        ("expired", "sign_in_expired"),
+        ("cancelled", "sign_in_cancelled"),
+    ] {
+        let mut ended = codex_device_session(state);
+        if state == "failed" {
+            ended["failureReason"] = json!("sign_in_incomplete");
+        }
+        let (server, _directory, credential) = prepared(vec![
+            acme_runners_with_build_1(),
+            sign_in_page(&[]),
+            sign_in_mutation("201 Created", codex_device_session("awaiting_approval")),
+            polled(ended),
+        ]);
+        let output = run_create(
+            &server,
+            &credential,
+            &Opener::new(0),
+            Place::Headless,
+            &[CONNECT_CODEX_ON_BUILD_1, &["--json"]].concat(),
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(events(&output).last().unwrap()["outcome"], outcome);
+        assert_eq!(
+            request_lines(&server.finish()),
+            [
+                LIST_ACME_RUNNERS,
+                LIST_SIGN_INS,
+                START_SIGN_IN,
+                READ_SIGN_IN_SESSION
+            ]
+        );
+    }
+}
+
+#[test]
+fn connect_codex_cancels_the_device_session_on_interrupt() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let (server, _directory, credential) = prepared(vec![
+        sign_in_page(&[]),
+        sign_in_mutation("201 Created", codex_device_session("awaiting_approval")),
+        sign_in_mutation("200 OK", codex_device_session("cancelled")),
+    ]);
+    let opener = Opener::new(0);
+    let mut child = create_command(
+        &server,
+        &credential,
+        &opener,
+        Place::Desktop,
+        &["codex", "--runner", RUNNER_ID, "--json"],
+    )
+    .env_remove("USEFUL_TEST_POLL_INTERVAL_MILLISECONDS")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn_buffered()
+    .unwrap();
+    assert_eq!(opener.opened(1), [format!("1 {}", sign_in::DEVICE_ADDRESS)]);
+    kill_process(
+        Pid::from_raw(child.id().try_into().unwrap()).unwrap(),
+        Signal::INT,
+    )
+    .unwrap();
+    poll_until(
+        "the interrupted device sign-in exiting",
+        || child.try_wait().unwrap(),
+        Option::is_some,
+    );
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{}", stderr(&output));
+    assert_eq!(events(&output).last().unwrap()["outcome"], "interrupted");
+    assert_eq!(
+        request_lines(&server.finish()),
+        [LIST_SIGN_INS, START_SIGN_IN, CANCEL_SIGN_IN]
+    );
+}
+
+#[test]
+fn connect_codex_refuses_to_replace_an_unended_codex_sign_in() {
+    let (server, _directory, credential) = prepared(vec![
+        acme_runners_with_build_1(),
+        sign_in_page(&[sign_in_record("codex")]),
+    ]);
+    let output = run_create(
+        &server,
+        &credential,
+        &Opener::new(0),
+        Place::Headless,
+        CONNECT_CODEX_ON_BUILD_1,
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("useful account credential reconnect codex --runner build-1"));
+    assert_eq!(
+        request_lines(&server.finish()),
+        [LIST_ACME_RUNNERS, LIST_SIGN_INS]
+    );
+}
+
 #[test]
 fn connect_claude_code_signs_in_on_a_runner_without_running_claude_locally() {
     use ring::{agreement, rand};
@@ -5135,12 +4259,12 @@ fn connect_claude_code_signs_in_on_a_runner_without_running_claude_locally() {
         agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rand::SystemRandom::new())
             .unwrap();
     let public = private.compute_public_key().unwrap();
-    let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+    let mut awaiting = sign_in_session("claude_code", "awaiting_code", "claudeai", false);
     awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
     awaiting["runnerPublicKey"] = json!(encoded(public.as_ref()));
     let mut submitted = awaiting.clone();
     submitted["state"] = json!("code_submitted");
-    let mut completed = sign_in_session("completed", "claudeai", false);
+    let mut completed = sign_in_session("claude_code", "completed", "claudeai", false);
     completed["signInId"] = json!(sign_in::SIGN_IN_ID);
     let (server, _directory, credential) = prepared(vec![
         only_acme(),
@@ -5148,12 +4272,12 @@ fn connect_claude_code_signs_in_on_a_runner_without_running_claude_locally() {
         sign_in_page(&[]),
         sign_in_mutation(
             "201 Created",
-            sign_in_session("starting", "claudeai", false),
+            sign_in_session("claude_code", "starting", "claudeai", false),
         ),
         polled(awaiting),
         sign_in_mutation("200 OK", submitted),
         polled(completed),
-        polled(sign_in_record()),
+        polled(sign_in_record("claude_code")),
     ]);
 
     let home = AmbientHome::new();
@@ -5225,12 +4349,12 @@ fn connect_claude_code_signs_in_on_a_runner_without_running_claude_locally() {
 fn connect_claude_code_reports_failed_and_expired_sessions() {
     for (state, outcome) in [("failed", "sign_in_failed"), ("expired", "sign_in_expired")] {
         let address = "https://anthropic.com.example.test/oauth/authorize";
-        let mut awaiting = sign_in_session("awaiting_code", "console", true);
+        let mut awaiting = sign_in_session("claude_code", "awaiting_code", "console", true);
         awaiting["authorizationUrl"] = json!(address);
         awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
         let mut submitted = awaiting.clone();
         submitted["state"] = json!("code_submitted");
-        let mut terminal = sign_in_session(state, "console", true);
+        let mut terminal = sign_in_session("claude_code", state, "console", true);
         if state == "failed" {
             terminal["failureReason"] = json!("code_rejected");
         }
@@ -5241,11 +4365,10 @@ fn connect_claude_code_reports_failed_and_expired_sessions() {
             polled(terminal),
         ]);
 
-        let output = run_native(
+        let output = run_runner_sign_in(
             &server,
             &credential,
             &AmbientHome::new(),
-            None,
             Place::Desktop,
             &[
                 "claude_code",
@@ -5279,10 +4402,10 @@ fn connect_claude_code_reports_failed_and_expired_sessions() {
 #[test]
 fn connect_claude_code_reports_a_session_that_ended_before_the_code_was_submitted() {
     for (state, outcome) in [("expired", "sign_in_expired"), ("failed", "sign_in_failed")] {
-        let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+        let mut awaiting = sign_in_session("claude_code", "awaiting_code", "claudeai", false);
         awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
         awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
-        let mut terminal = sign_in_session(state, "claudeai", false);
+        let mut terminal = sign_in_session("claude_code", state, "claudeai", false);
         if state == "failed" {
             terminal["failureReason"] = json!("sign_in_incomplete");
         }
@@ -5293,11 +4416,10 @@ fn connect_claude_code_reports_a_session_that_ended_before_the_code_was_submitte
             polled(terminal),
         ]);
 
-        let output = run_native(
+        let output = run_runner_sign_in(
             &server,
             &credential,
             &AmbientHome::new(),
-            None,
             Place::Headless,
             &["claude_code", "--runner", RUNNER_ID, "--json"],
             Input::Piped(sign_in::CODE.as_bytes()),
@@ -5319,19 +4441,21 @@ fn connect_claude_code_reports_a_session_that_ended_before_the_code_was_submitte
 #[test]
 fn connect_claude_code_cancels_the_session_if_the_code_is_missing_or_malformed() {
     for input in [b"".as_slice(), b"malformed code\n"] {
-        let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+        let mut awaiting = sign_in_session("claude_code", "awaiting_code", "claudeai", false);
         awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
         awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
         let (server, _directory, credential) = prepared(vec![
             sign_in_page(&[]),
             sign_in_mutation("201 Created", awaiting),
-            sign_in_mutation("200 OK", sign_in_session("cancelled", "claudeai", false)),
+            sign_in_mutation(
+                "200 OK",
+                sign_in_session("claude_code", "cancelled", "claudeai", false),
+            ),
         ]);
-        let output = run_native(
+        let output = run_runner_sign_in(
             &server,
             &credential,
             &AmbientHome::new(),
-            None,
             Place::Headless,
             &["claude_code", "--runner", RUNNER_ID, "--json"],
             Input::Piped(input),
@@ -5353,13 +4477,16 @@ fn connect_claude_code_restores_terminal_echo_and_cancels_on_interrupt() {
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::termios::{LocalModes, tcgetattr};
 
-    let mut awaiting = sign_in_session("awaiting_code", "claudeai", false);
+    let mut awaiting = sign_in_session("claude_code", "awaiting_code", "claudeai", false);
     awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
     awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
     let (server, _directory, credential) = prepared(vec![
         sign_in_page(&[]),
         sign_in_mutation("201 Created", awaiting),
-        sign_in_mutation("200 OK", sign_in_session("cancelled", "claudeai", false)),
+        sign_in_mutation(
+            "200 OK",
+            sign_in_session("claude_code", "cancelled", "claudeai", false),
+        ),
     ]);
     let pty = open_test_pty(None).unwrap();
     let original = tcgetattr(&pty.master).unwrap();
@@ -5420,7 +4547,7 @@ fn connect_claude_code_requires_a_runner_and_token_file_is_unknown() {
             "--token-file",
         ),
         (
-            &["reconnect", NATIVE_GRANT_ID, "--token-file", "-"],
+            &["reconnect", sign_in::SIGN_IN_ID, "--token-file", "-"],
             "--token-file",
         ),
     ] {
@@ -5435,7 +4562,7 @@ fn connect_claude_code_requires_a_runner_and_token_file_is_unknown() {
 fn connect_claude_code_refuses_to_replace_a_sign_in() {
     let (server, _directory, credential) = prepared(vec![
         acme_runners_with_build_1(),
-        sign_in_page(&[sign_in_record()]),
+        sign_in_page(&[sign_in_record("claude_code")]),
     ]);
     let output = run_grant(
         &server,
@@ -5463,15 +4590,15 @@ fn connect_claude_code_refuses_to_replace_a_sign_in() {
 
 #[test]
 fn reconnect_renews_the_named_sign_in_on_its_runner() {
-    let mut before = sign_in_record();
+    let mut before = sign_in_record("claude_code");
     before["state"] = json!("needs_attention");
     before["reason"] = json!("expired");
-    let mut after = sign_in_record();
+    let mut after = sign_in_record("claude_code");
     after["generation"] = json!(2);
     let (server, _directory, credential) = prepared(
         [
             vec![polled(before)],
-            completed_sign_in("console", true, after).to_vec(),
+            completed_sign_in("claude_code", "console", true, after).to_vec(),
         ]
         .concat(),
     );
@@ -5526,7 +4653,7 @@ fn reconnect_renews_the_named_sign_in_on_its_runner() {
 
 #[test]
 fn reconnect_refuses_an_ended_sign_in_and_names_a_new_connection() {
-    let mut ended = sign_in_record();
+    let mut ended = sign_in_record("claude_code");
     ended["state"] = json!("revoked");
     ended["endedAt"] = json!("2026-12-04T01:01:00Z");
     ended["removal"] = json!({"state": "confirmed", "confirmedAt": "2026-12-04T01:02:00Z"});
@@ -5544,11 +4671,12 @@ fn reconnect_refuses_an_ended_sign_in_and_names_a_new_connection() {
 
 #[test]
 fn reconnect_rejects_a_completed_session_with_a_different_sign_in_id() {
-    let mut different = sign_in_record();
+    let mut different = sign_in_record("claude_code");
     different["id"] = json!("rsi_00000000000000000000000003");
-    let [started, submitted, completed, _] = completed_sign_in("claudeai", false, different);
+    let [started, submitted, completed, _] =
+        completed_sign_in("claude_code", "claudeai", false, different);
     let (server, _directory, credential) = prepared(vec![
-        polled(sign_in_record()),
+        polled(sign_in_record("claude_code")),
         started,
         submitted,
         completed,
@@ -5582,19 +4710,6 @@ fn reconnect_rejects_a_completed_session_with_a_different_sign_in_id() {
     );
 }
 
-#[test]
-fn reconnect_of_a_stored_claude_code_token_names_runner_sign_in() {
-    let (server, _directory, credential) =
-        prepared(vec![one(&claude_grant(NATIVE_GRANT_ID, "active"))]);
-    let output = run_grant(&server, &credential, &["reconnect", NATIVE_GRANT_ID]);
-
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("useful account credential connect claude_code --runner RUNNER")
-    );
-    assert_eq!(request_lines(&server.finish()), [READ_NATIVE]);
-}
-
 // `useful account credential connect` with no provider: every provider the member lacks, one after
 // another.
 
@@ -5625,25 +4740,16 @@ fn approved(provider: &str) -> [Vec<u8>; 2] {
     ]
 }
 
-fn claude_grant_of(id: &str) -> serde_json::Value {
-    claude_grant(id, "active")
-}
-
-// The member's grants: an active one of each OAuth provider in `oauth`, and an active Codex and
-// Claude Code grant in Acme when `natives` is set.
-pub(super) fn holding(oauth: &[&str], natives: bool) -> Vec<u8> {
-    let mut grants: Vec<_> = oauth
+/// One active OAuth grant for each named provider.
+pub(super) fn holding(oauth: &[&str]) -> Vec<u8> {
+    let grants: Vec<_> = oauth
         .iter()
         .map(|provider| oauth_grant(OAUTH_GRANT_ID, provider, "active"))
         .collect();
-    if natives {
-        grants.push(codex_grant(NATIVE_GRANT_ID, ORGANIZATION_ID, "active"));
-        grants.push(claude_grant_of(OTHER_NATIVE_GRANT_ID));
-    }
     page(&grants, None)
 }
 
-/// Runs `useful account credential connect` with the fake opener, `codex` and `claude` on `PATH` and a
+/// Runs `useful account credential connect` with the fake opener and programs on `PATH` and a
 /// terminal as its standard input.
 fn run_every(
     server: &ScriptedServer,
@@ -5762,20 +4868,18 @@ fn create_all_signs_in_to_each_provider_the_member_lacks_in_order() {
     let (server, _directory, credential) = prepared(
         [
             vec![
-                holding(&["github"], false),
-                sign_in_page(&[sign_in_record()]),
+                holding(&["github"]),
+                sign_in_page(&[sign_in_record("claude_code")]),
                 serving_every(),
             ],
             approved("gitlab.com").to_vec(),
             approved("linear").to_vec(),
-            vec![stored(CODEX, "201 Created", 1)],
+            completed_codex_device_sign_in().to_vec(),
         ]
         .concat(),
     );
     let opener = Opener::new(0);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let claude = FakeProgram::claude();
-    let output = run_every(&server, &credential, &opener, &[&codex, &claude], args);
+    let output = run_every(&server, &credential, &opener, &[], args);
 
     assert_eq!(
         output.status.code(),
@@ -5784,15 +4888,14 @@ fn create_all_signs_in_to_each_provider_the_member_lacks_in_order() {
         stderr(&output)
     );
     assert_eq!(
-        opener.opened(2),
+        opener.opened(3),
         [
+            format!("1 {}", sign_in::DEVICE_ADDRESS),
             format!("1 {}", consent_url("gitlab.com")),
             format!("1 {}", consent_url("linear"))
         ],
         "{args:?}"
     );
-    assert_eq!(claude.recorded("arguments"), None);
-    assert_eq!(codex.recorded("arguments").unwrap(), "login\n");
     let text = stdout(&output);
     for fact in ["gitlab.com: created", "linear: created", "codex: created"] {
         assert!(text.contains(fact), "{args:?}: {fact}: {text}");
@@ -5811,13 +4914,15 @@ fn create_all_signs_in_to_each_provider_the_member_lacks_in_order() {
             poll.as_str(),
             START_CONSENT,
             poll.as_str(),
-            IMPORT_GRANT
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN,
         ],
         "{args:?}"
     );
     assert_eq!(start_body(&requests[3]), "gitlab.com");
     assert_eq!(start_body(&requests[5]), "linear");
-    assert_imported(&requests[7], RUNNER_ID, CODEX);
+    assert_eq!(request_body(&requests[7])["provider"], "codex");
 }
 
 #[test]
@@ -5827,27 +4932,25 @@ fn a_sign_in_that_fails_is_reported_and_the_ones_after_it_still_run() {
     let (server, _directory, credential) = prepared(
         [
             vec![
-                holding(&["github"], false),
-                sign_in_page(&[sign_in_record()]),
+                holding(&["github"]),
+                sign_in_page(&[sign_in_record("claude_code")]),
                 serving_every(),
             ],
             approved("gitlab.com").to_vec(),
             vec![
                 json_http_response("201 Created", consent_of("linear", "pending")),
                 polled(denied),
-                stored(CODEX, "201 Created", 1),
             ],
+            completed_codex_device_sign_in().to_vec(),
         ]
         .concat(),
     );
     let opener = Opener::new(0);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let claude = FakeProgram::claude();
     let output = run_every(
         &server,
         &credential,
         &opener,
-        &[&codex, &claude],
+        &[],
         &["--all", "--runner", RUNNER_ID, "--json"],
     );
 
@@ -5865,15 +4968,15 @@ fn a_sign_in_that_fails_is_reported_and_the_ones_after_it_still_run() {
             "consent_result",
             "consent_required",
             "consent_result",
-            "import_result",
+            "runner_sign_in",
+            "runner_sign_in",
             "summary"
         ]
     );
     assert_eq!(events[1]["credential"]["provider"], "gitlab.com");
     assert_eq!(events[3]["outcome"], "failed");
     assert_eq!(events[3]["reason"], "consent_denied");
-    assert_eq!(events[4]["credential"]["provider"], "codex");
-    assert_eq!(claude.recorded("arguments"), None);
+    assert_eq!(events[5]["signIn"]["provider"], "codex");
     assert_eq!(
         summary(&events),
         (
@@ -5886,90 +4989,10 @@ fn a_sign_in_that_fails_is_reported_and_the_ones_after_it_still_run() {
         )
     );
     let requests = server.finish();
-    assert_eq!(request_lines(&requests)[7..], [IMPORT_GRANT]);
-    assert_imported(&requests[7], RUNNER_ID, CODEX);
-}
-
-/// A directory holding a fake `program` that runs `then` once it has started, for a sign-in a
-/// signal ends; its `sleep` comes from the test's `PATH`, as `FakeProgram`'s tools do.
-fn signalled_program(program: &str, then: &str) -> tempfile::TempDir {
-    use super::pi_installation::quote;
-    let directory = tempfile::tempdir().unwrap();
-    let executable = directory.path().join(program);
-    let tools = std::env::var("PATH").unwrap_or_default();
-    fs::write(
-        &executable,
-        format!("#!/bin/sh\nPATH={}\nexport PATH\n{then}\n", quote(&tools)),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, Permissions::from_mode(0o755)).unwrap();
-    directory
-}
-
-#[test]
-fn a_signal_that_ends_the_codex_sign_in_stops_the_command_with_its_status() {
-    // A signal can end `codex` directly or reach it through `useful`.
-    let cases = [
-        ("kill -INT $$", 130, "interrupted"),
-        ("kill -TERM $$", 143, "terminated"),
-        ("kill -HUP $$", 143, "terminated"),
-        ("kill -INT \"$PPID\"\nexec sleep 30", 130, "interrupted"),
-        ("kill -TERM \"$PPID\"\nexec sleep 30", 143, "terminated"),
-    ];
-    for (then, status, outcome) in cases {
-        let codex = signalled_program("codex", then);
-        let claude = FakeProgram::claude();
-        let run = |server: &ScriptedServer, credential: &Path, args: &[&str]| {
-            let opener = Opener::new(0);
-            let home = AmbientHome::new();
-            let path =
-                std::env::join_paths([opener.directory.path(), codex.path(), &claude.bin]).unwrap();
-            let output = typed_output(
-                create_command(server, credential, &opener, Place::Desktop, args)
-                    .env("PATH", path)
-                    .envs(home.variables()),
-                b"",
-            );
-            home.assert_untouched_and_clean();
-            output
-        };
-
-        let (server, _directory, credential) = prepared(vec![
-            page(
-                &[
-                    oauth_grant(OAUTH_GRANT_ID, "github", "active"),
-                    oauth_grant(OAUTH_GRANT_ID, "gitlab.com", "active"),
-                    oauth_grant(OAUTH_GRANT_ID, "linear", "active"),
-                    claude_grant_of(OTHER_NATIVE_GRANT_ID),
-                ],
-                None,
-            ),
-            sign_in_page(&[sign_in_record()]),
-            serving_every(),
-        ]);
-        let output = run(
-            &server,
-            &credential,
-            &["--all", "--runner", RUNNER_ID, "--json"],
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(status),
-            "{then}: {}",
-            stderr(&output)
-        );
-        assert_eq!(
-            summary(&events(&output)),
-            (outcome.to_owned(), outcomes(&[("codex", outcome)])),
-            "{then}"
-        );
-        assert_eq!(claude.recorded("arguments"), None, "{then}");
-        assert_eq!(
-            request_lines(&server.finish()),
-            [LIST_EVERY_KIND, LIST_SIGN_INS, READ_SERVED],
-            "{then}"
-        );
-    }
+    assert_eq!(
+        request_lines(&requests)[7..],
+        [START_SIGN_IN, READ_SIGN_IN_SESSION, READ_SIGN_IN]
+    );
 }
 
 #[test]
@@ -5977,7 +5000,7 @@ fn a_provider_the_deployment_does_not_serve_is_reported_and_passed_over_without_
     let (server, _directory, credential) = prepared(
         [
             vec![
-                holding(&["github"], true),
+                holding(&["github"]),
                 predating_served(),
                 problem("503 Service Unavailable", 503, "provider-unavailable"),
             ],
@@ -6060,45 +5083,136 @@ pub(super) fn predating_served() -> Vec<u8> {
     problem("404 Not Found", 404, "not-found")
 }
 
-/// The outcome of each `import_result` event, in order.
-fn import_outcomes(events: &[serde_json::Value]) -> Vec<&str> {
-    events
-        .iter()
-        .filter(|event| event["event"] == "import_result")
-        .map(|event| event["outcome"].as_str().unwrap())
-        .collect()
-}
-
 #[test]
-fn a_coding_agent_the_deployment_does_not_serve_is_passed_over_before_its_sign_in() {
-    // Named alone, it is refused before its organization, its sign-in or an import.
-    let (server, _directory, credential) = prepared(vec![serving(&["github", "claude_code"])]);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let home = AmbientHome::new();
-    let output = run_native(
-        &server,
-        &credential,
-        &home,
-        Some(&codex),
-        Place::Desktop,
-        &["codex", "--runner", RUNNER_ID, "--json"],
-        Input::Null,
-    );
-
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert_eq!(import_outcomes(&events(&output)), ["provider_unavailable"]);
-    assert_eq!(codex.recorded("arguments"), None);
-    assert_eq!(request_lines(&server.finish()), [READ_SERVED]);
-
-    // The selection passes over Codex when this deployment does not serve it.
+fn a_runner_sign_in_that_fails_does_not_stop_the_sign_in_after_it() {
+    let mut failed = sign_in_session("claude_code", "failed", "claudeai", false);
+    failed["failureReason"] = json!("sign_in_incomplete");
     let (server, _directory, credential) = prepared(
         [
             vec![
-                holding(&["github", "linear"], false),
-                sign_in_page(&[sign_in_record()]),
+                holding(&["github", "gitlab.com", "linear"]),
+                sign_in_page(&[]),
+                serving_every(),
+                sign_in_mutation(
+                    "201 Created",
+                    sign_in_session("claude_code", "starting", "claudeai", false),
+                ),
+                polled(failed),
+            ],
+            completed_codex_device_sign_in().to_vec(),
+        ]
+        .concat(),
+    );
+    let output = run_every(
+        &server,
+        &credential,
+        &Opener::new(0),
+        &[],
+        &["--all", "--runner", RUNNER_ID, "--json"],
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        summary(&events(&output)).1,
+        outcomes(&[("claude_code", "failed"), ("codex", "created")])
+    );
+    assert_eq!(
+        request_lines(&server.finish())[3..],
+        [
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN,
+        ]
+    );
+}
+
+#[test]
+fn a_signal_during_a_runner_sign_in_stops_the_selection_with_its_status() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::termios::{LocalModes, tcgetattr};
+
+    for (signal, status, outcome) in [
+        (Signal::INT, 130, "interrupted"),
+        (Signal::TERM, 143, "terminated"),
+    ] {
+        let mut awaiting = sign_in_session("claude_code", "awaiting_code", "claudeai", false);
+        awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
+        awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
+        let (server, _directory, credential) = prepared(vec![
+            holding(&["github", "gitlab.com", "linear"]),
+            sign_in_page(&[]),
+            serving_every(),
+            sign_in_mutation("201 Created", awaiting),
+            sign_in_mutation(
+                "200 OK",
+                sign_in_session("claude_code", "cancelled", "claudeai", false),
+            ),
+        ]);
+        let pty = open_test_pty(None).unwrap();
+        let opener = Opener::new(0);
+        let mut child = create_command(
+            &server,
+            &credential,
+            &opener,
+            Place::Headless,
+            &["--all", "--runner", RUNNER_ID, "--json"],
+        )
+        .stdin(Stdio::from(pty.slave))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_buffered()
+        .unwrap();
+        let echoes = || {
+            tcgetattr(&pty.master)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+        };
+        poll_until("the code prompt disabling echo", echoes, |echo| !*echo);
+        kill_process(
+            Pid::from_raw(child.id().try_into().unwrap()).unwrap(),
+            signal,
+        )
+        .unwrap();
+        poll_until(
+            "the stopped selection exiting",
+            || child.try_wait().unwrap(),
+            Option::is_some,
+        );
+        let output = child.wait_with_output().unwrap();
+
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{outcome}: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            summary(&events(&output)),
+            (outcome.to_owned(), outcomes(&[("claude_code", outcome)])),
+        );
+        // Codex, the agent after it, is never started.
+        assert_eq!(
+            request_lines(&server.finish())[3..],
+            [START_SIGN_IN, CANCEL_SIGN_IN],
+            "{outcome}"
+        );
+    }
+}
+
+#[test]
+fn the_served_provider_list_does_not_limit_runner_sign_ins() {
+    let (server, _directory, credential) = prepared(
+        [
+            vec![
+                holding(&["github", "linear"]),
+                sign_in_page(&[sign_in_record("claude_code")]),
                 serving(&["github", "gitlab.com", "linear", "claude_code"]),
             ],
             approved("gitlab.com").to_vec(),
+            completed_codex_device_sign_in().to_vec(),
         ]
         .concat(),
     );
@@ -6107,18 +5221,16 @@ fn a_coding_agent_the_deployment_does_not_serve_is_passed_over_before_its_sign_i
         &server,
         &credential,
         &opener,
-        &[&codex],
+        &[],
         &["--all", "--runner", RUNNER_ID, "--json"],
     );
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let events = events(&output);
-    assert_eq!(import_outcomes(&events), ["provider_unavailable"]);
     assert_eq!(
         summary(&events).1,
-        outcomes(&[("gitlab.com", "created"), ("codex", "provider_unavailable"),])
+        outcomes(&[("gitlab.com", "created"), ("codex", "created")])
     );
-    assert_eq!(codex.recorded("arguments"), None);
     assert_eq!(
         request_lines(&server.finish()),
         [
@@ -6126,70 +5238,54 @@ fn a_coding_agent_the_deployment_does_not_serve_is_passed_over_before_its_sign_i
             LIST_SIGN_INS,
             READ_SERVED,
             START_CONSENT,
-            poll_line().as_str()
+            poll_line().as_str(),
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN,
         ]
     );
 }
 
 #[test]
-fn a_deployment_that_predates_the_served_providers_read_is_signed_in_to_as_before() {
-    let (server, _directory, credential) = prepared(vec![
-        predating_served(),
-        nothing_held(),
-        stored(CODEX, "201 Created", 1),
-    ]);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let home = AmbientHome::new();
-    let output = run_native(
-        &server,
-        &credential,
-        &home,
-        Some(&codex),
-        Place::Desktop,
-        &["codex", "--runner", RUNNER_ID],
-        Input::Null,
+fn a_runner_sign_in_does_not_require_the_served_providers_endpoint() {
+    let (server, _directory, credential) = prepared(
+        [
+            vec![
+                holding(&["github", "gitlab.com", "linear"]),
+                sign_in_page(&[sign_in_record("claude_code")]),
+                predating_served(),
+            ],
+            completed_codex_device_sign_in().to_vec(),
+        ]
+        .concat(),
     );
-
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(codex.recorded("arguments").unwrap(), "login\n");
-    let requests = server.finish();
-    assert_eq!(
-        request_lines(&requests),
-        [READ_SERVED, LIST_NATIVE, IMPORT_GRANT]
-    );
-    assert_imported(&requests[2], RUNNER_ID, CODEX);
-
-    let (server, _directory, credential) = prepared(vec![
-        holding(&["github", "gitlab.com", "linear"], false),
-        sign_in_page(&[sign_in_record()]),
-        predating_served(),
-        stored(CODEX, "201 Created", 1),
-    ]);
     let opener = Opener::new(0);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let claude = FakeProgram::claude();
     let output = run_every(
         &server,
         &credential,
         &opener,
-        &[&codex, &claude],
+        &[],
         &["--all", "--runner", RUNNER_ID, "--json"],
     );
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let events = events(&output);
-    assert_eq!(import_outcomes(&events), ["imported"]);
     assert_eq!(
         summary(&events),
         ("completed".to_owned(), outcomes(&[("codex", "created")]))
     );
-    assert_eq!(claude.recorded("arguments"), None);
     let requests = server.finish();
     assert_eq!(
         request_lines(&requests),
-        [LIST_EVERY_KIND, LIST_SIGN_INS, READ_SERVED, IMPORT_GRANT]
+        [
+            LIST_EVERY_KIND,
+            LIST_SIGN_INS,
+            READ_SERVED,
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN
+        ]
     );
-    assert_imported(&requests[3], RUNNER_ID, CODEX);
 }
 
 /// The answer of a deployment that serves `example`, titled `Example Cloud`, between `github`
@@ -6224,7 +5320,7 @@ fn create_without_a_provider_consents_to_each_other_oauth_provider_served_after_
         ),
         (&["github"], predating_served(), &["gitlab.com", "linear"]),
     ] {
-        let mut responses = vec![holding(held, true), served];
+        let mut responses = vec![holding(held), served];
         for provider in consents {
             responses.extend(approved(provider));
         }
@@ -6269,7 +5365,7 @@ fn create_without_a_provider_consents_to_each_other_oauth_provider_served_after_
 
     // The consent of a served provider is titled by its served display name.
     let mut responses = vec![
-        holding(&["github", "gitlab.com", "linear"], true),
+        holding(&["github", "gitlab.com", "linear"]),
         serving_example_early(),
     ];
     responses.extend(approved("example"));
@@ -6308,7 +5404,7 @@ fn a_summary_with_a_provider_passed_over_is_no_success_verdict_and_names_it() {
     let (server, _directory, credential) = prepared(
         [
             vec![
-                holding(&["github"], true),
+                holding(&["github"]),
                 predating_served(),
                 problem("503 Service Unavailable", 503, "provider-unavailable"),
             ],
@@ -6349,7 +5445,7 @@ fn a_summary_with_a_provider_passed_over_is_no_success_verdict_and_names_it() {
 #[test]
 fn a_summary_of_consents_only_started_is_no_success_verdict_and_names_where_to_see_them() {
     let (server, _directory, credential) = prepared(vec![
-        holding(&["github", "gitlab.com"], true),
+        holding(&["github", "gitlab.com"]),
         predating_served(),
         json_http_response("201 Created", consent_of("linear", "pending")),
     ]);
@@ -6374,58 +5470,10 @@ fn a_summary_of_consents_only_started_is_no_success_verdict_and_names_where_to_s
 }
 
 #[test]
-fn a_summary_with_codex_missing_names_installing_it_before_running_the_command_again() {
-    let (server, _directory, credential) = prepared(vec![
-        holding(&["github", "gitlab.com", "linear"], false),
-        sign_in_page(&[sign_in_record()]),
-        serving_every(),
-    ]);
-    let opener = Opener::new(0);
-    // `claude` alone is on `PATH`.
-    let claude = FakeProgram::claude();
-    let output = run_every(
-        &server,
-        &credential,
-        &opener,
-        &[&claude],
-        &["--all", "--runner", RUNNER_ID],
-    );
-
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert_eq!(claude.recorded("arguments"), None);
-    let text = stdout(&output);
-    let report = summary_report(&text, "codex");
-    assert!(report[0].starts_with('✗'), "{text}");
-    assert!(report.contains(&"codex: failed"), "{text}");
-    let remedies = remedies(&report);
-    assert!(
-        remedies.iter().any(|line| {
-            !line.trim_start().starts_with("useful ")
-                && line.contains("codex")
-                && line.contains("PATH")
-        }),
-        "{text}"
-    );
-    for command in [
-        "useful account credential connect codex --runner RUNNER --from-file PATH",
-        "useful account credential connect --all",
-    ] {
-        assert!(
-            remedies.iter().any(|line| line.trim() == command),
-            "{command}: {text}"
-        );
-    }
-    assert_eq!(
-        request_lines(&server.finish()),
-        [LIST_EVERY_KIND, LIST_SIGN_INS, READ_SERVED]
-    );
-}
-
-#[test]
 fn a_member_with_grants_for_every_provider_still_needs_a_runner_for_coding_agents() {
     for json in [false, true] {
         let (server, _directory, credential) = prepared(vec![
-            holding(&["github", "gitlab.com", "linear"], true),
+            holding(&["github", "gitlab.com", "linear"]),
             predating_served(),
         ]);
         let opener = Opener::new(0);
@@ -6468,14 +5516,9 @@ fn a_member_with_grants_for_every_provider_still_needs_a_runner_for_coding_agent
 
 #[test]
 fn an_option_that_needs_a_provider_or_all_with_one_exits_2_before_any_request() {
-    let directory = tempfile::tempdir().unwrap();
-    let login = private_file(directory.path(), "auth.json", CODEX_MATERIAL.as_bytes());
-    let login = login.to_str().unwrap();
-    // A file is one coding agent's login, so it needs `PROVIDER`; each other selector is refused
-    // beside it, since a bare `create` is refused whatever else it is given.
     let cases: [&[&str]; 4] = [
-        &["--all", "--from-file", login],
-        &["--workflow", "workflow.yaml", "--from-file", login],
+        &["--all", "--from-file", "token"],
+        &["--workflow", "workflow.yaml", "--from-file", "token"],
         &["--all", "linear"],
         &["codex", "--all"],
     ];
@@ -6497,20 +5540,16 @@ fn an_option_that_needs_a_provider_or_all_with_one_exits_2_before_any_request() 
 
 #[test]
 fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_without_one() {
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let claude = FakeProgram::claude();
-    let programs: [&FakeProgram; 2] = [&codex, &claude];
-    let cases: [&[&str]; 5] = [
+    let cases: [&[&str]; 4] = [
         &["codex", "--runner", RUNNER_ID, "--no-wait"],
         &["codex", "--runner", RUNNER_ID, "--timeout", "30s"],
         &["claude_code", "--no-wait"],
         &["claude_code", "--timeout", "30s"],
-        &["claude_code", "--login"],
     ];
     for args in cases {
         let (server, _directory, credential) = prepared(vec![]);
         let opener = Opener::new(0);
-        let output = run_every(&server, &credential, &opener, &programs, args);
+        let output = run_every(&server, &credential, &opener, &[], args);
 
         assert_eq!(
             output.status.code(),
@@ -6526,15 +5565,13 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
                 "{shown}"
             );
         }
-        assert_eq!(codex.recorded("arguments"), None, "{args:?}");
-        assert_eq!(claude.recorded("arguments"), None, "{args:?}");
         assert!(server.finish().is_empty(), "{args:?}");
     }
 
     // Without a provider, both still apply to the consents.
     let opener = Opener::new(0);
     let (server, _directory, credential) = prepared(vec![
-        holding(&["github", "gitlab.com"], true),
+        holding(&["github", "gitlab.com"]),
         predating_served(),
         json_http_response("201 Created", consent_of("linear", "pending")),
     ]);
@@ -6542,7 +5579,7 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
         &server,
         &credential,
         &opener,
-        &programs,
+        &[],
         &["--all", "--no-wait", "--json"],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -6561,7 +5598,7 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
 
     let (server, _directory, credential) = prepared(
         [
-            vec![holding(&["github", "gitlab.com"], true), predating_served()],
+            vec![holding(&["github", "gitlab.com"]), predating_served()],
             approved("linear").to_vec(),
         ]
         .concat(),
@@ -6570,7 +5607,7 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
         &server,
         &credential,
         &opener,
-        &programs,
+        &[],
         &["--all", "--timeout", "30s", "--json"],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
@@ -6582,8 +5619,6 @@ fn a_coding_agent_refuses_the_options_that_wait_for_a_consent_which_still_apply_
             ("codex", "runner_required")
         ])
     );
-    assert_eq!(codex.recorded("arguments"), None);
-    assert_eq!(claude.recorded("arguments"), None);
 }
 
 // A root workflow that runs `child.yaml` and forwards a Linear credential and a credential of no
@@ -6806,7 +5841,7 @@ fn create_workflow_connects_github_in_the_organization_when_only_deployment_gith
     let mut failed = consent_of("github", "failed");
     failed["organizationId"] = GLOBEX_ORGANIZATION_ID.into();
     let (server, _directory, credential) = prepared(vec![
-        holding(&["github"], false),
+        holding(&["github"]),
         serving_github_rows(),
         memberships(&[(GLOBEX_ORGANIZATION_ID, "globex")]),
         start_organization_consent("github", GLOBEX_ORGANIZATION_ID),
@@ -6894,13 +5929,12 @@ fn create_workflow_signs_in_to_only_the_providers_its_tree_calls_for() {
     let (server, _directory, credential) =
         prepared([vec![nothing_held()], approved("linear").to_vec()].concat());
     let opener = Opener::new(0);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
     let claude = FakeProgram::claude();
     let output = run_in(
         &server,
         &credential,
         &opener,
-        &[&codex, &claude],
+        &[&claude],
         git.in_tree(&tree),
         &["--workflow", "root.yaml"],
     );
@@ -6908,7 +5942,6 @@ fn create_workflow_signs_in_to_only_the_providers_its_tree_calls_for() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(opener.opened(1), [format!("1 {}", consent_url("linear"))]);
     assert_eq!(claude.recorded("arguments"), None);
-    assert_eq!(codex.recorded("arguments"), None);
     let text = stdout(&output);
     for fact in [
         "root.yaml",
@@ -6943,7 +5976,7 @@ fn create_workflow_signs_in_to_only_the_providers_its_tree_calls_for() {
 fn a_held_provider_is_passed_over_and_json_carries_the_plan_before_the_sign_ins() {
     let tree = Tree::linear_and_claude_code(true);
     let git = Git::new();
-    let (server, _directory, credential) = prepared(vec![holding(&["linear"], false)]);
+    let (server, _directory, credential) = prepared(vec![holding(&["linear"])]);
     let opener = Opener::new(0);
     let claude = FakeProgram::claude();
     let output = run_in(
@@ -6993,24 +6026,9 @@ fn a_held_provider_is_passed_over_and_json_carries_the_plan_before_the_sign_ins(
     assert_eq!(request_lines(&server.finish()), [LIST_EVERY_KIND]);
 }
 
-// The Claude Code grant `id` in Acme, authorized for a runner that reported it delivered at its
-// generation and refused at its last use, so its status there is `needs_attention`.
-fn claude_grant_refused(id: &str) -> serde_json::Value {
-    let mut grant = native_grant_in_use();
-    grant["id"] = id.into();
-    grant["provider"] = "claude_code".into();
-    grant["report"]["lastUse"] = "refused".into();
-    grant
-}
-
-// The member's grants: a Linear grant whose consent lapsed and a Claude Code grant a runner
-// reported refused.
 fn needing_reconnect() -> Vec<u8> {
     page(
-        &[
-            oauth_grant(OAUTH_GRANT_ID, "linear", "needs_attention"),
-            claude_grant_refused(NATIVE_GRANT_ID),
-        ],
+        &[oauth_grant(OAUTH_GRANT_ID, "linear", "needs_attention")],
         None,
     )
 }
@@ -7079,12 +6097,8 @@ fn create_workflow_on_a_terminal_asks_nothing_and_passes_over_a_grant_that_needs
     let tree = Tree::linear_and_claude_code(true);
     let git = Git::new();
     for json in [true, false] {
-        // A healthy stored token still leaves Claude Code needing a runner.
         let (server, _directory, credential) = prepared(vec![page(
-            &[
-                oauth_grant(OAUTH_GRANT_ID, "linear", "needs_attention"),
-                claude_grant_of(NATIVE_GRANT_ID),
-            ],
+            &[oauth_grant(OAUTH_GRANT_ID, "linear", "needs_attention")],
             None,
         )]);
         let opener = Opener::new(0);
@@ -7139,8 +6153,6 @@ fn create_workflow_holds_a_provider_with_a_healthy_grant_beside_one_that_needs_r
         &[
             oauth_grant(OAUTH_GRANT_ID, "linear", "active"),
             oauth_grant(LINEAR_GRANT_ID, "linear", "needs_attention"),
-            claude_grant_refused(NATIVE_GRANT_ID),
-            claude_grant_refused(OTHER_NATIVE_GRANT_ID),
         ],
         None,
     )]);
@@ -7172,193 +6184,35 @@ fn create_workflow_holds_a_provider_with_a_healthy_grant_beside_one_that_needs_r
     assert_eq!(request_lines(&server.finish()), [LIST_EVERY_KIND]);
 }
 
-// The selection reads a native login as held or as needing reconnecting only for Codex: a stored
-// Claude Code token never holds Claude Code.
 #[test]
-fn create_workflow_counts_an_exhausted_login_as_held() {
+fn create_workflow_passes_over_codex_without_a_runner() {
     let tree = Tree::new(
         &[
-            ("root.yaml", ROOT_WORKFLOW),
-            ("child.yaml", CODEX_CHILD_WORKFLOW),
+            ("workflow.yaml", CODEX_CHILD_WORKFLOW),
             ("prompts/system.md", "System prompt."),
             ("prompts/message.md", "Message."),
         ],
         true,
     );
+    let (server, _directory, credential) = prepared(vec![nothing_held()]);
     let git = Git::new();
-    let opener = Opener::new(0);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    let mut exhausted = native_grant_in_use();
-    exhausted["state"] = "needs_attention".into();
-    exhausted["reason"] = "exhausted".into();
-    exhausted["report"]["lastUse"] = "exhausted".into();
-    let held = page(
-        &[oauth_grant(OAUTH_GRANT_ID, "linear", "active"), exhausted],
-        None,
-    );
-    let (server, _directory, credential) = prepared(vec![held.clone(), held]);
     let output = run_in(
         &server,
         &credential,
-        &opener,
-        &[&codex],
+        &Opener::new(0),
+        &[],
         git.in_tree(&tree),
-        &["--workflow", "root.yaml", "--runner", RUNNER_ID, "--json"],
+        &["--workflow", "workflow.yaml", "--json"],
     );
 
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let with_runner = events(&output);
-    assert_eq!(providers_of(&with_runner[0], "held"), ["linear", "codex"]);
-    assert!(providers_of(&with_runner[0], "reconnect").is_empty());
-    let without_runner = run_in(
-        &server,
-        &credential,
-        &opener,
-        &[&codex],
-        git.in_tree(&tree),
-        &["--workflow", "root.yaml", "--json"],
-    );
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    let events = events(&output);
+    assert_eq!(providers_of(&events[0], "runnerRequired"), ["codex"]);
     assert_eq!(
-        without_runner.status.code(),
-        Some(1),
-        "{}",
-        stderr(&without_runner)
+        summary(&events).1,
+        outcomes(&[("codex", "runner_required")])
     );
-    assert_eq!(
-        providers_of(&events(&without_runner)[0], "runnerRequired"),
-        ["codex"]
-    );
-    assert_eq!(codex.recorded("arguments"), None);
-    assert!(opener.opened(0).is_empty());
-    assert_eq!(
-        request_lines(&server.finish()),
-        [LIST_EVERY_KIND, LIST_EVERY_KIND]
-    );
-}
-
-// A Claude Code credential whose bound runner reports a service login on its host.
-fn claude_grant_on_a_signed_in_host() -> serde_json::Value {
-    let mut grant = claude_grant_refused(NATIVE_GRANT_ID);
-    grant["report"] = serde_json::json!({
-        "state": "foreign_login",
-        "reportedAt": "2026-11-02T10:07:00Z"
-    });
-    grant
-}
-
-#[test]
-fn create_workflow_runner_passes_over_a_coding_agent_the_runners_host_supplies() {
-    let tree = Tree::linear_and_claude_code(true);
-    let git = Git::new();
-    let grants = || page(&[claude_grant_on_a_signed_in_host()], None);
-    let host = |reads: Vec<Vec<u8>>| [reads, approved("linear").to_vec()].concat();
-    let poll = poll_line();
-    let mut failed = sign_in_session("failed", "claudeai", false);
-    failed["runnerId"] = json!(GLOBEX_RUNNER_ID);
-    failed["failureReason"] = json!("program_unavailable");
-    let mut elsewhere = host(vec![grants(), sign_in_page(&[])]);
-    elsewhere.push(sign_in_mutation("201 Created", failed));
-    let cases = [
-        (
-            Some(RUNNER_ID),
-            host(vec![grants(), sign_in_page(&[])]),
-            vec![LIST_EVERY_KIND, LIST_SIGN_INS, START_CONSENT, poll.as_str()],
-            "host",
-            0,
-        ),
-        (
-            None,
-            host(vec![grants()]),
-            vec![LIST_EVERY_KIND, START_CONSENT, poll.as_str()],
-            "runnerRequired",
-            0,
-        ),
-        (
-            Some(GLOBEX_RUNNER_ID),
-            elsewhere,
-            vec![
-                LIST_EVERY_KIND,
-                LIST_SIGN_INS,
-                START_CONSENT,
-                poll.as_str(),
-                START_SIGN_IN,
-            ],
-            "selected",
-            1,
-        ),
-        // A name is looked up among the runners of the member's organizations first.
-        (
-            Some("build-1"),
-            host(vec![
-                only_acme(),
-                acme_runners_with_build_1(),
-                grants(),
-                sign_in_page(&[]),
-            ]),
-            vec![
-                LIST_MEMBERSHIPS,
-                LIST_ACME_RUNNERS,
-                LIST_EVERY_KIND,
-                LIST_SIGN_INS,
-                START_CONSENT,
-                poll.as_str(),
-            ],
-            "host",
-            0,
-        ),
-    ];
-    for (runner, responses, expected, plan_state, status) in cases {
-        let (server, _directory, credential) = prepared(responses);
-        let opener = Opener::new(0);
-        let claude = FakeProgram::claude();
-        let mut args = vec!["--workflow", "root.yaml", "--json"];
-        args.extend(runner.iter().flat_map(|runner| ["--runner", runner]));
-        let output = run_in(
-            &server,
-            &credential,
-            &opener,
-            &[&claude],
-            git.in_tree(&tree),
-            &args,
-        );
-
-        assert_eq!(
-            output.status.code(),
-            Some(status),
-            "{runner:?}: {}",
-            stderr(&output)
-        );
-        let events = events(&output);
-        let plan = &events[0];
-        assert_eq!(plan["event"], "workflow_requirements", "{events:?}");
-        assert!(providers_of(plan, "held").is_empty(), "{plan}");
-        let claude_plan = ("claude_code".to_owned(), origins(CLAUDE_CODE_ORIGINS));
-        assert!(
-            planned(plan, plan_state).contains(&claude_plan),
-            "{runner:?}: {plan}"
-        );
-        let mut ended = vec![("linear", "created")];
-        let verdict = match plan_state {
-            "host" => "completed",
-            "runnerRequired" => {
-                ended.push(("claude_code", "runner_required"));
-                "completed"
-            }
-            _ => {
-                ended.push(("claude_code", "failed"));
-                "failed"
-            }
-        };
-        assert_eq!(
-            summary(&events),
-            (verdict.to_owned(), outcomes(&ended)),
-            "{runner:?}"
-        );
-        assert_eq!(claude.recorded("arguments"), None, "{runner:?}");
-        let requests = server.finish();
-        assert_member_requests(&requests);
-        assert_eq!(request_lines(&requests), expected, "{runner:?}");
-    }
+    assert_eq!(request_lines(&server.finish()), [LIST_EVERY_KIND]);
 }
 
 #[test]
@@ -7488,7 +6342,12 @@ fn connect_workflow_runner_passes_over_a_coding_agent_an_api_key_serves() {
             expected.extend(RUNNER_SUPPLY_READS);
         }
         if plan_state == "selected" {
-            responses.extend(completed_sign_in("claudeai", false, sign_in_record()));
+            responses.extend(completed_sign_in(
+                "claude_code",
+                "claudeai",
+                false,
+                sign_in_record("claude_code"),
+            ));
             expected.extend([
                 START_SIGN_IN,
                 SIGN_IN_CODE,
@@ -7567,8 +6426,6 @@ fn create_all_selects_nothing_for_a_grant_that_needs_reconnecting() {
                 oauth_grant(OAUTH_GRANT_ID, "github", "active"),
                 oauth_grant(OAUTH_GRANT_ID, "gitlab.com", "active"),
                 oauth_grant(LINEAR_GRANT_ID, "linear", "needs_attention"),
-                codex_grant(OTHER_NATIVE_GRANT_ID, ORGANIZATION_ID, "active"),
-                claude_grant_refused(NATIVE_GRANT_ID),
             ],
             None,
         ),
@@ -7619,88 +6476,161 @@ steps:
 "#;
 
 #[test]
-fn create_workflow_with_a_runner_passes_over_held_sign_ins_and_names_repairs() {
+fn create_workflow_signs_in_to_codex_when_only_claude_code_is_held() {
+    let workflow = format!("{CODEX_CHILD_WORKFLOW}requires:\n  tools: [gh]\n");
     let tree = Tree::new(
         &[
-            ("workflow.yaml", CHILD_WORKFLOW),
+            ("workflow.yaml", &workflow),
             ("prompts/system.md", "System prompt."),
             ("prompts/message.md", "Message."),
         ],
         true,
     );
-    let git = Git::new();
-    let opener = Opener::new(0);
-    for (state, reason, status, plan_state) in [
-        ("active", None, 0, "held"),
-        ("needs_attention", Some("expired"), 1, "reconnect"),
-    ] {
-        let mut sign_in = sign_in_record();
-        sign_in["state"] = json!(state);
-        if let Some(reason) = reason {
-            sign_in["reason"] = json!(reason);
-        }
-        let reads = || {
-            [
+    let (server, _directory, credential) = prepared(
+        [
+            vec![
                 only_acme(),
                 acme_runners_with_build_1(),
-                nothing_held(),
-                sign_in_page(&[sign_in.clone()]),
-            ]
-        };
-        let (server, _directory, credential) = prepared([reads(), reads()].concat());
-        let args = ["--workflow", "workflow.yaml", "--runner", "build-1"];
-        let json = run_in(
-            &server,
-            &credential,
-            &opener,
-            &[],
-            git.in_tree(&tree),
-            &[&args[..], &["--json"]].concat(),
-        );
-        let human = run_in(
-            &server,
-            &credential,
-            &opener,
-            &[],
-            git.in_tree(&tree),
-            &args,
-        );
+                holding(&["github"]),
+                sign_in_page(&[sign_in_record("claude_code")]),
+                serving(&["github", "claude_code"]),
+            ],
+            completed_codex_device_sign_in().to_vec(),
+        ]
+        .concat(),
+    );
+    let git = Git::new();
+    let output = run_in(
+        &server,
+        &credential,
+        &Opener::new(0),
+        &[],
+        git.in_tree(&tree),
+        &[
+            "--workflow",
+            "workflow.yaml",
+            "--runner",
+            "build-1",
+            "--json",
+        ],
+    );
 
-        assert_eq!(
-            json.status.code(),
-            Some(status),
-            "{}{}",
-            stdout(&json),
-            stderr(&json)
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let events = events(&output);
+    assert_eq!(providers_of(&events[0], "selected"), ["codex"]);
+    assert_eq!(providers_of(&events[0], "held"), ["github"]);
+    assert!(providers_of(&events[0], "reconnect").is_empty());
+    assert_eq!(events[1]["outcome"], "awaiting_approval");
+    assert_eq!(events[1]["userCode"], sign_in::DEVICE_CODE);
+    assert_eq!(summary(&events).1, outcomes(&[("codex", "created")]));
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [
+            LIST_MEMBERSHIPS,
+            LIST_ACME_RUNNERS,
+            LIST_EVERY_KIND,
+            LIST_SIGN_INS,
+            READ_SERVED,
+            START_SIGN_IN,
+            READ_SIGN_IN_SESSION,
+            READ_SIGN_IN,
+        ],
+    );
+    assert_eq!(
+        request_body(&requests[5]),
+        json!({"runnerId": RUNNER_ID, "provider": "codex", "method": "device_code"}),
+    );
+}
+
+#[test]
+fn create_workflow_with_a_runner_passes_over_held_sign_ins_and_names_repairs() {
+    for (agent, workflow) in [
+        ("claude_code", CHILD_WORKFLOW),
+        ("codex", CODEX_CHILD_WORKFLOW),
+    ] {
+        let tree = Tree::new(
+            &[
+                ("workflow.yaml", workflow),
+                ("prompts/system.md", "System prompt."),
+                ("prompts/message.md", "Message."),
+            ],
+            true,
         );
-        assert_eq!(
-            human.status.code(),
-            Some(status),
-            "{}{}",
-            stdout(&human),
-            stderr(&human)
-        );
-        assert_eq!(providers_of(&events(&json)[0], plan_state), ["claude_code"]);
-        if reason.is_some() {
-            assert!(stdout(&human).contains("needs reconnecting: claude_code"));
-            assert!(stdout(&human).contains(&reconnect_line(sign_in::SIGN_IN_ID)));
+        let git = Git::new();
+        let opener = Opener::new(0);
+        for (state, reason, status, plan_state) in [
+            ("active", None, 0, "held"),
+            ("needs_attention", Some("expired"), 1, "reconnect"),
+        ] {
+            let mut sign_in = sign_in_record(agent);
+            sign_in["state"] = json!(state);
+            if let Some(reason) = reason {
+                sign_in["reason"] = json!(reason);
+            }
+            let reads = || {
+                [
+                    only_acme(),
+                    acme_runners_with_build_1(),
+                    nothing_held(),
+                    sign_in_page(&[sign_in.clone()]),
+                ]
+            };
+            let (server, _directory, credential) = prepared([reads(), reads()].concat());
+            let args = ["--workflow", "workflow.yaml", "--runner", "build-1"];
+            let json = run_in(
+                &server,
+                &credential,
+                &opener,
+                &[],
+                git.in_tree(&tree),
+                &[&args[..], &["--json"]].concat(),
+            );
+            let human = run_in(
+                &server,
+                &credential,
+                &opener,
+                &[],
+                git.in_tree(&tree),
+                &args,
+            );
+
+            assert_eq!(
+                json.status.code(),
+                Some(status),
+                "{}{}",
+                stdout(&json),
+                stderr(&json)
+            );
+            assert_eq!(
+                human.status.code(),
+                Some(status),
+                "{}{}",
+                stdout(&human),
+                stderr(&human)
+            );
+            assert_eq!(providers_of(&events(&json)[0], plan_state), [agent]);
+            if reason.is_some() {
+                assert!(stdout(&human).contains(&format!("needs reconnecting: {agent}")));
+                assert!(stdout(&human).contains(&reconnect_line(sign_in::SIGN_IN_ID)));
+            }
+            assert_eq!(
+                request_lines(&server.finish()),
+                [
+                    LIST_MEMBERSHIPS,
+                    LIST_ACME_RUNNERS,
+                    LIST_EVERY_KIND,
+                    LIST_SIGN_INS
+                ]
+                .repeat(2),
+            );
         }
-        assert_eq!(
-            request_lines(&server.finish()),
-            [
-                LIST_MEMBERSHIPS,
-                LIST_ACME_RUNNERS,
-                LIST_EVERY_KIND,
-                LIST_SIGN_INS
-            ]
-            .repeat(2),
-        );
     }
 }
 
 #[test]
 fn create_all_with_a_runner_signs_in_to_claude_code() {
-    let mut elsewhere = sign_in_record();
+    let mut elsewhere = sign_in_record("claude_code");
     elsewhere["runnerId"] = json!(NEW_RUNNER_ID);
     elsewhere["runnerName"] = json!("build-2");
     let mut responses = vec![
@@ -7711,14 +6641,18 @@ fn create_all_with_a_runner_signs_in_to_claude_code() {
                 oauth_grant(OAUTH_GRANT_ID, "github", "active"),
                 oauth_grant(OAUTH_GRANT_ID, "gitlab.com", "active"),
                 oauth_grant(LINEAR_GRANT_ID, "linear", "active"),
-                codex_grant(OTHER_NATIVE_GRANT_ID, ORGANIZATION_ID, "active"),
             ],
             None,
         ),
-        sign_in_page(&[elsewhere]),
+        sign_in_page(&[elsewhere, sign_in_record("codex")]),
         predating_served(),
     ];
-    responses.extend(completed_sign_in("console", true, sign_in_record()));
+    responses.extend(completed_sign_in(
+        "claude_code",
+        "console",
+        true,
+        sign_in_record("claude_code"),
+    ));
     let (server, _directory, credential) = prepared(responses);
     let opener = Opener::new(0);
     let output = run_programs(
@@ -7813,13 +6747,18 @@ fn connecting_what_a_workflow_needs_leaves_ready_credentials_and_a_sign_in() {
         json_http_response("201 Created", consent_of("linear", "pending")),
         polled(consented),
     ];
-    responses.extend(completed_sign_in("claudeai", false, sign_in_record()));
+    responses.extend(completed_sign_in(
+        "claude_code",
+        "claudeai",
+        false,
+        sign_in_record("claude_code"),
+    ));
     responses.extend([
         // useful account credential list
         page(&held, None),
         predating_served(),
         nothing_held(),
-        sign_in_page(&[sign_in_record()]),
+        sign_in_page(&[sign_in_record("claude_code")]),
         identities(ada()),
     ]);
     let (server, _directory, credential) = prepared(responses);
@@ -7938,8 +6877,7 @@ fn connecting_what_a_workflow_needs_leaves_ready_credentials_and_a_sign_in() {
     assert_eq!(start_body(&requests[5]), "linear");
 }
 
-// The child of SC-CREDREADY-3's workflow: its one step is a Codex agent, which would start the
-// fake `codex` if it ran.
+// The child of SC-CREDREADY-3's workflow calls for the Codex sign-in.
 const CODEX_CHILD_WORKFLOW: &str = r#"schemaVersion: 1
 agentProfiles:
   writing:
@@ -7958,15 +6896,6 @@ steps:
         text:
           - file: prompts/message.md
 "#;
-
-/// The Codex grant authorized for `RUNNER_ID`, which reported it delivered at generation 2 and
-/// refused at its last use, as it reads at `generation`.
-fn codex_refused_at(generation: i64) -> serde_json::Value {
-    let mut grant = native_grant_in_use();
-    grant["generation"] = generation.into();
-    grant["report"]["lastUse"] = "refused".into();
-    grant
-}
 
 fn assert_oauth_ready(grant: &serde_json::Value) {
     assert_eq!(grant["runnerState"], "ready", "{grant}");
@@ -8009,63 +6938,67 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
         true,
     );
     let git = Git::new();
-    // Ada, a member of Acme alone, holds a GitHub grant and a Codex grant authorized for the
-    // runner, where Codex was refused at its last use. Acme has no GitHub installation and no
-    // Linear connection.
+    // Ada holds a GitHub grant and a Codex sign-in on the runner that was refused at its last
+    // use. Acme has no GitHub installation or Linear connection.
     let github = oauth_grant(OAUTH_GRANT_ID, "github", "active");
-    let before = page(&[github.clone(), codex_refused_at(2)], None);
-    // The Linear consent makes a grant with no runner authorized, and `reconnect` stores the
-    // Codex sign-in as the grant's generation 3, which the runner has not yet reported
-    // installing.
+    let before = page(std::slice::from_ref(&github), None);
     let linear = oauth_grant(LINEAR_GRANT_ID, "linear", "active");
 
     let mut consented = consent_of("linear", "completed");
     consented["resultCredential"]["id"] = LINEAR_GRANT_ID.into();
-    let connected_page = page(&[github.clone(), linear.clone(), codex_refused_at(2)], None);
-    let after = page(&[github, linear, codex_refused_at(3)], None);
-    let doctor_reads = |grants: Vec<u8>| {
+    let connected = page(&[github, linear], None);
+    let mut renewed = sign_in_record("codex");
+    renewed["generation"] = json!(2);
+    let mut refused = sign_in_record("codex");
+    refused["state"] = json!("needs_attention");
+    refused["reason"] = json!("refused");
+    refused["report"] = json!({
+        "state": "signed_in", "lastUse": "refused", "reportedAt": "2026-12-04T01:01:00Z"
+    });
+    let doctor_reads = |grants: Vec<u8>, sign_in: &serde_json::Value| {
         vec![
             connection_page(&[], None),
             connection_page(&[], None),
             organization(),
             grants,
+            sign_in_page(std::slice::from_ref(sign_in)),
             predating_served(),
         ]
     };
+    let [awaiting, completed, _] = completed_codex_device_sign_in();
     let (server, _directory, credential) = prepared(
         [
             // useful workflow doctor workflow.yaml --org acme --runner RUNNER
-            doctor_reads(before.clone()),
+            doctor_reads(before.clone(), &refused),
             // useful account credential connect --workflow workflow.yaml --runner RUNNER
             vec![
                 before,
+                sign_in_page(std::slice::from_ref(&refused)),
                 serving_every(),
                 json_http_response("201 Created", consent_of("linear", "pending")),
                 polled(consented),
             ],
             // useful workflow doctor workflow.yaml --org acme --runner RUNNER
-            doctor_reads(connected_page),
-            // useful account credential reconnect CREDENTIAL
+            doctor_reads(connected.clone(), &refused),
+            // useful account credential reconnect codex --runner build-1
             vec![
-                one(&codex_refused_at(2)),
-                serving_every(),
-                stored(CODEX, "200 OK", 3),
+                sign_in_page(&[refused]),
+                awaiting,
+                completed,
+                polled(renewed.clone()),
             ],
             // useful workflow doctor workflow.yaml --org acme --runner RUNNER
-            doctor_reads(after),
+            doctor_reads(connected, &renewed),
         ]
         .concat(),
     );
     let opener = Opener::new(0);
-    let codex = FakeProgram::codex(SignIn::Writes(CODEX_MATERIAL));
-    // run_command_in checks that no output carries the login and that Ada's own Codex home is
-    // untouched.
     let run = |command: &[&str], args: &[&str], status: i32| {
         let output = run_command_in(
             &server,
             &credential,
             &opener,
-            &[&codex],
+            &[],
             git.in_tree(&tree),
             command,
             &[args, &["--json"]].concat(),
@@ -8107,10 +7040,10 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
         requirement(&report, "linear")["credential"],
         serde_json::json!({"provider": "linear", "credentials": [], "runnerState": "not_delivered", "nextAction": "connect"})
     );
-    let codex_grant = held_grant(&report, "codex");
-    assert_eq!(codex_grant["runnerId"], RUNNER_ID);
-    assert_eq!(codex_grant["runnerState"], "refused");
-    assert_eq!(codex_grant["nextAction"], "reconnect");
+    let codex_sign_in = held_grant(&report, "codex");
+    assert_eq!(codex_sign_in["runnerId"], RUNNER_ID);
+    assert_eq!(codex_sign_in["runnerState"], "refused");
+    assert_eq!(codex_sign_in["nextAction"], "reconnect");
 
     let connected = run(
         GRANT_CREATE,
@@ -8127,7 +7060,6 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
     assert_eq!(providers_of(plan, "reconnect"), ["codex"]);
     assert_eq!(providers_of(plan, "held"), ["github"]);
     assert_eq!(opener.opened(1), [format!("1 {}", consent_url("linear"))]);
-    assert_eq!(codex.recorded("arguments"), None);
     assert_eq!(
         summary(&flow),
         (
@@ -8146,15 +7078,10 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
     assert_eq!(linear_grant["id"], LINEAR_GRANT_ID);
     assert_oauth_ready(linear_grant);
 
-    // Ada signs in to Codex again, which stores the grant's next generation. `codex` was
-    // last started for the sign-in, so the tree's agent step did not run.
-    let reconnected = run(GRANT_RECONNECT, &[NATIVE_GRANT_ID], 0);
-    assert_eq!(codex.recorded("arguments").unwrap(), "login\n");
-    let import = events(&reconnected).pop().unwrap();
-    assert_eq!(import["event"], "import_result");
-    assert_eq!(import["outcome"], "replaced");
-    assert_eq!(import["credential"]["id"], NATIVE_GRANT_ID);
-    assert_eq!(import["credential"]["generation"], 3);
+    let reconnected = run(GRANT_RECONNECT, &["codex", "--runner", "build-1"], 0);
+    let result = events(&reconnected).pop().unwrap();
+    assert_eq!(result["signIn"]["id"], sign_in::SIGN_IN_ID);
+    assert_eq!(result["signIn"]["generation"], 2);
 
     // Codex is pending on the runner at its next generation, which meets the need.
     let report = doctor(0);
@@ -8162,31 +7089,42 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
         judged(&report, "codex"),
         met_by("credential", "credential_usable")
     );
-    let codex_grant = held_grant(&report, "codex");
-    assert_eq!(codex_grant["id"], NATIVE_GRANT_ID);
-    assert_eq!(codex_grant["generation"], 3);
-    assert_eq!(codex_grant["runnerId"], RUNNER_ID);
-    assert_eq!(codex_grant["runnerState"], "pending");
-    assert_eq!(codex_grant["nextAction"], "wait_for_runner");
+    let codex_sign_in = held_grant(&report, "codex");
+    assert_eq!(codex_sign_in["id"], sign_in::SIGN_IN_ID);
+    assert_eq!(codex_sign_in["generation"], 2);
+    assert_eq!(codex_sign_in["runnerId"], RUNNER_ID);
+    assert_eq!(codex_sign_in["runnerState"], "pending");
+    assert_eq!(codex_sign_in["nextAction"], "wait_for_runner");
 
     let requests = server.finish();
     assert_member_requests(&requests);
     let poll = poll_line();
-    let replace = replace_line(NATIVE_GRANT_ID);
     let doctor_lines = [
         LIST_ACME_INSTALLATIONS,
         LIST_ACME_LINEAR,
         READ_ACME,
         LIST_EVERY_KIND,
+        LIST_SIGN_INS,
         READ_SERVED,
     ];
     assert_eq!(
         request_lines(&requests),
         [
             &doctor_lines[..],
-            &[LIST_EVERY_KIND, READ_SERVED, START_CONSENT, poll.as_str()],
+            &[
+                LIST_EVERY_KIND,
+                LIST_SIGN_INS,
+                READ_SERVED,
+                START_CONSENT,
+                poll.as_str()
+            ],
             &doctor_lines,
-            &[READ_NATIVE, READ_SERVED, replace.as_str()],
+            &[
+                LIST_SIGN_INS,
+                START_SIGN_IN,
+                READ_SIGN_IN_SESSION,
+                READ_SIGN_IN
+            ],
             &doctor_lines,
         ]
         .concat()
@@ -8196,17 +7134,6 @@ fn connecting_what_a_tree_lacks_from_the_doctor_reports_the_grants_it_made_on_th
         .find(|request| request.starts_with(START_CONSENT))
         .unwrap();
     assert_eq!(start_body(start), "linear");
-    let stored = requests
-        .iter()
-        .find(|request| request.starts_with(&replace))
-        .unwrap();
-    assert_eq!(
-        request_body(stored),
-        serde_json::json!({
-            "recordSchemaVersion": 1,
-            "material": encoded(CODEX_MATERIAL.as_bytes())
-        })
-    );
 }
 
 #[test]
@@ -8399,13 +7326,8 @@ fn files_in_two_repositories_are_each_derived_under_their_own_root_and_merged() 
     let first = Tree::linear_and_claude_code(true);
     let second = Tree::gitlab();
     let git = Git::new();
-    let (server, _directory, credential) = prepared(
-        [
-            vec![holding(&["linear"], true)],
-            approved("gitlab.com").to_vec(),
-        ]
-        .concat(),
-    );
+    let (server, _directory, credential) =
+        prepared([vec![holding(&["linear"])], approved("gitlab.com").to_vec()].concat());
     let opener = Opener::new(0);
     let other = second.path("gitlab.yaml");
     let output = run_in(
@@ -8463,7 +7385,7 @@ fn a_named_source_root_is_used_as_given_when_the_workflow_providers_are_held() {
             false,
         );
         let git = Git::new();
-        let (server, _directory, credential) = prepared(vec![holding(&["linear"], true)]);
+        let (server, _directory, credential) = prepared(vec![holding(&["linear"])]);
         let opener = Opener::new(0);
         let root = tree.root.to_str().unwrap();
         let mut args = vec!["--workflow", "root.yaml", "--source-root", root];
@@ -8625,19 +7547,6 @@ fn git_missing_from_path_or_failing_is_reported_as_that_and_starts_nothing() {
 // The fake coding agent programs and the member's home a sign-in `useful` runs is checked
 // against.
 
-// The Codex login's sentinel, which `CODEX_MATERIAL` carries.
-const CODEX_SENTINEL: &str = "private-agent-login-material-sentinel";
-
-// The material a member imports: a Codex `auth.json` whose bytes, trailing newline and
-// spacing included, are what Cloud must receive.
-const CODEX_MATERIAL: &str =
-    "{\"tokens\": {\"access_token\": \"private-agent-login-material-sentinel\"}}\n";
-
-fn encoded(material: &[u8]) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD.encode(material)
-}
-
 pub(super) fn private_file(directory: &Path, name: &str, contents: &[u8]) -> std::path::PathBuf {
     let path = directory.join(name);
     fs::write(&path, contents).unwrap();
@@ -8645,17 +7554,9 @@ pub(super) fn private_file(directory: &Path, name: &str, contents: &[u8]) -> std
     path
 }
 
-// How the fake `codex` behaves after it records its invocation.
-enum SignIn {
-    // Writes this auth.json into $CODEX_HOME with a group- and world-readable mode, as a
-    // file codex writes need not be 0600 for useful to read it.
-    Writes(&'static str),
-    Exits(u8),
-    WritesNothing,
-    // Asks useful to terminate, as a member's interrupt would, and waits to be stopped.
-    Interrupts,
-    // Is executable and cannot be started: its interpreter does not exist.
-    CannotStart,
+fn encoded(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 // A fake coding agent program, alone in `bin` so that it is the only program on PATH, that
@@ -8666,46 +7567,7 @@ struct FakeProgram {
     record: std::path::PathBuf,
 }
 
-const DEVICE_CODE_PROMPT: &str = "codex-device-code-prompt";
-
 impl FakeProgram {
-    // A fake `codex` that records its arguments, CODEX_HOME, that home's mode and its
-    // config.toml, and prints a line on standard output: the device code to enter when it is
-    // given `--device-auth`, as Codex's device sign-in does.
-    fn codex(sign_in: SignIn) -> Self {
-        use super::pi_installation::quote;
-        let then = match sign_in {
-            SignIn::Writes(material) => format!(
-                "umask 022\nprintf '%s' {} > \"$CODEX_HOME/auth.json\"",
-                quote(material)
-            ),
-            SignIn::Exits(status) => format!("exit {status}"),
-            SignIn::WritesNothing => "exit 0".to_owned(),
-            SignIn::Interrupts => "kill -TERM \"$PPID\"\nexec sleep 30".to_owned(),
-            SignIn::CannotStart => String::new(),
-        };
-        let interpreter = if matches!(sign_in, SignIn::CannotStart) {
-            "/nonexistent/useful-test-interpreter"
-        } else {
-            "/bin/sh"
-        };
-        Self::new("codex", interpreter, |record| {
-            format!(
-                "printf '%s\\n' \"$*\" > {arguments}\n\
-                 printf '%s' \"$CODEX_HOME\" > {home}\n\
-                 ls -ld \"$CODEX_HOME\" > {mode}\n\
-                 cp \"$CODEX_HOME/config.toml\" {config}\n\
-                 case \" $* \" in *\" --device-auth \"*) echo {DEVICE_CODE_PROMPT} ;; \
-                 *) echo codex-sign-in-prompt ;; esac\n\
-                 {then}\n",
-                arguments = record("arguments"),
-                home = record("home"),
-                mode = record("mode"),
-                config = record("config.toml"),
-            )
-        })
-    }
-
     // A fake `claude` that records its arguments and exits.
     fn claude() -> Self {
         Self::new("claude", "/bin/sh", |record| {
@@ -8835,32 +7697,13 @@ impl AmbientHome {
 
 #[test]
 fn grant_classifies_malformed_credential_answers() {
-    let oauth = || oauth_grant(OAUTH_GRANT_ID, "github", "active");
-    let mut credential = oauth();
-    credential["generation"] = 0.into();
-    let mut removal = native_grant_deauthorized();
-    removal["removals"][0]["removal"]["confirmedAt"] = "2026-11-06T10:00:00Z".into();
-    let mut stop = native_grant_deauthorized();
-    stop["removals"][0]["stop"]["runId"] = serde_json::Value::Null;
-    for (case, id, answer) in [
-        ("zero generation", OAUTH_GRANT_ID, credential),
-        (
-            "confirmation time while removal is pending",
-            NATIVE_GRANT_ID,
-            removal,
-        ),
-        ("stop without a run", NATIVE_GRANT_ID, stop),
-    ] {
-        let (server, _directory, credential) = prepared(vec![one(&answer)]);
-        let output = run_grant(&server, &credential, &["show", id, "--json"]);
-        assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
-        assert_eq!(
-            json_output(&output)["outcome"],
-            "invalid_response",
-            "{case}"
-        );
-        assert_eq!(server.finish().len(), 1, "{case}");
-    }
+    let mut malformed = oauth_grant(OAUTH_GRANT_ID, "github", "active");
+    malformed["generation"] = 0.into();
+    let (server, _directory, credential) = prepared(vec![one(&malformed)]);
+    let output = run_grant(&server, &credential, &["show", OAUTH_GRANT_ID, "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(json_output(&output)["outcome"], "invalid_response");
+    assert_eq!(request_lines(&server.finish()), [READ_OAUTH]);
 }
 
 #[test]

@@ -6,9 +6,7 @@ use clap::Args;
 use super::super::super::integration_token::ListedToken;
 use crate::cli::{CommandFailure, CommandResult};
 use crate::exit_code::ExitCode;
-use useful_api::{
-    GrantApi, GrantFailure, GrantUseList, IntegrationTokenName, MemberGrantFailure, MemberGrantKind,
-};
+use useful_api::{GrantApi, GrantFailure, GrantUseList, IntegrationTokenName, MemberGrantFailure};
 use useful_human_auth::Deployment;
 
 use super::{
@@ -129,15 +127,10 @@ impl Command {
             }
             Err(failure) => return Ok(output::failure(api_url, &failure, json)?),
         };
-        // A native grant issues no token, so Cloud records no use of it.
-        let uses = if grant.kind == MemberGrantKind::ProviderCredentialKindOAuth {
-            let limit = self.uses.unwrap_or(USES_SHOWN);
-            match read_uses(deployment, &self.options, &grant.id, limit)? {
-                Ok(page) => Some(page),
-                Err(failure) => return Ok(output::failure(api_url, &failure, json)?),
-            }
-        } else {
-            None
+        let limit = self.uses.unwrap_or(USES_SHOWN);
+        let uses = match read_uses(deployment, &self.options, &grant.id, limit)? {
+            Ok(page) => page,
+            Err(failure) => return Ok(output::failure(api_url, &failure, json)?),
         };
         let accounts = accounts::named(
             deployment,
@@ -149,7 +142,7 @@ impl Command {
             api_url,
             &grant,
             &accounts,
-            uses.as_ref().map(|page| page.items.as_slice()),
+            Some(uses.items.as_slice()),
             json,
         )?)
     }

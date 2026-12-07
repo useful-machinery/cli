@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "signIns": [],
+  "sessions": [
+    {
+      "id": "rss_00000000000000000000000002",
+      "state": "awaiting_approval",
+      "authorizationUrl": "https://auth.openai.com/codex/device",
+      "userCode": "ABCD-EFGH"
+    }
+  ]
+}

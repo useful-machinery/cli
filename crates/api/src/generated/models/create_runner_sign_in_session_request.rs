@@ -21,6 +21,7 @@ pub struct CreateRunnerSignInSessionRequest {
     pub runner_id: String,
     #[serde(rename = "provider")]
     pub provider: models::RunnerSignInProvider,
+    /// Defaults to `claudeai` for `claude_code` and `device_code` for `codex`.
     #[serde(rename = "method", skip_serializing_if = "Option::is_none")]
     pub method: Option<models::RunnerSignInMethod>,
     #[serde(rename = "sso", skip_serializing_if = "Option::is_none")]

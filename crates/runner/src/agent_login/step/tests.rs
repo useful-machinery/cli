@@ -23,7 +23,7 @@ use crate::control_protocol::{AgentLoginProvider, CredentialMode, OverviewCloudW
 use crate::service::FAKE_GRANT_ID;
 use crate::service::{
     FAKE_GRANT_TOKEN_SENTINEL, FakeAgentLoginCloud, FakeGrantToken, controlled_sleeper,
-    fake_codex_authorized, fake_grant_token, with_watchdog,
+    fake_grant_token, with_watchdog,
 };
 
 const GITHUB: AgentLoginProvider = AgentLoginProvider::Github;
@@ -568,8 +568,8 @@ fn the_run_actor_question_caches_only_a_cloud_answer() {
     assert_eq!(fixture.cloud.assignment_has_member_requests(), 0);
 }
 
-#[test]
-fn a_refused_codex_login_keeps_its_wait_when_the_key_refusal_says_no_member() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_codex_sign_in_keeps_its_wait_when_the_key_refusal_says_no_member() {
     // A wait names a side, so a requirement only a member meets keeps the member.
     for (side, key_refusal, no_member) in [
         (
@@ -585,11 +585,11 @@ fn a_refused_codex_login_keeps_its_wait_when_the_key_refusal_says_no_member() {
             false,
         ),
     ] {
-        let fixture = Fixture::new();
+        let fixture = Fixture::with_sign_ins(&[]);
         fixture.list(&[]);
-        fixture.cloud.answer(fake_codex_authorized(1));
+        fixture.install_codex_sign_in(1);
         let mode = Some(CredentialMode::Cloud);
-        let admission = fixture.admit_in(mode, ASSIGNMENT);
+        let admission = admit_sign_in_fixture(&fixture, mode);
         let directory = LoginDirectory::beside(&fixture.state_path());
         let offer = offer_with_grant_tokens(
             &EnvironmentSnapshot::default(),
@@ -2644,120 +2644,6 @@ fn a_cloud_runner_forwards_a_retired_services_name_and_delivers_it_as_a_required
             .iter()
             .all(|request| request.provider.cloud_id() != "mergify")
     );
-}
-
-#[test]
-fn codex_uses_the_assignment_login_and_the_mode_fallback_for_other_sides() {
-    use crate::agent_login::cloud::{
-        AssignmentLogin, AssignmentLoginAnswer, LoginStatus, ProviderLogin,
-    };
-    use crate::service::FAKE_AGENT_LOGIN_ID;
-
-    const BEN: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
-    const BEN_ASSIGNMENT: &str = "asn_00000000000000000000000002";
-    const APP_ASSIGNMENT: &str = "asn_00000000000000000000000003";
-    const UNCONNECTED: &str = "asn_00000000000000000000000004";
-    for (mode, host_home) in [
-        (None, Some(OsStr::new("/service/codex"))),
-        (Some(CredentialMode::Cloud), None),
-    ] {
-        let fixture = Fixture::new();
-        fixture.list(&[]);
-        fixture.cloud.answer(Ok([FAKE_AGENT_LOGIN_ID, BEN]
-            .into_iter()
-            .map(|id| ProviderLogin {
-                provider: AgentLoginProvider::Codex,
-                agent_login_id: id.to_owned(),
-                status: LoginStatus::Authorized {
-                    generation: 1,
-                    record_schema_version: 1,
-                },
-            })
-            .collect()));
-        let openai = GrantProvider::token_service("openai").unwrap();
-        for side in [IntegrationAs::Member, IntegrationAs::Org] {
-            fixture
-                .cloud
-                .answer_grant_token_at(openai.clone(), side, UNAUTHORIZED);
-        }
-        let process = EnvironmentSnapshot::new([("CODEX_HOME", "/service/codex")]);
-        let directory = LoginDirectory::beside(&fixture.state_path());
-        for (assignment, resolution, expected) in [
-            (
-                ASSIGNMENT,
-                AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(FAKE_AGENT_LOGIN_ID, 1)),
-                Some(FAKE_AGENT_LOGIN_ID),
-            ),
-            (
-                BEN_ASSIGNMENT,
-                AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(BEN, 1)),
-                Some(BEN),
-            ),
-            (APP_ASSIGNMENT, AssignmentLoginAnswer::NoMember, None),
-            (UNCONNECTED, AssignmentLoginAnswer::NotConnected, None),
-        ] {
-            fixture
-                .cloud
-                .answer_assignment_login(assignment, resolution);
-            // A cloud-mode setup installs both logins before the step. It is independent
-            // of the mode used by the step under test.
-            let warming = fixture.admit_in(Some(CredentialMode::Cloud), assignment);
-            drop(warming);
-            let admitted = fixture.admit_in(mode, assignment);
-            let offer = offer_with_grant_tokens(
-                &process,
-                Some(&directory),
-                Some(&admitted.tokens),
-                Vec::new(),
-                mode,
-            );
-            assert_ne!(
-                offer.environment.variable(OsStr::new("CODEX_HOME")),
-                Some(directory.legacy_codex_home().as_os_str())
-            );
-            let resolver = offer.commands.step_resolver().unwrap();
-            let before = fixture.cloud.grant_requests().len();
-            let any = resolver
-                .resolve(request(
-                    "any",
-                    IntegrationProvider::Codex,
-                    IntegrationAs::Any,
-                ))
-                .unwrap();
-            let home = expected.and_then(|id| directory.codex_home(id));
-            assert_eq!(
-                any.environment
-                    .get(OsStr::new("CODEX_HOME"))
-                    .map(OsString::as_os_str),
-                home.as_deref()
-                    .map(std::path::Path::as_os_str)
-                    .or(host_home)
-            );
-            assert_eq!(
-                any.private_directories,
-                home.into_iter().collect::<Vec<_>>()
-            );
-            let requested = fixture.cloud.grant_requests().len();
-            assert_eq!(requested == before, expected.is_some());
-            for lease in any.leases {
-                resolver.release(lease, None).unwrap();
-            }
-            let org = resolver
-                .resolve(request(
-                    "org",
-                    IntegrationProvider::Codex,
-                    IntegrationAs::Org,
-                ))
-                .unwrap();
-            assert_eq!(
-                org.environment
-                    .get(OsStr::new("CODEX_HOME"))
-                    .map(OsString::as_os_str),
-                host_home
-            );
-            assert!(org.private_directories.is_empty());
-        }
-    }
 }
 
 #[tokio::test]

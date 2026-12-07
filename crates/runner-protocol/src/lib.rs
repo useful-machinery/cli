@@ -26,7 +26,7 @@ pub const MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const MAXIMUM_TERMINAL_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const PROTOCOL_VERSION: i64 = 1;
 const PAYLOAD_VERSION: i64 = 1;
-const CREDENTIAL_ROUTES_VERSION: i64 = 6;
+const CREDENTIAL_ROUTES_VERSION: i64 = 7;
 const RUNNER_TO_CLOUD: &str = "runner_to_cloud";
 const CLOUD_TO_RUNNER: &str = "cloud_to_runner";
 
@@ -89,8 +89,8 @@ pub enum RunnerFrame {
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
-        /// Advertises `credentialRoutes: 6`: this runner accepts both native credentials and sign-ins by run actor and asks
-        /// for stored secrets and coding-agent API keys over the secret route.
+        /// Advertises `credentialRoutes: 7`: this runner uses sign-ins by run actor for assignments
+        /// and asks for stored secrets and coding-agent API keys over the secret route.
         credential_routes: bool,
         /// Advertises support for a registration mode in the welcome and during the session.
         registration_mode: bool,

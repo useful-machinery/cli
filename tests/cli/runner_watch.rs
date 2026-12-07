@@ -380,11 +380,7 @@ pub(super) mod terminal {
     fn runner_watch_draws_the_overview_and_quits_on_q_having_sent_only_reads() {
         let screen = watch_overview_and_quit(fixture("valid/overview-cloud-wait-response.json"));
         assert!(screen.row(0).contains("0.83.0"), "{screen:?}");
-        assert!(screen.row(3).contains("codex ✓ unverified"), "{screen:?}");
-        assert_facts(
-            &row_with(&screen, "agl_01k0z6r1w8f4jy2m7q9v3x5abc").1,
-            &["codex", "unverified"],
-        );
+        assert!(screen.row(3).contains("github"), "{screen:?}");
         assert!(
             screen
                 .rows()
@@ -789,77 +785,6 @@ pub(super) mod terminal {
                 .count(),
             1
         );
-    }
-
-    #[test]
-    fn runner_watch_counts_the_setup_facts_that_do_not_fit() {
-        let mut answer: Value =
-            serde_json::from_slice(&fixture("valid/credentials-unanswered-check-response.json"))
-                .unwrap();
-        let mut claude = answer["credentials"]["providers"][0].clone();
-        claude["provider"] = "claude_code".into();
-        answer["credentials"]["providers"]
-            .as_array_mut()
-            .unwrap()
-            .push(claude);
-        answer["unansweredChecks"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({
-                "provider": "claude_code", "cause": "program_unavailable"
-            }));
-        let setup = answer_bytes(&answer);
-        let overview = fixture("valid/overview-response.json");
-        let watch = Watch::new();
-        let server =
-            ControlServer::answering(&watch.socket_path, move |request| {
-                match operation(request).as_str() {
-                    "sync_credentials" => setup.clone(),
-                    "overview" => overview.clone(),
-                    other => panic!("unexpected operation {other}"),
-                }
-            });
-        let mut terminal = watch.spawn_at(20, 64);
-        wait_until_watching(&mut terminal, &server);
-        terminal.press(b"L");
-        let screen = terminal.wait_for("completed setup outcome and footer", |screen| {
-            screen.contains("set up credentials · done") && footer_has(screen, "L")
-        });
-        let facts = [
-            "codex unverified",
-            "codex agl_01k0z6r1w8f4jy2m7q9v3x5abc unverified",
-            "github not_delivered",
-            "gitlab not_delivered",
-            "linear not_delivered",
-            "claude_code unverified",
-            "codex check gave no answer (timed_out)",
-            "claude_code check gave no answer (program_unavailable)",
-        ];
-        let outcome = row_with(&screen, "set up credentials · done").0;
-        let notice = (outcome..screen.size().0 - 2)
-            .map(|row| screen.row(row))
-            .collect::<Vec<_>>();
-        let missing = facts
-            .iter()
-            .filter(|fact| !notice.iter().any(|row| row.contains(*fact)))
-            .count();
-        assert!((1..facts.len()).contains(&missing), "{notice:#?}");
-        assert!(
-            notice
-                .iter()
-                .any(|row| row.contains(&format!("+{missing} more"))),
-            "{notice:#?}"
-        );
-        assert_facts(
-            &screen.row(row_with(&screen, "RECENT").0 + 1),
-            &["AUTO-740"],
-        );
-        assert_facts(
-            &screen.row(row_with(&screen, "EVENTS").0 + 1),
-            &["14:12:00"],
-        );
-        terminal.press(b"q");
-        finish(terminal, 0);
     }
 
     #[test]

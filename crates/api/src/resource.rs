@@ -469,10 +469,7 @@ pub(crate) fn confirmed_delete<'a, F: ProblemFailure + From<ResourceFailure> + '
     Ok(())
 }
 
-/// The schema version of both native providers' material form.
-pub(crate) const RECORD_SCHEMA_VERSION: i32 = 1;
-
-/// A native provider's material as the base64 a request body carries, in zeroizing storage.
+/// Sensitive request bytes encoded as base64 in zeroizing storage.
 pub(crate) fn encode_material(material: &[u8]) -> Zeroizing<String> {
     let mut encoded = Zeroizing::new(String::new());
     base64::engine::general_purpose::STANDARD.encode_string(material, &mut encoded);

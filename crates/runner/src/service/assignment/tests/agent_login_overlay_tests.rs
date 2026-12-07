@@ -7,22 +7,19 @@ use useful_execution::{
 
 use crate::agent_login::cloud::{
     CloudFailure, CredentialPick, CredentialPickSource, CredentialPicksFailure,
-    CredentialPicksRequest, DeliveryRefusal, GrantProvider, GrantProvidersFailure,
-    GrantTokenFailure, GrantTokenRefusal, ListedProvider, LoginStatus,
+    CredentialPicksRequest, GrantProvider, GrantProvidersFailure, GrantTokenFailure,
+    GrantTokenRefusal, ListedProvider,
 };
 use crate::agent_login::directory::LoginDirectory;
-use crate::agent_login::readiness::{
-    GrantReadiness, LoginReadiness, ReadinessDocument, UseOutcome, readiness_path,
-};
-use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
+use crate::agent_login::readiness::{GrantReadiness, ReadinessDocument, readiness_path};
+use crate::agent_login::setup::AgentLoginSetup;
 use crate::control_protocol::{
     AgentLoginProvider, AgentLoginState, CredentialMode, CredentialSource,
 };
 use crate::service::control::{AdmissionAgentLogins, LiveStatus};
 use crate::service::test_support::{
-    FAKE_AGENT_LOGIN_ID, FakeAgentLoginCloud, FakeGrantToken, SleepRelease, controlled_sleeper,
-    fake_agent_login_material, fake_agent_login_setup, fake_agent_login_setup_serving,
-    fake_codex_answer, fake_codex_authorized, fake_grant_expiry, fake_grant_token,
+    FakeAgentLoginCloud, FakeGrantToken, SleepRelease, controlled_sleeper,
+    fake_agent_login_setup_serving, fake_grant_expiry, fake_grant_token,
     preparation_teardown_holding_sleeper,
 };
 use crate::telemetry::test_recorder;
@@ -121,19 +118,6 @@ fn keep_token(directory: &LoginDirectory) -> PathBuf {
     path
 }
 
-/// Keeps a Codex login in the runner's Codex home, as setup leaves it.
-fn keep_codex_login(directory: &LoginDirectory) -> PathBuf {
-    create_private_directory(directory.path());
-    create_private_directory(&directory.codex_logins());
-    create_private_directory(&directory.codex_home(FAKE_AGENT_LOGIN_ID).unwrap());
-    let path = directory
-        .codex_home(FAKE_AGENT_LOGIN_ID)
-        .unwrap()
-        .join("auth.json");
-    write_private(&path, b"{\"tokens\":{}}");
-    path
-}
-
 fn accepted_variable(manager: &AssignmentManager, name: &str) -> Option<OsString> {
     match held_assignment(manager) {
         Some(HeldAssignment::Accepted(accepted)) => engine_admission(accepted)
@@ -221,7 +205,8 @@ async fn a_host_token_passes_through_when_the_runner_holds_no_claude_code_login(
 
 #[tokio::test]
 async fn the_actor_codex_login_reaches_only_the_steps_that_pass_codex_home() {
-    let fixture = SettingUp::holding_generation_two().await;
+    let fixture = SettingUp::new(FakeAgentLoginCloud::new());
+    fixture.install_codex_sign_in();
     assert_succeeded(&fixture.run(&offer("bg")).await);
 }
 
@@ -236,7 +221,6 @@ steps:
       argv: [sh, -c, 'test -z "${CODEX_HOME+x}"']
 "#;
     let (_temporary, mut manager) = manager_without_agent_logins(workflow);
-    keep_codex_login(login_directory(&manager));
     let offered = offer("bg");
 
     offer_then_prepare(&mut manager, &offered).await;
@@ -263,22 +247,6 @@ async fn a_host_codex_home_passes_through_when_the_runner_holds_no_codex_login()
         Some(own.into_os_string())
     );
     assert_succeeded(&execute_to_terminal(&mut manager, &offered).await);
-}
-
-#[tokio::test]
-async fn an_unrecorded_codex_home_never_reaches_admission() {
-    let (_temporary, mut manager) = manager_without_agent_logins(PASSING_CODEX_WORKFLOW);
-    let path = keep_codex_login(login_directory(&manager));
-    let first = offer("bg");
-    offer_then_prepare(&mut manager, &first).await;
-    assert_eq!(accepted_variable(&manager, CODEX_HOME), None);
-    release_unrun(&mut manager, &first).await;
-
-    fs::remove_file(&path).unwrap();
-    let next = offer("bh");
-    offer_then_prepare(&mut manager, &next).await;
-
-    assert_eq!(accepted_variable(&manager, CODEX_HOME), None);
 }
 
 /// A manager for `PASSING_CODEX_WORKFLOW` whose admissions set agent logins up
@@ -329,6 +297,7 @@ impl SettingUp {
         manager.environment = EnvironmentSnapshot::new(environment);
         let manager = Arc::new(Mutex::new(manager));
         let (recorder, _capture) = test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abc");
+        let (claude, codex) = crate::agent_login::sign_in::fake_sign_in_program(temporary.path());
         let setup = Arc::new(AgentLoginSetup::new(
             fake_agent_login_setup_serving(
                 Arc::clone(&cloud),
@@ -336,7 +305,9 @@ impl SettingUp {
                 service,
                 temporary.path(),
                 recorder,
-            ),
+            )
+            .with_sign_ins(Some(claude), Some(codex))
+            .unwrap(),
             || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
         ));
         let status = Arc::new(LiveStatus::new(
@@ -401,57 +372,11 @@ impl SettingUp {
         release_unrun(&mut manager, offered).await;
     }
 
-    /// A pass that falls due, as the five-minute schedule makes one.
-    async fn periodic_pass(&self) -> SetupOutcome {
-        self.setup.run_pass().await
-    }
-
-    fn codex_home(&self) -> PathBuf {
-        LoginDirectory::beside(&self.temporary.path().join("runner-state.json"))
-            .codex_home(FAKE_AGENT_LOGIN_ID)
-            .unwrap()
-    }
-
-    /// The `auth.json` in the runner's Codex home.
-    fn installed(&self) -> Option<Vec<u8>> {
-        fs::read(self.codex_home().join("auth.json")).ok()
-    }
-
     fn readiness(&self) -> Option<ReadinessDocument> {
         ReadinessDocument::load(&readiness_path(
             &self.temporary.path().join("runner-state.json"),
         ))
         .unwrap()
-    }
-
-    /// A host login recorded before Cloud takes precedence on the next admission.
-    fn record_host_codex(&self) {
-        let checked_at = time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap();
-        ReadinessDocument {
-            sign_ins: Vec::new(),
-            updated_at: checked_at,
-            codex: Some(LoginReadiness {
-                provider: AgentLoginProvider::Codex,
-                state: AgentLoginState::ForeignLogin,
-                checked_at: Some(checked_at),
-                login: None,
-                last_use: None,
-                source: Some(CredentialSource::Host),
-            }),
-            logins: Vec::new(),
-            unknown: Vec::new(),
-            declarations: Vec::new(),
-        }
-        .write(&readiness_path(
-            &self.temporary.path().join("runner-state.json"),
-        ))
-        .unwrap();
-    }
-
-    fn codex(&self) -> LoginReadiness {
-        self.readiness()
-            .and_then(|document| document.login(AgentLoginProvider::Codex).cloned())
-            .expect("codex readiness")
     }
 
     fn grant(&self, provider: AgentLoginProvider) -> GrantReadiness {
@@ -460,156 +385,19 @@ impl SettingUp {
             .expect("grant readiness")
     }
 
-    fn requests(&self) -> (u64, u64) {
-        (self.cloud.status_requests(), self.cloud.deliveries())
-    }
-
     /// The value of `name` in the environment of the assignment the manager
     /// accepted.
     fn accepted(&self, name: &str) -> Option<OsString> {
         accepted_variable(&self.manager.lock().unwrap(), name)
     }
 
-    /// A setup that holds `codex` generation 2, which Cloud still authorizes.
-    async fn holding_generation_two() -> Self {
-        Self::holding_generation_two_running(PASSING_CODEX_WORKFLOW).await
+    fn install_codex_sign_in(&self) {
+        use crate::agent_login::sign_in::FAKE_SIGN_IN_ID;
+
+        self.setup
+            .install_sign_in_for_provider(FAKE_SIGN_IN_ID, 1, AgentLoginProvider::Codex);
+        self.cloud.answer_codex_sign_in(FAKE_SIGN_IN_ID, 1);
     }
-
-    /// `holding_generation_two`, for a manager whose assignments run
-    /// `workflow`.
-    async fn holding_generation_two_running(workflow: &str) -> Self {
-        let fixture = Self::running(workflow, FakeAgentLoginCloud::new(fake_codex_authorized(2)));
-        assert!(matches!(
-            fixture.periodic_pass().await,
-            SetupOutcome::Recorded(_)
-        ));
-        assert_eq!(fixture.installed(), Some(fake_agent_login_material(2)));
-        fixture
-    }
-}
-
-#[tokio::test]
-async fn an_admission_after_a_replacement_installs_the_new_generation() {
-    let fixture = SettingUp::holding_generation_two().await;
-    let first = offer("bg");
-    assert_eq!(fixture.admit(&first).await, None);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(2)));
-    assert_eq!(fixture.cloud.deliveries(), 1);
-
-    // The next admission makes the replacement with no intervening periodic pass.
-    fixture.cloud.answer(fake_codex_authorized(3));
-    fixture.release(&first).await;
-    assert_eq!(fixture.admit(&offer("bh")).await, None);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(3)));
-    assert_eq!(fixture.cloud.deliveries(), 2);
-    let codex = fixture.codex();
-    assert_eq!(codex.state, AgentLoginState::Ready);
-    assert_eq!(codex.installation().map(|login| login.generation), Some(3));
-}
-
-#[tokio::test]
-async fn an_admission_after_a_revocation_is_offered_no_codex_home_and_the_home_is_gone() {
-    let fixture = SettingUp::holding_generation_two().await;
-    fixture
-        .cloud
-        .answer(fake_codex_answer(LoginStatus::Revoked));
-
-    assert_eq!(fixture.admit(&offer("bg")).await, None);
-
-    assert!(fixture.codex_home().symlink_metadata().is_err());
-    assert_eq!(fixture.codex().state, AgentLoginState::Revoked);
-}
-
-#[tokio::test]
-async fn an_admission_whose_status_request_fails_leaves_the_login_installed() {
-    let fixture = SettingUp::holding_generation_two().await;
-    fixture.cloud.answer(Err(CloudFailure::Transport));
-    let (status_requests, deliveries) = fixture.requests();
-
-    assert_eq!(fixture.admit(&offer("bg")).await, None);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(2)));
-    assert_eq!(fixture.requests(), (status_requests + 1, deliveries));
-    assert_eq!(fixture.codex().state, AgentLoginState::CloudUnavailable);
-}
-
-#[tokio::test]
-async fn an_admission_whose_delivery_is_refused_stale_keeps_the_installed_generation() {
-    let fixture = SettingUp::holding_generation_two().await;
-    fixture.cloud.answer(fake_codex_authorized(3));
-    fixture
-        .cloud
-        .refuse_deliveries(DeliveryRefusal::StaleGeneration);
-
-    assert_eq!(fixture.admit(&offer("bg")).await, None);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(2)));
-    assert_eq!(fixture.cloud.deliveries(), 2);
-    let codex = fixture.codex();
-    assert_eq!(codex.state, AgentLoginState::StaleGeneration);
-    assert_eq!(codex.installation().map(|login| login.generation), Some(2));
-}
-
-#[tokio::test]
-async fn an_admission_asks_nothing_while_the_readiness_names_no_login() {
-    let fixture = SettingUp::new(FakeAgentLoginCloud::new(fake_codex_authorized(1)));
-
-    // Nothing is recorded.
-    let first = offer("bg");
-    assert_eq!(fixture.admit(&first).await, None);
-    assert_eq!(fixture.requests(), (0, 0));
-    fixture.release(&first).await;
-
-    // What is recorded names nothing installed or authorized.
-    fixture.cloud.answer(Ok(Vec::new()));
-    assert!(matches!(
-        fixture.periodic_pass().await,
-        SetupOutcome::Recorded(_)
-    ));
-    assert_eq!(fixture.codex().state, AgentLoginState::NotAuthorized);
-    let recorded = fixture.requests();
-    assert_eq!(fixture.admit(&offer("bh")).await, None);
-    assert_eq!(fixture.requests(), recorded);
-}
-
-#[tokio::test]
-async fn an_admission_asks_nothing_for_a_provider_cloud_refuses() {
-    // Cloud names an authorization in force whose owner it refuses: the
-    // provider is `not_authorized` and holds nothing, so no login is
-    // authorized and an admission asks nothing, even once Cloud would
-    // authorize it again; a periodic pass asks.
-    let fixture = SettingUp::new(FakeAgentLoginCloud::new(fake_codex_answer(
-        LoginStatus::Unauthorized,
-    )));
-    assert!(matches!(
-        fixture.periodic_pass().await,
-        SetupOutcome::Recorded(_)
-    ));
-    assert_eq!(fixture.codex().state, AgentLoginState::NotAuthorized);
-
-    fixture.cloud.answer(fake_codex_authorized(1));
-    let recorded = fixture.requests();
-    assert_eq!(fixture.admit(&offer("bg")).await, None);
-    assert_eq!(fixture.requests(), recorded);
-}
-
-#[tokio::test]
-async fn a_periodic_pass_removes_a_revoked_login_from_an_unstarted_assignment() {
-    let fixture = SettingUp::holding_generation_two().await;
-    let first = offer("bg");
-    assert_eq!(fixture.admit(&first).await, None);
-    let (asked, delivered) = fixture.requests();
-
-    fixture
-        .cloud
-        .answer(fake_codex_answer(LoginStatus::Revoked));
-    assert!(matches!(
-        fixture.periodic_pass().await,
-        SetupOutcome::Recorded(_)
-    ));
-    fixture.release(&first).await;
-
-    assert_eq!(fixture.requests(), (asked + 2, delivered));
-    assert_eq!(fixture.installed(), None);
-    assert_eq!(fixture.codex().state, AgentLoginState::Revoked);
 }
 
 /// `offer(suffix)`, naming the credential mode `mode`.
@@ -620,12 +408,9 @@ fn offer_in(suffix: &str, mode: Option<CredentialMode>) -> AssignmentOffer {
     }
 }
 
-/// What a fake Cloud was asked on each of the six routes of agent logins
-/// and grant tokens.
+/// Provider lists and tokens the runner requests from the fake Cloud.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct RouteRequests {
-    status: u64,
-    deliveries: u64,
     provider_lists: usize,
     credential_provider_lists: usize,
     tokens: usize,
@@ -633,8 +418,6 @@ struct RouteRequests {
 
 fn route_requests(cloud: &FakeAgentLoginCloud) -> RouteRequests {
     RouteRequests {
-        status: cloud.status_requests(),
-        deliveries: cloud.deliveries(),
         provider_lists: cloud.grant_providers_requests().len(),
         credential_provider_lists: cloud.credential_providers_requests().len(),
         tokens: cloud.grant_requests().len(),
@@ -668,8 +451,10 @@ fn answer_every_route(cloud: &FakeAgentLoginCloud) {
 
 #[tokio::test]
 async fn an_offer_that_names_host_is_offered_nothing_the_runner_holds_from_cloud() {
-    let fixture =
-        SettingUp::holding_generation_two_running(PASSING_CODEX_AND_GITHUB_WORKFLOW).await;
+    let fixture = SettingUp::running(
+        PASSING_CODEX_AND_GITHUB_WORKFLOW,
+        FakeAgentLoginCloud::new(),
+    );
     answer_every_route(&fixture.cloud);
     let before = route_requests(&fixture.cloud);
     let first = offer_in("bg", Some(CredentialMode::Host));
@@ -679,20 +464,7 @@ async fn an_offer_that_names_host_is_offered_nothing_the_runner_holds_from_cloud
     for name in ["GH_TOKEN", "GH_TOKEN_FILE"] {
         assert_eq!(fixture.accepted(name), None, "{name}");
     }
-    assert!(fixture.codex_home().symlink_metadata().is_err());
-    // One status request more, the removal's report, and nothing else.
-    assert_eq!(
-        route_requests(&fixture.cloud),
-        RouteRequests {
-            status: before.status + 1,
-            ..before
-        }
-    );
-    let codex = fixture.codex();
-    assert_eq!(
-        (codex.state, codex.installation()),
-        (AgentLoginState::ForeignLogin, None)
-    );
+    assert_eq!(route_requests(&fixture.cloud), before);
     let github = fixture.grant(AgentLoginProvider::Github);
     assert_eq!(
         (github.state, github.run_id.as_deref(), github.source),
@@ -711,22 +483,15 @@ async fn an_offer_that_names_host_is_offered_nothing_the_runner_holds_from_cloud
         }]
     );
 
-    // The next offer names none: it is admitted as on the base, asking Cloud
-    // and installing and offering what Cloud authorizes.
     fixture.release(&first).await;
     let asked = route_requests(&fixture.cloud);
     assert_eq!(fixture.admit(&offer_in("bh", None)).await, None);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(2)));
-    // It asks for the status, and reports the install it made.
-    let now = route_requests(&fixture.cloud);
-    assert!(now.status > asked.status);
-    assert_eq!(now.deliveries, asked.deliveries + 1);
-    assert_eq!(fixture.codex().state, AgentLoginState::Ready);
+    assert!(route_requests(&fixture.cloud).tokens > asked.tokens);
 }
 
 #[tokio::test]
 async fn an_offer_that_names_host_keeps_the_services_own_logins_and_asks_cloud_nothing() {
-    let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(2));
+    let cloud = FakeAgentLoginCloud::new();
     answer_every_route(&cloud);
     let fixture = SettingUp::running_serving(
         PASSING_CODEX_AND_GITHUB_WORKFLOW,
@@ -774,9 +539,7 @@ const SERVICE_GITHUB_AND_CODEX: [(&str, &str); 2] = [
 
 #[tokio::test]
 async fn an_offer_that_names_cloud_is_offered_what_the_runner_holds_in_place_of_the_services_own() {
-    // Cloud authorizes a Codex login no readiness record names: the
-    // admission asks Cloud all the same, and installs it.
-    let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
+    let cloud = FakeAgentLoginCloud::new();
     cloud.answer_grant_providers(Ok(vec![ListedProvider {
         provider: "github".to_owned(),
         token: "GH_TOKEN".to_owned(),
@@ -793,7 +556,6 @@ async fn an_offer_that_names_cloud_is_offered_what_the_runner_holds_in_place_of_
     let offered = offer_in("bg", Some(CredentialMode::Cloud));
 
     assert_eq!(fixture.admit(&offered).await, None);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(1)));
 
     assert_eq!(
         fixture.accepted("GH_TOKEN"),
@@ -833,7 +595,7 @@ async fn an_offer_that_names_cloud_is_offered_what_the_runner_holds_in_place_of_
     reason = "the admission's setup must not take the manager's lock"
 )]
 async fn an_offer_that_names_cloud_leaves_a_blocked_name_unset_where_the_runner_holds_nothing() {
-    let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+    let cloud = FakeAgentLoginCloud::new();
     cloud.answer_grant_providers(Ok(Vec::new()));
     cloud.answer_credential_providers(Ok(Vec::new()));
     cloud.answer_credential_picks(Ok(()));
@@ -857,7 +619,7 @@ async fn an_offer_that_names_cloud_leaves_a_blocked_name_unset_where_the_runner_
 
 #[tokio::test]
 async fn a_cloud_step_does_not_receive_the_services_openai_api_key() {
-    let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+    let cloud = FakeAgentLoginCloud::new();
     answer_every_route(&cloud);
     let fixture = SettingUp::running_serving(
         r#"schemaVersion: 1
@@ -882,68 +644,6 @@ steps:
     );
 }
 
-#[tokio::test]
-async fn an_offer_that_names_cloud_installs_the_login_a_foreign_login_record_stood_back_from() {
-    let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-    answer_every_route(&cloud);
-    let fixture = SettingUp::running_serving(
-        PASSING_CODEX_WORKFLOW,
-        cloud,
-        &[(CODEX_HOME, "/service/codex-home")],
-    );
-    fixture.record_host_codex();
-    assert_eq!(fixture.codex().state, AgentLoginState::ForeignLogin);
-    assert_eq!(fixture.installed(), None);
-    let before = fixture.requests();
-
-    assert_eq!(
-        fixture
-            .admit(&offer_in("bg", Some(CredentialMode::Cloud)))
-            .await,
-        None
-    );
-
-    // The admission made its pass, which asked Cloud and installed the
-    // login Cloud authorizes.
-    let after = fixture.requests();
-    assert!(after.0 > before.0);
-    assert_eq!(after.1, before.1 + 1);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(1)));
-    let document = fixture.readiness().unwrap();
-    let codex = document.codex.as_ref().unwrap();
-    assert_eq!(
-        (codex.state, codex.source),
-        (AgentLoginState::Ready, Some(CredentialSource::Credential))
-    );
-}
-
-// SC-RUNNERCRED-12
-#[tokio::test]
-async fn an_offer_without_a_mode_installs_and_offers_clouds_codex_login_over_the_services_home() {
-    let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-    answer_every_route(&cloud);
-    let (temporary, manager) = manager_without_agent_logins(PASSING_CODEX_WORKFLOW);
-    let service_home = temporary.path().join("service-home");
-    let fixture = SettingUp::serving(
-        temporary,
-        manager,
-        cloud,
-        &[(CODEX_HOME, service_home.to_str().unwrap())],
-    );
-    fixture.record_host_codex();
-
-    assert_succeeded(&fixture.run(&offer_in("bg", None)).await);
-
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(1)));
-    assert_eq!(fs::read_dir(service_home).unwrap().count(), 0);
-    let document = fixture.readiness().unwrap();
-    let codex = document.codex.as_ref().unwrap();
-    assert_eq!(
-        (codex.state, codex.source),
-        (AgentLoginState::Ready, Some(CredentialSource::Credential))
-    );
-}
-
 /// What shows that a file was read, changed or removed: its access and
 /// modification times, its length and its mode.
 fn untouched_metadata(path: &Path) -> (std::time::SystemTime, std::time::SystemTime, u64, u32) {
@@ -958,7 +658,7 @@ fn untouched_metadata(path: &Path) -> (std::time::SystemTime, std::time::SystemT
 
 #[tokio::test]
 async fn an_offer_that_names_cloud_is_admitted_whatever_logins_the_services_home_holds() {
-    let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+    let cloud = FakeAgentLoginCloud::new();
     cloud.answer_grant_providers(Ok(Vec::new()));
     cloud.answer_credential_providers(Ok(runner_three()));
     cloud.answer_credential_picks(Ok(()));
@@ -1038,7 +738,7 @@ async fn an_offer_that_names_cloud_is_declined_where_cloud_gives_no_list_of_the_
     ] {
         // Cloud answers every other route, issuing GitHub a token, and the
         // run's one step leaves a mark were it ever started.
-        let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+        let cloud = FakeAgentLoginCloud::new();
         answer_every_route(&cloud);
         cloud.answer_credential_providers(Err(answer));
         let marks = tempfile::tempdir().unwrap();
@@ -1092,7 +792,7 @@ async fn an_offer_that_names_cloud_to_a_runner_without_agent_login_setup_is_decl
 async fn an_offer_that_names_no_mode_or_host_asks_for_no_provider_table_and_is_admitted() {
     for (suffix, mode) in [("bg", None), ("bh", Some(CredentialMode::Host))] {
         // A Cloud without the route, which would decline a `cloud` offer.
-        let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+        let cloud = FakeAgentLoginCloud::new();
         cloud.answer_credential_picks(Ok(()));
         let fixture = SettingUp::running(PASSING_CODEX_AND_GITHUB_WORKFLOW, cloud);
 
@@ -1112,7 +812,7 @@ async fn an_offer_that_names_no_mode_or_host_asks_for_no_provider_table_and_is_a
     reason = "the admission's setup must not take the manager's lock"
 )]
 async fn a_redelivered_offer_that_names_another_mode_is_the_same_assignment() {
-    let fixture = SettingUp::holding_generation_two().await;
+    let fixture = SettingUp::new(FakeAgentLoginCloud::new());
     let mut manager = fixture.manager.lock().unwrap();
     let mut admitted = offer("bg");
     align_offer_with_source_fixture(&manager, &mut admitted);
@@ -1128,77 +828,7 @@ async fn a_redelivered_offer_that_names_another_mode_is_the_same_assignment() {
     assert!(matches!(manager.handle_offer(redelivered), Ok(())));
 
     assert_eq!(route_requests(&fixture.cloud), asked);
-    assert_eq!(fixture.installed(), Some(fake_agent_login_material(2)));
     assert_eq!(accepted_variable(&manager, CODEX_HOME), offered);
-}
-
-/// A readiness document for a runner that holds no login, with each
-/// provider in `state` and the legacy `selected` member set.
-fn record_selected(state_file: &Path, entries: &[(AgentLoginProvider, AgentLoginState)]) {
-    let document = readiness_path(state_file);
-    fs::write(
-        &document,
-        serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 3,
-            "signIns": [],
-            "logins": [],
-            "updatedAt": "2026-11-12T01:00:00Z",
-            "providers": entries
-                .iter()
-                .map(|&(provider, state)| serde_json::json!({
-                    "provider": provider.as_str(),
-                    "state": state.as_str(),
-                    "selected": true,
-                }))
-                .collect::<Vec<_>>(),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::set_permissions(&document, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(ReadinessDocument::load(&document).unwrap().is_some());
-}
-
-#[test]
-fn a_provider_recorded_as_selected_has_nothing_removed_or_replaced() {
-    for state in [
-        AgentLoginState::InstallFailed,
-        AgentLoginState::NotAuthorized,
-        AgentLoginState::CloudUnavailable,
-    ] {
-        let temporary = tempfile::tempdir().unwrap();
-        let state_file = temporary.path().join("runner-state.json");
-        let home = temporary.path().join("service-home");
-        fs::create_dir(&home).unwrap();
-        record_selected(
-            &state_file,
-            &[
-                (AgentLoginProvider::Codex, state),
-                (AgentLoginProvider::ClaudeCode, state),
-            ],
-        );
-        let directory = LoginDirectory::beside(&state_file);
-        let without_codex_home =
-            EnvironmentSnapshot::new([(OsString::from("HOME"), home.clone().into_os_string())]);
-        let own_codex_home = EnvironmentSnapshot::new([
-            (OsString::from("HOME"), home.into_os_string()),
-            (
-                OsString::from(CODEX_HOME),
-                temporary.path().join("service-codex").into_os_string(),
-            ),
-        ]);
-
-        for service in [without_codex_home, own_codex_home] {
-            let offered = crate::agent_login::offer_with_grant_tokens(
-                &service,
-                Some(&directory),
-                None,
-                Vec::new(),
-                None,
-            );
-            assert_eq!(offered.environment, service, "{state:?}");
-        }
-    }
 }
 
 #[tokio::test]
@@ -1228,15 +858,6 @@ async fn an_agent_step_with_no_login_to_offer_starts_with_the_variable_unset() {
     manager.environment = EnvironmentSnapshot::new(variables);
     let state = temporary.path().join("runner-state.json");
     manager.agent_login_directory = Some(LoginDirectory::beside(&state));
-    // Cloud named an authorization in force whose owner it refused, and an
-    // earlier release recorded the provider as selected.
-    record_selected(
-        &state,
-        &[(
-            AgentLoginProvider::ClaudeCode,
-            AgentLoginState::NotAuthorized,
-        )],
-    );
     let offered = offer("bg");
 
     offer_then_prepare(&mut manager, &offered).await;
@@ -1252,87 +873,6 @@ async fn an_agent_step_with_no_login_to_offer_starts_with_the_variable_unset() {
         fs::read_to_string(temporary.path().join("claude.token")).unwrap(),
         "unset"
     );
-}
-
-/// The last use the readiness records of the runner's Codex login once an
-/// admission whose Codex step succeeded has been followed by a pass, for a
-/// service whose environment carries `CODEX_HOME` of its own when
-/// `service_codex_home` holds.
-async fn codex_last_use_after_a_codex_step(service_codex_home: bool) -> Option<UseOutcome> {
-    let (temporary, mut manager) = super::harness_executable_tests::manager_fixture_with_harnesses(
-        CODEX_ONLY_WORKFLOW,
-        None,
-        None,
-        Some(SUCCESSFUL_CODEX),
-    );
-    let service_home = temporary.path().join("service-home");
-    fs::create_dir(&service_home).unwrap();
-    // The admission's `HOME` is the service's empty one, which holds no Codex login.
-    let mut variables = manager.environment.variables().clone();
-    variables.insert(
-        OsString::from("HOME"),
-        service_home.clone().into_os_string(),
-    );
-    if !service_codex_home {
-        variables.remove(OsStr::new(CODEX_HOME));
-    }
-    manager.environment = EnvironmentSnapshot::new(variables);
-    let state = temporary.path().join("runner-state.json");
-    manager.agent_login_directory = Some(LoginDirectory::beside(&state));
-    let (recorder, _capture) = test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abc");
-    // The setup's own environment has no `CODEX_HOME`, so it installs the
-    // login whichever environment the admission draws from.
-    let setup = Arc::new(AgentLoginSetup::new(
-        fake_agent_login_setup(
-            FakeAgentLoginCloud::new(fake_codex_authorized(2)),
-            &service_home,
-            temporary.path(),
-            recorder,
-        ),
-        || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
-    ));
-    assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
-    let status = Arc::new(LiveStatus::new(
-        "rbt_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        "rrc_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-        None,
-    ));
-    manager.set_up_agent_logins_with(AdmissionAgentLogins::new(&setup, status));
-    let offered = offer_in("bg", service_codex_home.then_some(CredentialMode::Host));
-
-    offer_then_prepare(&mut manager, &offered).await;
-    if !service_codex_home {
-        assert_eq!(accepted_variable(&manager, CODEX_HOME), None);
-    }
-    assert_succeeded(&execute_to_terminal(&mut manager, &offered).await);
-
-    let Some(SetupOutcome::Recorded(document)) = setup
-        .set_up_admission(
-            None,
-            "rbt_01k0z6r1w8f4jy2m7q9v3x5abe",
-            "run_01k0z6r1w8f4jy2m7q9v3x5abz",
-            "asn_01k0z6r1w8f4jy2m7q9v3x5abz",
-        )
-        .agent_logins
-    else {
-        panic!("the next pass did not record readiness");
-    };
-    let codex = document.login(AgentLoginProvider::Codex).unwrap();
-    assert_eq!(codex.state, AgentLoginState::Ready);
-    codex.last_use.map(|last_use| last_use.outcome)
-}
-
-#[tokio::test]
-async fn an_admissions_observer_notes_a_use_of_the_codex_home_the_runner_added() {
-    assert_eq!(
-        codex_last_use_after_a_codex_step(false).await,
-        Some(UseOutcome::Accepted)
-    );
-}
-
-#[tokio::test]
-async fn a_codex_step_in_host_mode_notes_no_use_of_a_cloud_login() {
-    assert_eq!(codex_last_use_after_a_codex_step(true).await, None);
 }
 
 /// The names each OAuth provider's grant token is offered as: the token's
@@ -1420,7 +960,7 @@ async fn an_issued_token_and_its_file_reach_only_the_steps_that_pass_them() {
         let token = fake_grant_token(provider, 4);
         let fixture = SettingUp::running(
             &workflow_passing_a_grant(variable, file_variable, &token),
-            FakeAgentLoginCloud::new(Ok(Vec::new())),
+            FakeAgentLoginCloud::new(),
         );
         fixture
             .cloud
@@ -1434,7 +974,7 @@ async fn an_issued_token_and_its_file_reach_only_the_steps_that_pass_them() {
 async fn a_workflow_that_passes_no_grant_name_receives_no_token() {
     let fixture = SettingUp::running(
         &workflow_checking("OTHER_NAME", &unset(&every_grant_name())),
-        FakeAgentLoginCloud::new(Ok(Vec::new())),
+        FakeAgentLoginCloud::new(),
     );
     for (provider, _, _) in GRANT_NAMES {
         fixture
@@ -1489,11 +1029,8 @@ async fn a_declared_providers_token_and_its_file_reach_every_step() {
             ),
         );
         for service in [&[][..], &SERVICE_GRANT_VALUES] {
-            let fixture = SettingUp::running_serving(
-                &workflow,
-                FakeAgentLoginCloud::new(Ok(Vec::new())),
-                service,
-            );
+            let fixture =
+                SettingUp::running_serving(&workflow, FakeAgentLoginCloud::new(), service);
             fixture
                 .cloud
                 .answer_grant_token(provider, FakeGrantToken::Issue(4));
@@ -1519,11 +1056,11 @@ async fn a_legacy_token_does_not_reach_a_workflow_that_declares_claude_code() {
 
 #[tokio::test]
 async fn the_actor_codex_login_reaches_a_step_that_declares_codex() {
-    let fixture = SettingUp::holding_generation_two_running(&workflow_declaring(
-        "codex",
-        r#"test -f "${CODEX_HOME}/auth.json""#,
-    ))
-    .await;
+    let fixture = SettingUp::running(
+        &workflow_declaring("codex", r#"test -f "${CODEX_HOME}/auth.json""#),
+        FakeAgentLoginCloud::new(),
+    );
+    fixture.install_codex_sign_in();
     assert_succeeded(&fixture.run(&offer("bg")).await);
 }
 
@@ -1531,7 +1068,7 @@ async fn the_actor_codex_login_reaches_a_step_that_declares_codex() {
 /// `EXAMPLE_ACCESS_TOKEN` and `EXAMPLE_ACCESS_TOKEN_FILE` for each
 /// assignment, and issues its token at generation 2.
 fn cloud_listing_example() -> Arc<FakeAgentLoginCloud> {
-    let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+    let cloud = FakeAgentLoginCloud::new();
     cloud.answer_grant_providers(Ok(vec![ListedProvider {
         provider: "example".to_owned(),
         token: "EXAMPLE_ACCESS_TOKEN".to_owned(),
@@ -1598,7 +1135,7 @@ fn asked_for(cloud: &FakeAgentLoginCloud) -> Vec<AgentLoginProvider> {
 #[tokio::test]
 async fn a_github_grant_replaces_the_services_token_and_a_refusal_leaves_it() {
     let issuing_every_grant = || {
-        let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+        let cloud = FakeAgentLoginCloud::new();
         for (provider, _, _) in GRANT_NAMES {
             cloud.answer_grant_token(provider, FakeGrantToken::Issue(1));
         }
@@ -1675,7 +1212,7 @@ async fn every_issued_provider_replaces_the_services_names() {
         .join(" && ");
     let fixture = SettingUp::running_serving(
         &workflow_checking(&every_grant_name().join(", "), &check),
-        FakeAgentLoginCloud::new(Ok(Vec::new())),
+        FakeAgentLoginCloud::new(),
         &SERVICE_GRANT_VALUES,
     );
     for (provider, _, _) in GRANT_NAMES {
@@ -1708,7 +1245,7 @@ async fn a_provider_recorded_as_selected_with_no_token_leaves_its_names_unset() 
             "GH_TOKEN, GH_TOKEN_FILE",
             &unset(&["GH_TOKEN", "GH_TOKEN_FILE"]),
         ),
-        FakeAgentLoginCloud::new(Ok(Vec::new())),
+        FakeAgentLoginCloud::new(),
     );
     // GitHub has the legacy `selected` member because Cloud named a grant
     // in force that could not issue a token.
@@ -1718,7 +1255,6 @@ async fn a_provider_recorded_as_selected_with_no_token_leaves_its_names_unset() 
         serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 3,
             "signIns": [],
-            "logins": [],
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [{
                 "provider": "github",
@@ -1762,12 +1298,7 @@ async fn an_agent_step_starts_with_a_grant_name_unset() {
     manager.agent_login_directory = Some(LoginDirectory::beside(
         &temporary.path().join("runner-state.json"),
     ));
-    let fixture = SettingUp::serving(
-        temporary,
-        manager,
-        FakeAgentLoginCloud::new(Ok(Vec::new())),
-        &[],
-    );
+    let fixture = SettingUp::serving(temporary, manager, FakeAgentLoginCloud::new(), &[]);
     fixture.cloud.answer_grant_token(
         AgentLoginProvider::Gitlab,
         refused(GrantTokenRefusal::NeedsAttention),
@@ -1793,7 +1324,7 @@ async fn a_running_assignment_has_its_token_file_replaced_and_an_ended_one_does_
             started = started.display(),
         ),
     );
-    let fixture = SettingUp::running(&workflow, FakeAgentLoginCloud::new(Ok(Vec::new())));
+    let fixture = SettingUp::running(&workflow, FakeAgentLoginCloud::new());
     let mut sleeps = fixture.refreshing();
     fixture
         .cloud
@@ -1826,7 +1357,7 @@ async fn a_running_assignment_has_its_token_file_replaced_and_an_ended_one_does_
 
     // An assignment that has ended asks nothing when its wait passes, even
     // while the worker that admitted it is still ending.
-    let fixture = SettingUp::running(&workflow, FakeAgentLoginCloud::new(Ok(Vec::new())));
+    let fixture = SettingUp::running(&workflow, FakeAgentLoginCloud::new());
     let mut sleeps = fixture.refreshing();
     let (sleeper, teardown) = preparation_teardown_holding_sleeper();
     fixture.manager.lock().unwrap().sleeper = sleeper;
@@ -1939,7 +1470,7 @@ async fn an_admission_whose_report_cloud_does_not_take_is_accepted_and_runs_all_
     ] {
         let fixture = SettingUp::running_serving(
             &workflow_checking("GH_TOKEN", r#"test "$GH_TOKEN" = service-gh-token"#),
-            FakeAgentLoginCloud::new(Ok(Vec::new())),
+            FakeAgentLoginCloud::new(),
             &[("GH_TOKEN", "service-gh-token")],
         );
         fixture.cloud.answer_credential_picks(answer);
@@ -1972,7 +1503,7 @@ async fn a_continuation_with_a_step_resolver_reports_nothing_at_admission() {
     let fixture = SettingUp::serving(
         temporary,
         manager,
-        FakeAgentLoginCloud::new(Ok(Vec::new())),
+        FakeAgentLoginCloud::new(),
         &[("GH_TOKEN", "service-gh-token")],
     );
     let mut manager = fixture.manager.lock().unwrap();

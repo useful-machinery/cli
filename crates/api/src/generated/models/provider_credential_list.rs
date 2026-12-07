@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ProviderCredentialList : A page of the authenticated member's credentials, OAuth credentials first and then native credentials, each oldest first.
+/// ProviderCredentialList : A page of the authenticated member's OAuth credentials, oldest first.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderCredentialList {
     #[serde(rename = "items")]
@@ -26,7 +26,7 @@ pub struct ProviderCredentialList {
 }
 
 impl ProviderCredentialList {
-    /// A page of the authenticated member's credentials, OAuth credentials first and then native credentials, each oldest first.
+    /// A page of the authenticated member's OAuth credentials, oldest first.
     pub fn new(items: Vec<models::ProviderCredential>) -> ProviderCredentialList {
         ProviderCredentialList {
             items,

@@ -27,7 +27,7 @@ pub use control_client::request_assignment;
 pub use control_client::request_overview;
 pub use control_client::{RequestFailure, request};
 pub use control_client::{request_kept, request_prune};
-pub use control_protocol::{AgentLoginCheckCause, SyncedAgentLogins, UnansweredCheck};
+pub use control_protocol::{AgentLoginCheckCause, SyncedAgentLogins};
 pub use control_protocol::{
     AgentLoginProvider, AgentLoginReadiness, AgentLoginSetupCause, AgentLoginSetupResult,
     AgentLoginState, AgentLoginUse, AssignmentAgent, AssignmentAnswer, AssignmentChildRun,
@@ -44,7 +44,7 @@ pub use control_protocol::{
     PrunedDirectory, PrunedOutcome, Response, RunResult, RunnerEventKind, StatusDisk,
     StatusSnapshot, StepPathPart,
 };
-pub use control_protocol::{CodexLoginReadiness, DeclarationReadiness, DeclarationState};
+pub use control_protocol::{DeclarationReadiness, DeclarationState};
 pub use control_protocol::{SignInReadiness, SignInState};
 pub use doctor::{
     CheckDescriptor, CheckResult, CredentialKind, CredentialOrigin, CredentialRequirement,

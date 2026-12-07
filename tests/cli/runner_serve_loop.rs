@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -28,10 +27,7 @@ use super::gateway::{
     accept_runner_socket, open_runner_session, serve_runner_http,
 };
 use super::run_records::{RunRecordStore, TreeFile};
-use super::runner_agent_login::{
-    AGENT_LOGIN_ID, CODEX_MATERIAL, clear_service_credentials, private_json_answer,
-};
-use super::runner_agent_login_setup::authorized;
+use super::runner_agent_login::{clear_service_credentials, private_json_answer};
 use super::runner_control_answers::OVERVIEW_REQUEST;
 use super::runner_enrollment::{
     ACTIVATION_ID, ConnectionWitness, JOIN_KEY_ID, JoinHost, ServeProcess, StandardInput,
@@ -53,8 +49,7 @@ const DRAIN: &str = "/v1/runner/registration/drain";
 const SOURCE: &str = "/v1/runner/source-credentials";
 const OAUTH_PROVIDERS: &str = "/v1/runner/credentials/oauth-providers";
 const ACCESS_TOKEN: &str = "/v1/runner/credentials/access-token";
-const CREDENTIAL_STATUS: &str = "/v1/runner/credentials/status";
-const NATIVE_DELIVERY: &str = "/v1/runner/credentials/delivery";
+const HOST_DECLARATIONS: &str = "/v1/runner/credentials/host-declarations";
 const INPUT_MANIFEST: &str = "/v1/runner/run-inputs/manifest";
 const INPUT_DOWNLOAD: &str = "/v1/runner/run-inputs/download-capabilities";
 const RECORD_UPLOAD: &str = "/v1/runner/run-records/upload-capabilities";
@@ -107,9 +102,9 @@ impl PrivateRequests {
                     }))
                     .into(),
                 ),
-                CREDENTIAL_STATUS => Some(
+                HOST_DECLARATIONS => Some(
                     private_json_answer(&json!({
-                        "schemaVersion": 2, "credentials": [],
+                        "schemaVersion": 1, "declarations": [],
                     }))
                     .into(),
                 ),
@@ -413,30 +408,6 @@ fn promotion_credentials(route: &str, body: &Value) -> Option<RunnerHttpReply> {
     Some(private_json_answer(&answer).into())
 }
 
-fn promotion_native_credentials(route: &str, body: &Value) -> Option<RunnerHttpReply> {
-    let answer = match route {
-        CREDENTIAL_STATUS => json!({
-            "schemaVersion": 2,
-            "credentials": [authorized("codex", AGENT_LOGIN_ID, 1)],
-        }),
-        NATIVE_DELIVERY => {
-            assert_eq!(body["provider"], "codex");
-            assert_eq!(body["credentialId"], AGENT_LOGIN_ID);
-            assert_eq!(body["generation"], 1);
-            json!({
-                "schemaVersion": 1,
-                "provider": "codex",
-                "credentialId": AGENT_LOGIN_ID,
-                "generation": 1,
-                "recordSchemaVersion": 1,
-                "material": STANDARD.encode(CODEX_MATERIAL),
-            })
-        }
-        _ => return None,
-    };
-    Some(private_json_answer(&answer).into())
-}
-
 #[tokio::test]
 async fn live_reload_keeps_running_work_and_promotes_the_private_request_bearer() {
     let fixture = AssignmentFixture::new(true, Source::Available);
@@ -461,15 +432,8 @@ async fn live_reload_keeps_running_work_and_promotes_the_private_request_bearer(
     let assignment = next["payload"]["assignmentId"].clone();
     let record_routes = records.routes();
     let origin = records.blob_origin().to_owned();
-    let native_authorized = Arc::new(AtomicBool::new(false));
-    let native_route_authorized = native_authorized.clone();
     let requests = PrivateRequests::default();
     let routes = requests.routes(move |route, request, body| {
-        if native_route_authorized.load(Ordering::Relaxed)
-            && let Some(reply) = promotion_native_credentials(route, body)
-        {
-            return Some(reply);
-        }
         if body["assignmentId"] == assignment {
             if let Some(reply) = promotion_credentials(route, body) {
                 return Some(reply);
@@ -517,11 +481,10 @@ async fn live_reload_keeps_running_work_and_promotes_the_private_request_bearer(
     let expected = bearer(&promoted["currentCredential"]);
     requests.clear();
     sync_credentials(&session).await;
-    requests.assert_bearer(&expected, None, &[CREDENTIAL_STATUS]);
+    requests.assert_bearer(&expected, None, &[HOST_DECLARATIONS]);
 
-    // Only the new offer can trigger native delivery.
+    // The new Cloud-mode offer uses the promoted bearer during admission.
     requests.clear();
-    native_authorized.store(true, Ordering::Relaxed);
     session.start_numbered(&next, 10).await;
     session.finish_tree(&next, "succeeded").await;
     records
@@ -545,7 +508,7 @@ async fn live_reload_keeps_running_work_and_promotes_the_private_request_bearer(
         ],
     );
     drain(&session).await;
-    requests.assert_bearer(&expected, None, &[NATIVE_DELIVERY, DRAIN]);
+    requests.assert_bearer(&expected, None, &[HOST_DECLARATIONS, DRAIN]);
 }
 
 #[tokio::test]
@@ -584,7 +547,7 @@ async fn reload_with_unwritable_state_recovers_serving_with_the_old_bearer() {
     session.flush_observations().await;
     requests.clear();
     sync_credentials(&session).await;
-    requests.assert_bearer(&session.socket.authorization, None, &[CREDENTIAL_STATUS]);
+    requests.assert_bearer(&session.socket.authorization, None, &[HOST_DECLARATIONS]);
     drain(&session).await;
     requests.assert_bearer(&session.socket.authorization, None, &[DRAIN]);
 }

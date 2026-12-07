@@ -1,7 +1,6 @@
 use super::*;
 
-use std::collections::HashMap;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -11,20 +10,21 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use useful_test_support::watchdog::{host_scaled_timeout, host_scaled_watchdog};
 
-use super::assignment::{AssignmentFixture, Source, WATCHDOG, runner_status};
+use super::assignment::{AssignmentFixture, AssignmentSession, Source, WATCHDOG, runner_status};
 use super::claude_code_harness::{ClaudeCodeScript, ClaudeCodeStandIn};
 use super::gateway::{
-    RunnerHttpReply, accept_runner_connection_answering, accept_runner_socket, cloud_welcome,
-    serve_runner_http, welcome_runner,
+    RunnerHttpReply, RunnerWelcome, accept_runner_connection_answering, accept_runner_socket,
+    cloud_welcome, serve_runner_http, welcome_runner,
 };
 use super::runner_agent_login::{
     AGENT_LOGIN_ID, CODEX_MATERIAL, ServedRunner, clear_service_credentials, private_json_answer,
 };
 use super::runner_enrollment::{
-    JOIN_KEY_ID, ServeProcess, StandardInput, future_expiry, join_base, join_key_artifact,
-    join_response_body, serve_command, write_private_json,
+    JOIN_KEY_ID, future_expiry, join_base, join_key_artifact, join_response_body,
+    write_private_json,
 };
 use super::runner_status::ServeStatusFixture;
+use super::sign_in::{CodexDeviceProgram, DeviceOutcome};
 use super::workflow_run::fixture_path_with_host_tools;
 
 const LOGIN: &str = "/v1/runner/credentials/login";
@@ -38,8 +38,6 @@ const BEDROCK_RESPONSE: &str =
 const BEDROCK_SELECTOR: &str = "CLAUDE_CODE_USE_BEDROCK";
 const BEDROCK_TOKEN: &str = "service-bedrock-token";
 const OTHER_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abe";
-const NEW_CODEX_MATERIAL: &str =
-    r#"{"auth_mode":"chatgpt","tokens":{"access_token":"new-codex-login"}}"#;
 const LEGACY_CLAUDE_CODE_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
 const LEGACY_CLAUDE_CODE_TOKEN: &str = "sk-ant-oat01-legacy-claude-code-login";
 
@@ -51,27 +49,29 @@ struct Request {
 }
 
 struct Routes {
-    status: Vec<u8>,
-    hold_status: Option<(oneshot::Sender<()>, oneshot::Receiver<Vec<u8>>)>,
-    deliveries: HashMap<String, Vec<u8>>,
+    hold_declaration: Option<(oneshot::Sender<()>, oneshot::Receiver<Vec<u8>>)>,
     declarations: Option<Vec<u8>>,
     requests: Vec<Request>,
 }
 
 #[derive(Clone)]
-pub(super) struct Cloud(Arc<Mutex<Routes>>);
+struct Cloud(Arc<Mutex<Routes>>);
 
-struct HeldStatus {
+struct HeldDeclaration {
     arrived: oneshot::Receiver<()>,
     release: oneshot::Sender<Vec<u8>>,
     reply: Vec<u8>,
 }
 
-impl HeldStatus {
+impl HeldDeclaration {
     async fn wait(&mut self) {
-        host_scaled_watchdog("the runner's status request", WATCHDOG, &mut self.arrived)
-            .await
-            .unwrap();
+        host_scaled_watchdog(
+            "the runner's declaration report",
+            WATCHDOG,
+            &mut self.arrived,
+        )
+        .await
+        .unwrap();
     }
 
     fn release(self) {
@@ -80,57 +80,24 @@ impl HeldStatus {
 }
 
 impl Cloud {
-    pub(super) fn new(credentials: Vec<Value>) -> Self {
-        let cloud = Self(Arc::new(Mutex::new(Routes {
-            status: Vec::new(),
-            hold_status: None,
-            deliveries: HashMap::new(),
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Routes {
+            hold_declaration: None,
             declarations: None,
             requests: Vec::new(),
-        })));
-        cloud.status(credentials);
-        cloud.delivery("codex", AGENT_LOGIN_ID, 1, CODEX_MATERIAL);
-        cloud
+        })))
     }
 
-    pub(super) fn status(&self, credentials: Vec<Value>) {
-        self.status_reply(private_json_answer(&status_answer(credentials)));
-    }
-
-    fn status_reply(&self, reply: Vec<u8>) {
-        self.0.lock().unwrap().status = reply;
-    }
-
-    fn hold_status(&self) -> HeldStatus {
+    fn hold_declaration(&self) -> HeldDeclaration {
         let (arrived, observed) = oneshot::channel();
         let (release, reply) = oneshot::channel();
         let mut routes = self.0.lock().unwrap();
-        assert!(routes.hold_status.replace((arrived, reply)).is_none());
-        HeldStatus {
+        assert!(routes.hold_declaration.replace((arrived, reply)).is_none());
+        HeldDeclaration {
             arrived: observed,
             release,
-            reply: routes.status.clone(),
+            reply: routes.declarations.clone().unwrap(),
         }
-    }
-
-    fn delivery(&self, provider: &str, id: &str, generation: u64, material: &str) {
-        self.delivery_reply(
-            provider,
-            private_json_answer(&delivery_answer(
-                provider,
-                id,
-                generation,
-                &STANDARD.encode(material),
-            )),
-        );
-    }
-
-    fn delivery_reply(&self, provider: &str, reply: Vec<u8>) {
-        self.0
-            .lock()
-            .unwrap()
-            .deliveries
-            .insert(provider.to_owned(), reply);
     }
 
     fn declaration_reply(&self, reply: Vec<u8>) {
@@ -142,9 +109,7 @@ impl Cloud {
         let head = std::str::from_utf8(head).unwrap();
         let route = head.split_whitespace().nth(1).unwrap();
         let mut routes = self.0.lock().unwrap();
-        if !matches!(route, STATUS | DELIVERY | LOGIN)
-            && (route != HOST_DECLARATIONS || routes.declarations.is_none())
-        {
+        if route != LOGIN && (route != HOST_DECLARATIONS || routes.declarations.is_none()) {
             return http_response("404 Not Found", None, b"").into();
         }
         if route == HOST_DECLARATIONS {
@@ -159,19 +124,12 @@ impl Cloud {
                 .then(|| value.trim().to_owned())
         });
         let body: Value = serde_json::from_slice(body).unwrap();
-        let provider = body["provider"].as_str().map(str::to_owned);
         routes.requests.push(Request {
             route: route.to_owned(),
             authorization,
             body,
         });
-        if route == STATUS {
-            if let Some((arrived, reply)) = routes.hold_status.take() {
-                arrived.send(()).unwrap();
-                return RunnerHttpReply::Deferred(reply);
-            }
-            routes.status.clone().into()
-        } else if route == LOGIN {
+        if route == LOGIN {
             http_response_with_headers(
                 "409 Conflict",
                 Some("application/json"),
@@ -179,12 +137,11 @@ impl Cloud {
                 br#"{"schemaVersion":1,"reason":"not_connected"}"#,
             )
             .into()
-        } else if route == HOST_DECLARATIONS {
-            routes.declarations.clone().unwrap().into()
+        } else if let Some((arrived, reply)) = routes.hold_declaration.take() {
+            arrived.send(()).unwrap();
+            RunnerHttpReply::Deferred(reply)
         } else {
-            routes.deliveries[provider.as_deref().unwrap()]
-                .clone()
-                .into()
+            routes.declarations.clone().unwrap().into()
         }
     }
 
@@ -196,43 +153,16 @@ impl Cloud {
         self.serve_with(mode, |_, _| {})
     }
 
-    pub(super) fn serve_with(
+    fn serve_with(
         &self,
         mode: Option<&'static str>,
         prepare: impl FnOnce(&Path, &mut Command),
     ) -> ServedRunner {
         let cloud = self.clone();
         let runner = ServedRunner::start(move |request| cloud.answer(request), mode, prepare);
-        // The startup pass can install a login too. Let it finish before a test changes Cloud.
         wait_for_startup_setup(&runner.fixture.config);
         runner
     }
-}
-
-fn status_answer(credentials: Vec<Value>) -> Value {
-    json!({"schemaVersion": 2, "credentials": credentials})
-}
-
-pub(super) fn authorized(provider: &str, id: &str, generation: u64) -> Value {
-    json!({
-        "provider": provider, "state": "authorized", "credentialId": id,
-        "generation": generation, "recordSchemaVersion": 1
-    })
-}
-
-fn codex(generation: u64) -> Value {
-    authorized("codex", AGENT_LOGIN_ID, generation)
-}
-
-fn ended(state: &str) -> Value {
-    json!({"provider": "codex", "state": state, "credentialId": AGENT_LOGIN_ID})
-}
-
-fn delivery_answer(provider: &str, id: &str, generation: u64, encoded: &str) -> Value {
-    json!({
-        "schemaVersion": 1, "provider": provider, "credentialId": id,
-        "generation": generation, "recordSchemaVersion": 1, "material": encoded
-    })
 }
 
 pub(super) fn sync(runner: &ServedRunner, exit: i32) -> Value {
@@ -261,21 +191,8 @@ fn provider<'a>(providers: &'a Value, name: &str) -> &'a Value {
         .unwrap()
 }
 
-pub(super) fn readiness<'a>(reply: &'a Value, name: &str) -> &'a Value {
-    provider(&reply["credentials"]["providers"], name)
-}
-
 fn login_directory(runner: &ServedRunner) -> PathBuf {
     runner.fixture.state_directory().join(".runner-agent-login")
-}
-
-fn remove_empty_login_directory(directory: &Path) {
-    if directory.is_dir() {
-        // On hosts with step isolation, serve creates the cover before any sign-in.
-        fs::remove_dir(directory.join("sign-ins")).unwrap();
-        fs::remove_dir(directory.join("codex-logins")).unwrap();
-        fs::remove_dir(directory).unwrap();
-    }
 }
 
 fn setup_records(runner: &ServedRunner) -> Vec<Value> {
@@ -367,8 +284,7 @@ fn doctor_accepts_exactly_the_valid_readiness_fixtures_and_requires_private_perm
 
 #[test]
 fn serving_replaces_legacy_readiness_and_preserves_an_unknown_provider_in_current_readiness() {
-    let cloud = Cloud::new(vec![codex(4)]);
-    cloud.delivery("codex", AGENT_LOGIN_ID, 4, CODEX_MATERIAL);
+    let cloud = Cloud::new();
     let runner = cloud.serve(None);
     let legacy = crate::fixture_root().join("tests/fixtures/runner-credentials/v1/readiness.json");
     let path = readiness_path(&runner.fixture.state_directory());
@@ -380,7 +296,6 @@ fn serving_replaces_legacy_readiness_and_preserves_an_unknown_provider_in_curren
 
     sync(&runner, 0);
     let mut written = written_readiness(&path);
-    assert_eq!(written["logins"][0]["credentialId"], AGENT_LOGIN_ID);
     let github = provider(&written["providers"], "github");
     assert_eq!(
         github,
@@ -419,7 +334,7 @@ fn serving_replaces_legacy_readiness_and_preserves_an_unknown_provider_in_curren
 
 #[test]
 fn serving_replaces_an_invalid_readiness_document() {
-    let cloud = Cloud::new(vec![codex(1)]);
+    let cloud = Cloud::new();
     let runner = cloud.serve(None);
     let path = readiness_path(&runner.fixture.state_directory());
     let invalid = json!({
@@ -434,9 +349,59 @@ fn serving_replaces_an_invalid_readiness_document() {
         "readiness_unknown"
     );
 
-    assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], "delivered");
+    sync(&runner, 0);
     let replaced = written_readiness(&path);
-    assert_eq!(replaced["logins"][0]["credentialId"], AGENT_LOGIN_ID);
+    assert_eq!(
+        provider(&replaced["providers"], "github")["state"],
+        "not_delivered"
+    );
+}
+
+#[test]
+fn serving_replaces_readiness_with_delivered_logins_at_startup() {
+    let cloud = Cloud::new();
+    let runner = cloud.serve_with(None, |_, command| {
+        let config: Value =
+            serde_json::from_slice(&fs::read(command.get_args().last().unwrap()).unwrap()).unwrap();
+        let state = Path::new(config["runnerStatePath"].as_str().unwrap());
+        write_private_json(
+            &readiness_path(state.parent().unwrap()),
+            &json!({
+                "schemaVersion": 3,
+                "signIns": [],
+                "updatedAt": "2026-11-12T01:00:00Z",
+                "providers": [{"provider": "codex", "state": "not_authorized"}],
+                "logins": [{"credentialId": AGENT_LOGIN_ID, "state": "not_authorized"}]
+            }),
+        );
+    });
+
+    let path = readiness_path(&runner.fixture.state_directory());
+    let rewritten = written_readiness(&path);
+    assert!(rewritten.get("logins").is_none(), "{rewritten}");
+    assert_eq!(
+        provider(&rewritten["providers"], "github")["state"],
+        "not_delivered"
+    );
+
+    let synced = sync(&runner, 0);
+    let credentials = &synced["credentials"];
+    assert!(credentials["signIns"].is_array(), "{synced}");
+    for name in ["github", "gitlab", "linear"] {
+        assert_eq!(
+            provider(&credentials["providers"], name)["state"],
+            "not_delivered"
+        );
+    }
+    assert!(credentials.get("logins").is_none(), "{synced}");
+    assert!(
+        credentials["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["provider"] != "codex")
+    );
+    assert!(synced.get("unansweredChecks").is_none(), "{synced}");
 }
 
 fn connection_url(listener: &tokio::net::TcpListener) -> String {
@@ -460,7 +425,7 @@ fn wait_for_connected(config: &str) {
     });
 }
 
-fn wait_for_startup_setup(config: &str) {
+pub(super) fn wait_for_startup_setup(config: &str) {
     wait_for_status(config, "the startup agent-login setup", |report| {
         report["status"]["credentials"].is_object()
     });
@@ -468,17 +433,7 @@ fn wait_for_startup_setup(config: &str) {
 
 #[test]
 fn startup_removes_the_legacy_claude_token_and_ignores_cloud_delivery() {
-    let cloud = Cloud::new(vec![authorized(
-        "claude_code",
-        LEGACY_CLAUDE_CODE_LOGIN_ID,
-        1,
-    )]);
-    cloud.delivery(
-        "claude_code",
-        LEGACY_CLAUDE_CODE_LOGIN_ID,
-        1,
-        LEGACY_CLAUDE_CODE_TOKEN,
-    );
+    let cloud = Cloud::new();
     let runner = cloud.serve_with(None, |_, command| {
         let config = command.get_args().last().unwrap();
         let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
@@ -527,23 +482,201 @@ fn startup_removes_the_legacy_claude_token_and_ignores_cloud_delivery() {
     let written = written_readiness(&readiness_path(&runner.fixture.state_directory()));
     assert_no_claude_code(&written["providers"]);
     assert_no_claude_code(&sync(&runner, 0)["credentials"]["providers"]);
-    let requests = cloud.take_requests();
-    assert!(requests.iter().any(|request| request.route == STATUS));
-    for request in requests {
-        if request.route == STATUS {
-            assert_no_claude_code(&request.body["providers"]);
+}
+
+// SC-RUNNERCRED-1 and SC-RUNNERCRED-12
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_removes_delivered_codex_homes_and_never_requests_them_again() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let custody = CodexCustody::new();
+    let codex = CodexDeviceProgram::new(DeviceOutcome::SignedIn);
+    let fixture = AssignmentFixture::new(true, Source::Available);
+    let mut session = AssignmentSession::connect_welcoming(
+        Some((fixture.source_project_root(), Source::Available)),
+        None,
+        move |route, _| {
+            let route = std::str::from_utf8(route).unwrap();
+            let answer = match route {
+                STATUS => json!({"schemaVersion": 2, "credentials": [{
+                    "provider": "codex",
+                    "state": "authorized",
+                    "credentialId": AGENT_LOGIN_ID,
+                    "generation": 1,
+                    "recordSchemaVersion": 1
+                }]}),
+                DELIVERY => json!({
+                    "schemaVersion": 1,
+                    "provider": "codex",
+                    "credentialId": AGENT_LOGIN_ID,
+                    "generation": 1,
+                    "recordSchemaVersion": 1,
+                    "material": STANDARD.encode(CODEX_MATERIAL),
+                }),
+                "/v1/runner/credentials/providers" | "/v1/runner/credentials/oauth-providers" => {
+                    return Some(
+                        private_json_answer(&json!({
+                            "schemaVersion": 1,
+                            "providers": [],
+                        }))
+                        .into(),
+                    );
+                }
+                _ => return None,
+            };
+            recorded.lock().unwrap().push(route.to_owned());
+            Some(private_json_answer(&answer).into())
+        },
+        |command| {
+            clear_service_credentials(command);
+            custody.prepare(command);
+            command.env(
+                "PATH",
+                fixture_path_with_host_tools(&[codex.path_directory()]),
+            );
+        },
+        RunnerWelcome {
+            credential_mode: Some("cloud"),
+            ..RunnerWelcome::default()
+        },
+    )
+    .await;
+    let config = session.config_path().to_owned();
+    wait_for_startup_setup(&config);
+    custody.assert_preserved(&session.state_directory());
+
+    let reply = sync_command(&config);
+    assert!(reply.status.success(), "{reply:?}");
+    let synced: Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(synced["credentials"]["signIns"][0]["id"], CODEX_SIGN_IN);
+    assert_eq!(synced["credentials"]["signIns"][0]["state"], "signed_in");
+    let mut offer = fixture.offer.clone();
+    offer["payload"]["credentialMode"] = "cloud".into();
+    session.start(&offer).await;
+    fixture.release_step();
+    session.finish(&offer, "succeeded").await;
+    custody.assert_preserved(&session.state_directory());
+    let requests = requests.lock().unwrap();
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[test]
+fn startup_removes_delivered_codex_homes_before_cloud_welcomes_the_runner() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("ws://{}/v1/runner/connect", listener.local_addr().unwrap());
+    let custody = CodexCustody::new();
+    let runner = ServedRunner::spawn(ServeStatusFixture::new(&endpoint), None, |_, command| {
+        custody.prepare(command);
+    });
+    wait_for_status(
+        &runner.fixture.config,
+        "the control socket before welcome",
+        |_| true,
+    );
+    custody.assert_preserved(&runner.fixture.state_directory());
+}
+
+const CODEX_SIGN_IN: &str = "rsi_01k0z6r1w8f4jy2m7q9v3x5abc";
+const SIGN_IN_AUTH: &[u8] =
+    br#"{"auth_mode":"chatgpt","tokens":{"access_token":"runner-sign-in"}}"#;
+const SERVICE_AUTH: &[u8] = br#"{"auth_mode":"chatgpt","tokens":{"access_token":"service-login"}}"#;
+
+struct CodexCustody(tempfile::TempDir);
+
+impl CodexCustody {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        Self::write(
+            &root.path().join("outside"),
+            b"outside the runner directory",
+        );
+        Self::write(&root.path().join("service/auth.json"), SERVICE_AUTH);
+        Self(root)
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).unwrap();
+        fs::set_permissions(parent, Permissions::from_mode(0o700)).unwrap();
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn prepare(&self, command: &mut Command) {
+        let config = command.get_args().last().unwrap();
+        let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        let state = Path::new(config["runnerStatePath"].as_str().unwrap());
+        let directory = state.with_file_name(".runner-agent-login");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+        let logins = directory.join("codex-logins");
+        Self::write(
+            &logins.join(AGENT_LOGIN_ID).join("auth.json"),
+            CODEX_MATERIAL.as_bytes(),
+        );
+        Self::write(
+            &directory.join("codex/auth.json"),
+            CODEX_MATERIAL.as_bytes(),
+        );
+        symlink(self.0.path().join("outside"), logins.join(OTHER_LOGIN_ID)).unwrap();
+
+        let sign_ins = directory.join("sign-ins");
+        let installed = sign_ins.join(CODEX_SIGN_IN);
+        Self::write(&installed.join("auth.json"), SIGN_IN_AUTH);
+        Self::write(
+            &sign_ins.join(format!(".generation-{CODEX_SIGN_IN}")),
+            Self::generation(&installed).as_bytes(),
+        );
+        command.env("CODEX_HOME", self.0.path().join("service"));
+    }
+
+    fn generation(installed: &Path) -> String {
+        let metadata = fs::metadata(installed).unwrap();
+        format!("1 {} {} codex\n", metadata.dev(), metadata.ino())
+    }
+
+    fn assert_preserved(&self, state: &Path) {
+        let directory = state.join(".runner-agent-login");
+        for old_home in ["codex-logins", "codex"] {
+            assert_eq!(
+                directory
+                    .join(old_home)
+                    .symlink_metadata()
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound,
+                "{old_home}"
+            );
         }
-        assert!(request.route != DELIVERY || request.body["provider"] != "claude_code");
+        assert_eq!(
+            fs::read(self.0.path().join("outside")).unwrap(),
+            b"outside the runner directory"
+        );
+        let service = self.0.path().join("service");
+        assert_eq!(fs::read_dir(&service).unwrap().count(), 1);
+        assert_eq!(fs::read(service.join("auth.json")).unwrap(), SERVICE_AUTH);
+        let sign_ins = directory.join("sign-ins");
+        let installed = sign_ins.join(CODEX_SIGN_IN);
+        assert_eq!(fs::read_dir(&sign_ins).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&installed).unwrap().count(), 1);
+        assert_eq!(fs::read(installed.join("auth.json")).unwrap(), SIGN_IN_AUTH);
+        assert_eq!(
+            fs::read(sign_ins.join(format!(".generation-{CODEX_SIGN_IN}"))).unwrap(),
+            Self::generation(&installed).as_bytes()
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_waits_for_welcome_and_a_held_status_does_not_delay_the_session() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let mut held = cloud.hold_status();
+async fn setup_waits_for_welcome_and_held_declarations_do_not_delay_the_session() {
+    let cloud = Cloud::new();
+    cloud.declaration_reply(private_json_answer(&bedrock_reply()));
+    let mut held = cloud.hold_declaration();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = ServeStatusFixture::new(&connection_url(&listener));
-    let runner = ServedRunner::spawn(fixture, None, |_, _| {});
+    let runner = ServedRunner::spawn(fixture, None, |_, command| {
+        command.env_remove(BEDROCK_SELECTOR);
+    });
     let (mut socket, hello) = host_scaled_watchdog("runner hello", WATCHDOG, async {
         let stream =
             accept_runner_connection_answering(&listener, &|request| cloud.answer(request)).await;
@@ -556,13 +689,12 @@ async fn setup_waits_for_welcome_and_a_held_status_does_not_delay_the_session() 
     let _http = serve_runner_http(listener, move |request| routes.answer(request));
     assert!(
         host_scaled_timeout(
-            "status before welcome",
+            "declarations before welcome",
             Duration::from_secs(1),
             &mut held.arrived
         )
         .await
-        .is_err(),
-        "setup asked for status before the welcome"
+        .is_err()
     );
     assert!(cloud.take_requests().is_empty());
 
@@ -570,111 +702,29 @@ async fn setup_waits_for_welcome_and_a_held_status_does_not_delay_the_session() 
     socket.acknowledge(&hello).await.unwrap();
     held.wait().await;
     wait_for_connected(&runner.fixture.config);
-    let auth = login_directory(&runner)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID)
-        .join("auth.json");
-    assert!(!auth.exists());
     held.release();
 
     wait_for_startup_setup(&runner.fixture.config);
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    assert_eq!(
-        fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
-        0o600
+    assert!(
+        !sync(&runner, 1)["credentials"]["declarations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
-    assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], "delivered");
-    let requests = cloud.take_requests();
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request.route == DELIVERY)
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn a_status_transport_failure_keeps_the_runner_serving() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(None);
-    let auth = login_directory(&runner)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID)
-        .join("auth.json");
-    cloud.take_requests();
-    // Closing the TCP connection before any HTTP reply fails the request in transport.
-    cloud.status_reply(Vec::new());
-
-    assert_eq!(
-        readiness(&sync(&runner, 1), "codex")["state"],
-        "cloud_unavailable"
-    );
-    wait_for_connected(&runner.fixture.config);
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    assert!(!cloud.take_requests().is_empty());
-}
-
-#[tokio::test]
-async fn a_revocation_is_applied_beside_a_running_command_given_no_login() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let routes = cloud.clone();
-    let fixture = AssignmentFixture::new(true, Source::Available);
-    let mut session = fixture
-        .connect_answering_and_configuring(
-            move |route, request| {
-                (route == STATUS.as_bytes() || route == DELIVERY.as_bytes())
-                    .then(|| routes.answer(request))
-            },
-            clear_service_credentials,
-        )
-        .await;
-    let auth = session
-        .state_directory()
-        .join(".runner-agent-login/codex-logins")
-        .join(AGENT_LOGIN_ID)
-        .join("auth.json");
-    let config = session.config_path().to_owned();
-    // Settle startup setup and establish the installed login before offering work.
-    let installed = tokio::task::spawn_blocking({
-        let config = config.clone();
-        move || {
-            wait_for_connected(&config);
-            sync_command(&config)
-        }
-    })
-    .await
-    .unwrap();
-    assert!(installed.status.success(), "{installed:?}");
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-
-    // Only a step given the login defers its removal: this command was given none.
-    session.start(&fixture.offer).await;
-    fixture.step_pid();
-    cloud.status(vec![ended("revoked")]);
-    let removed = tokio::task::spawn_blocking(move || sync_command(&config))
-        .await
-        .unwrap();
-    assert!(removed.status.success(), "{removed:?}");
-    let report: Value = serde_json::from_slice(&removed.stdout).unwrap();
-    assert_eq!(readiness(&report, "codex")["state"], "revoked");
-    assert!(!auth.exists());
-
-    fixture.release_step();
-    session.finish(&fixture.offer, "succeeded").await;
 }
 
 struct RejoinWhileHeld {
     runner: ServedRunner,
-    status: HeldStatus,
+    declaration: HeldDeclaration,
     new_listener: tokio::net::TcpListener,
     new_bearer: String,
 }
 
 impl RejoinWhileHeld {
     async fn start() -> Self {
-        let cloud = Cloud::new(vec![codex(1)]);
-        let mut status = cloud.hold_status();
+        let cloud = Cloud::new();
+        cloud.declaration_reply(private_json_answer(&bedrock_reply()));
+        let mut declaration = cloud.hold_declaration();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new_url = connection_url(&new_listener);
@@ -733,7 +783,7 @@ impl RejoinWhileHeld {
         });
         // Welcome starts setup. Leave hello unacknowledged so the key survives the disconnect.
         socket.send(cloud_welcome()).await.unwrap();
-        status.wait().await;
+        declaration.wait().await;
         socket.send(Message::Close(None)).await.unwrap();
         drop(socket);
         host_scaled_watchdog("reconnect with the old bearer", WATCHDOG, refuse_reconnect)
@@ -759,7 +809,7 @@ impl RejoinWhileHeld {
         );
         Self {
             runner,
-            status,
+            declaration,
             new_listener,
             new_bearer,
         }
@@ -770,7 +820,7 @@ impl RejoinWhileHeld {
 async fn a_rejoin_uses_the_new_bearer_only_after_held_setup_releases() {
     let RejoinWhileHeld {
         runner,
-        status,
+        declaration,
         new_listener,
         new_bearer,
     } = RejoinWhileHeld::start().await;
@@ -784,7 +834,7 @@ async fn a_rejoin_uses_the_new_bearer_only_after_held_setup_releases() {
         .is_err(),
         "the rejoined service connected before setup released"
     );
-    status.release();
+    declaration.release();
 
     let (socket, _) = host_scaled_watchdog("new bearer to connect", WATCHDOG, async {
         let stream = accept_runner_connection_answering(&new_listener, &|_| Vec::new()).await;
@@ -800,7 +850,7 @@ async fn a_rejoin_uses_the_new_bearer_only_after_held_setup_releases() {
 async fn sigterm_stops_a_rejoin_waiting_for_held_setup() {
     let RejoinWhileHeld {
         mut runner,
-        status,
+        declaration,
         new_listener,
         ..
     } = RejoinWhileHeld::start().await;
@@ -811,7 +861,7 @@ async fn sigterm_stops_a_rejoin_waiting_for_held_setup() {
         "{}",
         runner.stderr()
     );
-    drop(status);
+    drop(declaration);
     assert!(
         host_scaled_timeout(
             "connection after SIGTERM",
@@ -820,566 +870,6 @@ async fn sigterm_stops_a_rejoin_waiting_for_held_setup() {
         )
         .await
         .is_err()
-    );
-}
-
-#[test]
-fn reports_installs_and_last_use_and_asks_for_the_named_generation_with_the_bearer() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(None);
-    let requests = cloud.take_requests();
-    let os = match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "macos",
-        other => panic!("unexpected runner OS {other}"),
-    };
-    assert_eq!(requests[0].route, STATUS);
-    assert_eq!(
-        requests[0].body,
-        json!({
-            "schemaVersion": 2,
-            "os": os,
-            "providers": [
-                {"provider": "codex", "recordSchemaVersions": [1]}
-            ],
-            "installed": []
-        })
-    );
-    let delivery = requests
-        .iter()
-        .find(|request| request.route == DELIVERY)
-        .unwrap();
-    assert_eq!(
-        delivery.body,
-        json!({
-            "schemaVersion": 1, "os": os, "provider": "codex",
-            "credentialId": AGENT_LOGIN_ID, "generation": 1
-        })
-    );
-
-    let record_path = runner
-        .fixture
-        .state_directory()
-        .join(".runner-agent-logins.json");
-    let mut recorded: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
-    let used_at = "2026-11-12T02:20:00Z";
-    let entry = &mut recorded["logins"][0];
-    // Seed the ordinary retained last-use record without invoking an external provider.
-    entry["lastUse"] = json!("accepted");
-    entry["lastUseAt"] = json!(used_at);
-    fs::write(record_path, serde_json::to_vec(&recorded).unwrap()).unwrap();
-
-    assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], "delivered");
-    let ready = cloud.take_requests();
-    assert_eq!(
-        &ready[0].body["installed"][0],
-        &json!({
-            "state": "delivered", "credentialId": AGENT_LOGIN_ID, "generation": 1,
-            "lastUse": "accepted", "lastUseAt": used_at
-        })
-    );
-
-    cloud.status_reply(private_json_answer(
-        &json!({"schemaVersion": 1, "credentials": false}),
-    ));
-    assert_eq!(
-        readiness(&sync(&runner, 1), "codex")["state"],
-        "cloud_unavailable"
-    );
-    let refused = cloud.take_requests();
-
-    cloud.status(vec![codex(1)]);
-    sync(&runner, 0);
-    let recovered = cloud.take_requests();
-    let unavailable = &recovered[0].body["installed"][0];
-    assert_eq!(unavailable["state"], "cloud_unavailable");
-    assert_eq!(unavailable["credentialId"], AGENT_LOGIN_ID);
-    assert_eq!(unavailable["generation"], 1);
-    assert!(unavailable.get("lastUse").is_none());
-    assert!(unavailable.get("lastUseAt").is_none());
-    for request in requests
-        .iter()
-        .chain(&ready)
-        .chain(&refused)
-        .chain(&recovered)
-    {
-        assert_eq!(
-            request.authorization.as_deref(),
-            Some(
-                "Bearer rrc_01k0z6r1w8f4jy2m7q9v3x5abc.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-            ),
-            "{request:?}"
-        );
-    }
-}
-
-#[test]
-fn broken_cloud_answers_keep_the_held_login_and_fail_sync() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(None);
-    let auth = login_directory(&runner)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID)
-        .join("auth.json");
-
-    let legal = status_answer(vec![codex(1)]);
-    let wrong_shape = json!({"schemaVersion": 1, "logins": [codex(1)]});
-    for reply in [
-        http_response(
-            "200 OK",
-            Some("application/json"),
-            legal.to_string().as_bytes(),
-        ),
-        private_json_answer(&wrong_shape),
-    ] {
-        cloud.status_reply(reply);
-        assert_eq!(
-            readiness(&sync(&runner, 1), "codex")["state"],
-            "cloud_unavailable"
-        );
-        assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    }
-
-    cloud.status(vec![codex(2)]);
-    let mut oversized: Value = serde_json::from_str(NEW_CODEX_MATERIAL).unwrap();
-    oversized["padding"] = json!("a".repeat(32 * 1024));
-    for reply in [
-        delivery_answer(
-            "codex",
-            AGENT_LOGIN_ID,
-            3,
-            &STANDARD.encode(NEW_CODEX_MATERIAL),
-        ),
-        delivery_answer("codex", AGENT_LOGIN_ID, 2, "not base64!"),
-        delivery_answer(
-            "codex",
-            AGENT_LOGIN_ID,
-            2,
-            &STANDARD.encode(oversized.to_string()),
-        ),
-    ] {
-        cloud.delivery_reply("codex", private_json_answer(&reply));
-        cloud.take_requests();
-        assert_eq!(
-            readiness(&sync(&runner, 1), "codex")["state"],
-            "cloud_unavailable"
-        );
-        assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-        assert!(
-            cloud
-                .take_requests()
-                .iter()
-                .any(|request| request.route == DELIVERY)
-        );
-    }
-}
-
-#[test]
-fn an_unknown_provider_does_not_stop_a_known_provider_from_installing() {
-    let cloud = Cloud::new(Vec::new());
-    let runner = cloud.serve(None);
-    cloud.status(vec![
-        authorized("future_agent", OTHER_LOGIN_ID, 1),
-        codex(1),
-    ]);
-    let reply = sync(&runner, 0);
-
-    assert_eq!(readiness(&reply, "codex")["state"], "delivered");
-    assert!(
-        !reply["credentials"]["providers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["provider"] == "future_agent")
-    );
-    let requests = cloud.take_requests();
-    let delivered: Vec<_> = requests
-        .iter()
-        .filter(|request| request.route == DELIVERY)
-        .map(|request| request.body["provider"].as_str().unwrap())
-        .collect();
-    assert_eq!(delivered, ["codex"]);
-}
-
-#[test]
-fn revocation_and_refusal_remove_a_held_login() {
-    for (cloud_state, state) in [("revoked", "revoked"), ("unauthorized", "not_authorized")] {
-        let cloud = Cloud::new(vec![codex(1)]);
-        let runner = cloud.serve(None);
-        let auth = login_directory(&runner)
-            .join("codex-logins")
-            .join(AGENT_LOGIN_ID)
-            .join("auth.json");
-        assert!(auth.is_file());
-
-        cloud.status(vec![ended(cloud_state)]);
-        assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], state);
-        assert!(!auth.exists());
-    }
-
-    // Cloud can also withdraw authorization between status and delivery.
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(None);
-    let auth = login_directory(&runner)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID)
-        .join("auth.json");
-    cloud.status(vec![codex(2)]);
-    let refusal = json!({"schemaVersion": 1, "reason": "unauthorized"});
-    cloud.delivery_reply(
-        "codex",
-        http_response_with_headers(
-            "409 Conflict",
-            Some("application/json"),
-            &[("Cache-Control", "private, no-store")],
-            refusal.to_string().as_bytes(),
-        ),
-    );
-    assert_eq!(
-        readiness(&sync(&runner, 0), "codex")["state"],
-        "not_authorized"
-    );
-    assert!(!auth.exists());
-}
-
-#[test]
-fn a_new_generation_replaces_only_material_and_a_new_login_removes_the_old_home() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(None);
-    let directory = login_directory(&runner);
-    let codex_home = directory.join("codex-logins").join(AGENT_LOGIN_ID);
-    let auth = codex_home.join("auth.json");
-    let session = codex_home.join("sessions/rollout.jsonl");
-    let database = codex_home.join("state_5.sqlite");
-    fs::create_dir(codex_home.join("sessions")).unwrap();
-    fs::write(&session, "kept session").unwrap();
-    fs::write(&database, "kept database").unwrap();
-    cloud.take_requests();
-
-    cloud.delivery("codex", AGENT_LOGIN_ID, 2, NEW_CODEX_MATERIAL);
-    cloud.status(vec![codex(2)]);
-    let refreshed = sync(&runner, 0);
-    assert_eq!(refreshed["credentials"]["logins"][0]["generation"], 2);
-    let delivery = cloud
-        .take_requests()
-        .into_iter()
-        .find(|request| request.route == DELIVERY && request.body["provider"] == "codex")
-        .unwrap();
-    assert_eq!(delivery.body["credentialId"], AGENT_LOGIN_ID);
-    assert_eq!(delivery.body["generation"], 2);
-    assert_eq!(fs::read_to_string(&auth).unwrap(), NEW_CODEX_MATERIAL);
-    assert_eq!(fs::read_to_string(&session).unwrap(), "kept session");
-    assert_eq!(fs::read_to_string(&database).unwrap(), "kept database");
-
-    cloud.delivery("codex", OTHER_LOGIN_ID, 1, CODEX_MATERIAL);
-    cloud.status(vec![authorized("codex", OTHER_LOGIN_ID, 1)]);
-    let other = sync(&runner, 0);
-    assert_eq!(
-        other["credentials"]["logins"][0]["credentialId"],
-        OTHER_LOGIN_ID
-    );
-    assert!(!auth.exists());
-    let other_auth = login_directory(&runner)
-        .join("codex-logins")
-        .join(OTHER_LOGIN_ID)
-        .join("auth.json");
-    assert_eq!(fs::read_to_string(other_auth).unwrap(), CODEX_MATERIAL);
-    assert!(!session.exists());
-    assert!(!database.exists());
-}
-
-#[test]
-fn temporary_files_are_swept_and_revocation_unlinks_without_following_symlinks() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(None);
-    let state = runner.fixture.state_directory();
-    let directory = login_directory(&runner);
-    let codex_home = directory.join("codex-logins").join(AGENT_LOGIN_ID);
-    let leftovers = [
-        state.join(".runner-agent-logins.json.tmp.4242.0"),
-        codex_home.join(".useful-auth.json.tmp.4242.1"),
-        directory.join(".useful-claude-code.token.tmp.4242.2"),
-    ];
-    for path in &leftovers {
-        fs::write(path, "leftover").unwrap();
-    }
-    let retained = [
-        state.join(".runner-state.tmp.4242.3"),
-        directory.join("notes"),
-    ];
-    for path in &retained {
-        fs::write(path, "keep me").unwrap();
-    }
-    let outside = tempfile::NamedTempFile::new().unwrap();
-    fs::write(outside.path(), "outside").unwrap();
-    let swept_name = directory.join(".useful-claude-code.token.tmp.4242.4");
-    symlink(outside.path(), &swept_name).unwrap();
-    let inside_codex = codex_home.join("outside");
-    symlink(outside.path(), &inside_codex).unwrap();
-
-    sync(&runner, 0);
-    for path in &leftovers {
-        assert!(!path.exists(), "{path:?}");
-    }
-    for path in &retained {
-        assert_eq!(fs::read_to_string(path).unwrap(), "keep me");
-    }
-    assert_eq!(fs::read_link(&swept_name).unwrap(), outside.path());
-    assert_eq!(fs::read_link(&inside_codex).unwrap(), outside.path());
-
-    cloud.status(vec![ended("revoked")]);
-    assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], "revoked");
-    assert!(!codex_home.exists());
-    assert_eq!(fs::read_to_string(outside.path()).unwrap(), "outside");
-    assert_eq!(fs::read_link(swept_name).unwrap(), outside.path());
-}
-
-#[test]
-fn codex_installation_stays_inside_the_runner_login_directory() {
-    let sentinel = "outside credential material";
-
-    {
-        let cloud = Cloud::new(Vec::new());
-        let runner = cloud.serve(None);
-        let directory = login_directory(&runner);
-        let outside = tempfile::tempdir().unwrap();
-        let outside_file = outside.path().join("sentinel");
-        fs::write(&outside_file, sentinel).unwrap();
-        remove_empty_login_directory(&directory);
-        symlink(outside.path(), &directory).unwrap();
-
-        cloud.status(vec![codex(1)]);
-        let reply = sync(&runner, 1);
-        assert_eq!(readiness(&reply, "codex")["state"], "install_failed");
-        assert_eq!(fs::read_link(&directory).unwrap(), outside.path());
-        assert_eq!(fs::read_to_string(&outside_file).unwrap(), sentinel);
-        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
-    }
-
-    {
-        let cloud = Cloud::new(Vec::new());
-        let runner = cloud.serve(None);
-        let directory = login_directory(&runner);
-        remove_empty_login_directory(&directory);
-        fs::write(&directory, sentinel).unwrap();
-
-        cloud.status(vec![codex(1)]);
-        let reply = sync(&runner, 1);
-        assert_eq!(readiness(&reply, "codex")["state"], "install_failed");
-        assert!(fs::symlink_metadata(&directory).unwrap().is_file());
-        assert_eq!(fs::read_to_string(&directory).unwrap(), sentinel);
-    }
-
-    let cloud = Cloud::new(Vec::new());
-    let runner = cloud.serve(None);
-    let directory = login_directory(&runner);
-    let home = directory.join("codex-logins").join(AGENT_LOGIN_ID);
-    for path in [&directory, &home] {
-        fs::create_dir_all(path).unwrap();
-        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
-    }
-    let auth = home.join("auth.json");
-    let outside = tempfile::NamedTempFile::new().unwrap();
-    fs::write(outside.path(), sentinel).unwrap();
-    symlink(outside.path(), &auth).unwrap();
-
-    cloud.status(vec![codex(1)]);
-    let reply = sync(&runner, 0);
-    assert_eq!(readiness(&reply, "codex")["state"], "delivered");
-    assert!(fs::symlink_metadata(&auth).unwrap().is_file());
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    assert_eq!(fs::read_to_string(outside.path()).unwrap(), sentinel);
-}
-
-#[test]
-fn a_file_in_place_of_the_runner_login_directory_is_left_when_nothing_is_authorized() {
-    let cloud = Cloud::new(Vec::new());
-    let runner = cloud.serve(None);
-    let directory = login_directory(&runner);
-    let file = b"owned by someone else";
-    remove_empty_login_directory(&directory);
-    fs::write(&directory, file).unwrap();
-
-    let reply = sync(&runner, 0);
-    assert_eq!(readiness(&reply, "codex")["state"], "not_authorized");
-    assert_eq!(fs::read(directory).unwrap(), file);
-}
-
-#[test]
-fn a_failed_codex_removal_reports_its_cause_and_the_next_pass_finishes_it() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(None);
-    let home = login_directory(&runner)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID);
-    let sessions = home.join("sessions");
-    fs::create_dir(&sessions).unwrap();
-    fs::write(sessions.join("rollout.jsonl"), "session").unwrap();
-    cloud.status(vec![ended("revoked")]);
-    let before = wait_for_records(&runner, 1).len();
-
-    fs::set_permissions(&sessions, Permissions::from_mode(0o500)).unwrap();
-    let output = runner.sync();
-    if sessions.is_dir() {
-        fs::set_permissions(&sessions, Permissions::from_mode(0o700)).unwrap();
-    }
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-
-    assert_eq!(readiness(&reply, "codex")["state"], "install_failed");
-    assert!(!home.join("auth.json").exists());
-    assert!(sessions.is_dir());
-    let records = wait_for_records(&runner, before + 1);
-    let failure = &records[before];
-    assert_eq!(failure["um.agent_login.codex.state"], "install_failed");
-    assert_eq!(failure["um.agent_login.codex.failure_stage"], "remove");
-    assert_eq!(
-        failure["um.agent_login.codex.failure_cause"],
-        "permission_denied"
-    );
-
-    assert_eq!(readiness(&sync(&runner, 0), "codex")["state"], "revoked");
-    assert!(!home.exists());
-}
-
-#[test]
-fn cloud_delivery_leaves_service_logins_untouched_without_a_mode() {
-    for case in ["CODEX_HOME", "HOME/.codex/auth.json"] {
-        let external = tempfile::tempdir().unwrap();
-        let directory = external.path();
-        let file = directory.join("existing");
-        let dangling = directory.join("absent");
-        let mut service_link = None;
-        fs::write(&file, "service credential").unwrap();
-        let cloud = Cloud::new(vec![codex(1)]);
-        let runner = cloud.serve_with(None, |home, serve| match case {
-            "CODEX_HOME" => {
-                serve.env("CODEX_HOME", directory);
-            }
-            "HOME/.codex/auth.json" => {
-                fs::create_dir(home.join(".codex")).unwrap();
-                let path = home.join(".codex/auth.json");
-                symlink(&dangling, &path).unwrap();
-                service_link = Some(path);
-            }
-            _ => panic!("unknown service login fixture {case}"),
-        });
-
-        let reply = sync(&runner, 0);
-        assert_eq!(readiness(&reply, "codex")["state"], "delivered", "{case}");
-        assert!(
-            cloud
-                .take_requests()
-                .iter()
-                .any(|request| request.route == DELIVERY && request.body["provider"] == "codex"),
-            "{case}"
-        );
-        assert_eq!(
-            fs::read_to_string(
-                login_directory(&runner)
-                    .join("codex-logins")
-                    .join(AGENT_LOGIN_ID)
-                    .join("auth.json")
-            )
-            .unwrap(),
-            CODEX_MATERIAL,
-            "{case}"
-        );
-        if let Some(path) = service_link {
-            assert_eq!(fs::read_link(&path).unwrap(), dangling);
-            assert!(!dangling.exists());
-            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
-        }
-
-        assert_eq!(fs::read_to_string(&file).unwrap(), "service credential");
-        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
-    }
-}
-
-#[test]
-fn restart_with_service_codex_home_keeps_the_managed_login() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let mut runner = cloud.serve(None);
-    let login = login_directory(&runner)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID);
-    let auth = login.join("auth.json");
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    assert_eq!(
-        cloud
-            .take_requests()
-            .iter()
-            .filter(|request| request.route == DELIVERY)
-            .count(),
-        1
-    );
-    runner.signal_stop();
-    assert!(runner.wait_for_exit().success());
-    assert!(auth.is_file());
-
-    let service_home = tempfile::tempdir().unwrap();
-    let service_codex = service_home.path().join("service-codex");
-    fs::create_dir(&service_codex).unwrap();
-    let service_auth = service_codex.join("auth.json");
-    fs::write(&service_auth, b"service credential").unwrap();
-    let config = &runner.fixture.config;
-    let mut command = serve_command(&["--config", config]);
-    clear_service_credentials(&mut command);
-    command
-        .env("HOME", service_home.path())
-        .env("PATH", service_home.path())
-        .env("CODEX_HOME", &service_codex);
-    let _restarted = ServeProcess::start(command, StandardInput::Null);
-    wait_for_startup_setup(config);
-
-    let document = written_readiness(&readiness_path(&runner.fixture.state_directory()));
-    let codex = provider(&document["providers"], "codex");
-    assert_eq!(codex["state"], "delivered", "{codex}");
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    assert_eq!(fs::read(&service_auth).unwrap(), b"service credential");
-    assert_eq!(fs::read_dir(&service_codex).unwrap().count(), 1);
-    assert!(
-        cloud
-            .take_requests()
-            .iter()
-            .all(|request| request.route != DELIVERY)
-    );
-}
-
-#[test]
-fn a_host_welcome_reports_removal_once_then_a_cloud_welcome_installs_again() {
-    let cloud = Cloud::new(vec![codex(1)]);
-    let runner = cloud.serve(Some("cloud"));
-    let auth = login_directory(&runner)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID)
-        .join("auth.json");
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    cloud.take_requests();
-
-    runner.switch_mode("host");
-    let host = sync(&runner, 0);
-    assert_eq!(host["credentialMode"], "host");
-    assert_eq!(readiness(&host, "codex")["state"], "foreign_login");
-    assert!(!auth.exists());
-    let requests = cloud.take_requests();
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert_eq!(requests[0].route, STATUS);
-    assert_eq!(requests[0].body["installed"], json!([]));
-
-    sync(&runner, 0);
-    assert!(cloud.take_requests().is_empty());
-
-    runner.switch_mode("cloud");
-    let delivered = sync(&runner, 0);
-    assert_eq!(delivered["credentialMode"], "cloud");
-    assert_eq!(readiness(&delivered, "codex")["state"], "delivered");
-    assert_eq!(fs::read_to_string(&auth).unwrap(), CODEX_MATERIAL);
-    assert!(
-        cloud
-            .take_requests()
-            .iter()
-            .any(|request| request.route == DELIVERY)
     );
 }
 
@@ -1416,7 +906,7 @@ fn assert_bedrock_reports(cloud: &Cloud, expected: &Value) {
 #[test]
 fn bedrock_declaration_reports_selection_and_readiness_and_survives_a_disconnected_request() {
     for (selector, state, exit) in [("1", "found", 0), ("", "not_found", 1)] {
-        let cloud = Cloud::new(Vec::new());
+        let cloud = Cloud::new();
         cloud.declaration_reply(private_json_answer(&bedrock_reply()));
         let runner = cloud.serve_with(Some("cloud"), |_, command| {
             command
@@ -1474,7 +964,7 @@ fn bedrock_declaration_checks_use_only_its_credentials_on_the_startup_schedule_a
     );
     script.exit_code = 1;
     let claude = ClaudeCodeStandIn::new(&script);
-    let cloud = Cloud::new(Vec::new());
+    let cloud = Cloud::new();
     cloud.declaration_reply(private_json_answer(&bedrock_reply()));
     let runner = cloud.serve_with(None, |_, command| {
         command
@@ -1550,10 +1040,10 @@ fn bedrock_declaration_checks_use_only_its_credentials_on_the_startup_schedule_a
 
 #[test]
 fn a_readiness_write_failure_is_classified_and_the_runner_keeps_serving() {
-    let cloud = Cloud::new(Vec::new());
+    let cloud = Cloud::new();
     let runner = cloud.serve(None);
     let state = runner.fixture.state_directory();
-    let before = wait_for_records(&runner, 1).len();
+    let before = setup_records(&runner).len();
 
     fs::set_permissions(&state, Permissions::from_mode(0o500)).unwrap();
     let refused = runner.sync();
@@ -1572,49 +1062,5 @@ fn a_readiness_write_failure_is_classified_and_the_runner_keeps_serving() {
     );
 
     assert!(runner.status().status.success());
-    assert_eq!(
-        readiness(&sync(&runner, 0), "codex")["state"],
-        "not_authorized"
-    );
-}
-
-#[test]
-fn setup_records_a_change_and_an_unanswered_check_and_is_quiet_when_unchanged() {
-    let cloud = Cloud::new(Vec::new());
-    let runner = cloud.serve(None);
-    let startup = wait_for_records(&runner, 1);
-    assert_eq!(startup[0]["um.agent_login.codex.state"], "not_authorized");
-    assert!(
-        startup[0]
-            .get("um.agent_login.codex.failure_stage")
-            .is_none()
-    );
-    let baseline = startup.len();
-
-    // No install to check and no readiness change.
-    sync(&runner, 0);
-    cloud.status(vec![codex(1)]);
-    let installed = sync(&runner, 0);
-    assert_eq!(
-        installed["unansweredChecks"],
-        json!([{"provider": "codex", "cause": "program_unavailable"}])
-    );
-    let records = wait_for_records(&runner, baseline + 1);
-    let change = &records[baseline];
-    assert_eq!(change["um.agent_login.codex.state"], "delivered");
-    assert_eq!(change["um.agent_login.codex.failure_stage"], "check");
-    assert_eq!(
-        change["um.agent_login.codex.failure_cause"],
-        "program_unavailable"
-    );
-
-    sync(&runner, 0);
-    let records = wait_for_records(&runner, baseline + 2);
-    let unanswered = &records[baseline + 1];
-    assert_eq!(unanswered["um.agent_login.codex.state"], "delivered");
-    assert_eq!(unanswered["um.agent_login.codex.failure_stage"], "check");
-    assert_eq!(
-        unanswered["um.agent_login.codex.failure_cause"],
-        "program_unavailable"
-    );
+    assert_eq!(sync(&runner, 0)["outcome"], "synced");
 }

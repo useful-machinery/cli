@@ -24,10 +24,10 @@ pub struct ServedCredentialProvider {
     /// The organization that owns this provider, present for an organization's OAuth provider.
     #[serde(rename = "organizationId", skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
-    /// `oauth` for a provider the deployment holds an OAuth application for; `native` for a coding agent the deployment lists a target for; `token` for a token service of the provider table, such as a coding agent's key service, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
+    /// `oauth` for a provider the deployment holds an OAuth application for; `token` for a token service of the provider table, such as a coding agent's key service, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
     #[serde(rename = "kind")]
     pub kind: Kind,
-    /// The provider's name for people, at most 64 bytes, such as `GitHub` or `Codex`.
+    /// The provider's name for people, at most 64 bytes, such as `GitHub` or `OpenAI API key`.
     #[serde(rename = "displayName")]
     pub display_name: String,
 }
@@ -43,13 +43,11 @@ impl ServedCredentialProvider {
         }
     }
 }
-/// `oauth` for a provider the deployment holds an OAuth application for; `native` for a coding agent the deployment lists a target for; `token` for a token service of the provider table, such as a coding agent's key service, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
+/// `oauth` for a provider the deployment holds an OAuth application for; `token` for a token service of the provider table, such as a coding agent's key service, which authenticates with a plain token a member or an organization stores, served where the deployment holds the integration credential key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Kind {
     #[serde(rename = "oauth")]
     ServedCredentialProviderKindOAuth,
-    #[serde(rename = "native")]
-    ServedCredentialProviderKindNative,
     #[serde(rename = "token")]
     ServedCredentialProviderKindToken,
 }

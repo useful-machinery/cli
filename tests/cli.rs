@@ -3352,18 +3352,13 @@ fn runner_doctor_does_not_load_human_configuration() {
     assert!(output.stderr.is_empty());
 }
 
-fn record_runner_readiness(
-    directory: &Path,
-    providers: &[serde_json::Value],
-    logins: &[serde_json::Value],
-) {
+fn record_runner_readiness(directory: &Path, providers: &[serde_json::Value]) {
     let path = directory.join(".runner-agent-logins.json");
     fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 3,
             "signIns": [],
-            "logins": logins,
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": providers,
         }))
@@ -3373,97 +3368,54 @@ fn record_runner_readiness(
     fs::set_permissions(&path, Permissions::from_mode(0o600)).expect("protect readiness document");
 }
 
-fn record_codex_readiness(directory: &Path, state: &str) {
-    record_runner_readiness(
-        directory,
-        &[serde_json::json!({"provider": "codex", "state": state})],
-        &[],
-    );
-}
-
 #[test]
 fn runner_doctor_agent_logins_check_reads_the_recorded_readiness() {
     let runner_directory = private_credential_directory();
-    let config_path = write_runner_config(
+    let config = write_runner_config(
         &runner_directory,
         "https://not-a-websocket.example.test/v1/runner/connect",
     );
-    let check = ["runner", "doctor", "--check", "credentials.readiness"];
+    let args = [
+        "runner",
+        "doctor",
+        "--check",
+        "credentials.readiness",
+        "--config",
+        &config,
+    ];
 
-    let with_config = [check.as_slice(), &["--config", &config_path]].concat();
-    let unknown = run(&with_config);
+    let unknown = run(&args);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&unknown.stdout).contains("readiness_unknown"));
 
-    record_codex_readiness(runner_directory.path(), "unsupported_target");
-    let failed = run(&with_config);
-    assert_eq!(failed.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&failed.stdout);
-    assert!(stdout.contains("code: unsupported_target"), "{stdout}");
-    // Each provider's runner state and next action.
-    let codex = stdout
+    record_runner_readiness(
+        runner_directory.path(),
+        &[serde_json::json!({"provider": "github", "state": "unsupported_target"})],
+    );
+    let passed = run(&args);
+    assert!(passed.status.success(), "{passed:?}");
+    let stdout = String::from_utf8_lossy(&passed.stdout);
+    let entry = stdout
         .lines()
-        .find(|line| line.trim_start().starts_with("codex credential:"))
+        .find(|line| line.trim_start().starts_with("github credential:"))
         .unwrap_or_else(|| panic!("{stdout}"));
-    assert!(codex.contains("runner state not_delivered"), "{stdout}");
-    assert!(codex.contains("check_target"), "{stdout}");
-    assert!(failed.stderr.is_empty());
+    assert!(entry.contains("runner state not_delivered"), "{stdout}");
+    assert!(entry.contains("check_target"), "{stdout}");
 
-    let json = run(&[with_config.as_slice(), &["--json"]].concat());
-    assert_eq!(json.status.code(), Some(1));
-    let report: serde_json::Value =
-        serde_json::from_slice(&json.stdout).expect("runner doctor report should be JSON");
-    assert_eq!(report["checks"][0]["id"], "credentials.readiness");
-    assert_eq!(report["checks"][0]["status"], "fail");
-    assert_eq!(report["checks"][0]["code"], "unsupported_target");
-    assert_eq!(report["checks"][0]["details"]["provider"], "codex");
-    assert_eq!(
-        report["checks"][0]["details"]["codex_runner_state"],
-        "not_delivered"
-    );
-    assert_eq!(
-        report["checks"][0]["details"]["codex_next_action"],
-        "check_target"
-    );
-    assert_eq!(
-        report["summary"],
-        serde_json::json!({"passed": 0, "failed": 1})
-    );
-
-    // The host's own login is in use: the check passes and names it.
-    record_codex_readiness(runner_directory.path(), "foreign_login");
-    let foreign_login = run(&with_config);
-    assert!(foreign_login.status.success(), "{foreign_login:?}");
-    let stdout = String::from_utf8_lossy(&foreign_login.stdout);
-    let codex = stdout
-        .lines()
-        .find(|line| line.trim_start().starts_with("codex credential:"))
-        .unwrap_or_else(|| panic!("{stdout}"));
-    assert!(
-        codex.contains("next action resolve_service_login"),
-        "{stdout}"
-    );
-    assert!(codex.contains("`useful runner credentials`"), "{stdout}");
-
-    let json = run(&[with_config.as_slice(), &["--json"]].concat());
+    let json = run(&[args.as_slice(), &["--json"]].concat());
     assert!(json.status.success(), "{json:?}");
     let report: serde_json::Value =
         serde_json::from_slice(&json.stdout).expect("runner doctor report should be JSON");
-    assert_eq!(report["checks"][0]["code"], "ok");
+    let check = &report["checks"][0];
+    assert_eq!(check["id"], "credentials.readiness");
+    assert_eq!(check["code"], "ok");
+    assert_eq!(check["details"]["github_runner_state"], "not_delivered");
+    assert_eq!(check["details"]["github_next_action"], "check_target");
     assert_eq!(
-        report["checks"][0]["details"]["codex_runner_state"],
-        "not_delivered"
+        report["summary"],
+        serde_json::json!({"passed": 1, "failed": 0})
     );
-    assert_eq!(
-        report["checks"][0]["details"]["codex_next_action"],
-        "resolve_service_login"
-    );
-
-    record_codex_readiness(runner_directory.path(), "delivered");
-    let passed = run(&with_config);
-    assert!(passed.status.success());
-    // The check never reads the runner state, so its credential cannot reach the report.
-    assert!(!String::from_utf8_lossy(&passed.stdout).contains("AAAAAAAAAAAAAAAA"));
+    assert!(!stdout.contains("AAAAAAAAAAAAAAAA"));
 }
 
 /// Writes the runner configuration `write_runner_config` writes, naming `minimum` as its

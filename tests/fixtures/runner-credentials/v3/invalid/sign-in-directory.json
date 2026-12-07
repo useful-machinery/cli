@@ -6,9 +6,9 @@
     {
       "id": "rsi_00000000000000000000000001",
       "generation": 3,
+      "provider": "claude_code",
       "state": "signed_in",
       "path": "/runner/sign-ins/rsi_00000000000000000000000001"
     }
-  ],
-  "logins": []
+  ]
 }

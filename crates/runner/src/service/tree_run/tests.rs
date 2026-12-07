@@ -1025,59 +1025,7 @@ async fn a_stored_claude_code_token_is_absent_from_the_workflow_runtime() {
     }
 }
 
-// a run admitted in `host` is offered no agent login at any of
-// its commands, a Codex login that appears in the runner's directory while it waits included,
-// as one does once the runner learns another mode and a setup installs it.
-#[tokio::test]
-async fn a_run_admitted_in_host_resumes_with_no_login_that_appeared_while_it_waited() {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-
-    let mut fixture = control_wait_fixture("answer", &[]);
-    fixture.offer.credential_mode = Some(crate::control_protocol::CredentialMode::Host);
-    let state = tempfile::tempdir().unwrap();
-    let directory = crate::agent_login::directory::LoginDirectory::beside(
-        &state.path().join("runner-state.json"),
-    );
-    keep_agent_logins_in(&mut fixture.manager, directory.clone());
-
-    answer_after(&mut fixture, || {
-        for private in [
-            directory.path().to_owned(),
-            directory.codex_logins(),
-            directory
-                .codex_home(crate::service::FAKE_AGENT_LOGIN_ID)
-                .unwrap(),
-        ] {
-            fs::DirBuilder::new().mode(0o700).create(private).unwrap();
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(
-                crate::agent_login::codex::auth_path(
-                    &directory,
-                    crate::service::FAKE_AGENT_LOGIN_ID,
-                )
-                .unwrap(),
-            )
-            .unwrap()
-            .write_all(b"{\"tokens\":{}}")
-            .unwrap();
-    })
-    .await;
-
-    for log in ["create.env", "resume.env"] {
-        assert!(
-            logged_lines(&fixture.log, log)
-                .iter()
-                .all(|line| !line.starts_with("CODEX_HOME=")),
-            "{log}"
-        );
-    }
-}
-
-// the runtime that creates the run is
+// The runtime that creates the run is
 // offered the admission's issued GitHub token and its file over the service's own token,
 // and the service's GitLab values after Cloud refuses that grant.
 #[tokio::test]
@@ -1914,7 +1862,6 @@ async fn a_cloud_run_with_no_member_fails_at_the_first_command_needing_a_members
 #[tokio::test]
 async fn a_cloud_run_receives_no_legacy_token_at_any_runtime_command() {
     use crate::control_protocol::CredentialMode;
-    use crate::service::test_support::fake_claude_code_authorized;
 
     let service = [
         (
@@ -1927,11 +1874,9 @@ async fn a_cloud_run_receives_no_legacy_token_at_any_runtime_command() {
     fixture.offer.credential_mode = Some(CredentialMode::Cloud);
     let issued = issue_github_token(&mut fixture, &service);
     issued.cloud.answer_credential_providers(Ok(Vec::new()));
-    issued.cloud.answer(fake_claude_code_authorized(1));
 
     answer_after(&mut fixture, || {}).await;
 
-    assert_eq!(issued.cloud.deliveries(), 0);
     for log in ["create.env", "resume.env"] {
         let environment = logged_lines(&fixture.log, log);
         assert!(
@@ -3937,67 +3882,39 @@ async fn a_successors_offer_keeps_the_terminal_report_of_a_run_that_waited() {
     assert_eq!(chosen_outcome(&second_reports).as_deref(), Some("landed"));
 }
 
-/// What `replaced_beside_a_wait` arranges: the fixture, its waiting run's activity, Cloud, the
-/// path of the installed Codex login, the setup kept for the test, and the state directory.
-struct ReplacedBesideAWait {
+struct WaitingRunWithCredentialSetup {
     fixture: Fixture,
     activity: Arc<super::RunActivity>,
     cloud: Arc<crate::service::test_support::FakeAgentLoginCloud>,
-    installed: PathBuf,
     _setup: Arc<crate::agent_login::setup::AgentLoginSetup>,
     state: tempfile::TempDir,
 }
 
-/// The two-run fixture whose first run waits on a wait only a control resolves, with no
-/// command of it in flight, while a pass has installed `codex` generation 1 in the manager's
-/// agent-login directory and Cloud now authorizes generation 2; each admission sets agent
-/// logins up for itself.
-async fn replaced_beside_a_wait() -> ReplacedBesideAWait {
-    replaced_beside_a_wait_arranged(|_, _, _| ()).await
-}
-
-/// `replaced_beside_a_wait`, with `arrange` given the fixture, Cloud and the live status once
-/// the login is installed and before the first run is admitted.
-async fn replaced_beside_a_wait_arranged(
+/// Admits a run that waits for a control, with its own credential setup.
+async fn waiting_run_with_credential_setup(
     arrange: impl FnOnce(
         &mut Fixture,
         &crate::service::test_support::FakeAgentLoginCloud,
         &Arc<crate::service::control::LiveStatus>,
     ),
-) -> ReplacedBesideAWait {
-    use crate::agent_login::cloud::{AssignmentLogin, AssignmentLoginAnswer};
+) -> WaitingRunWithCredentialSetup {
     use crate::agent_login::directory::LoginDirectory;
-    use crate::agent_login::setup::{AgentLoginSetup, SetupOutcome};
+    use crate::agent_login::setup::AgentLoginSetup;
     use crate::service::control::{AdmissionAgentLogins, LiveStatus};
-    use crate::service::test_support::{
-        FakeAgentLoginCloud, fake_agent_login_material, fake_agent_login_setup,
-        fake_codex_authorized,
-    };
+    use crate::service::test_support::{FakeAgentLoginCloud, fake_agent_login_setup};
 
     let mut fixture = control_wait_fixture("answer", &[]);
     let state = tempfile::tempdir().unwrap();
     let home = state.path().join("service-home");
     fs::create_dir(&home).unwrap();
     let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
-    let installed =
-        crate::agent_login::codex::auth_path(&directory, crate::service::FAKE_AGENT_LOGIN_ID)
-            .unwrap();
     keep_agent_logins_in(&mut fixture.manager, directory);
-    let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-    cloud.answer_assignment_login(
-        &fixture.offer.assignment_id,
-        AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(
-            crate::service::FAKE_AGENT_LOGIN_ID,
-            1,
-        )),
-    );
+    let cloud = FakeAgentLoginCloud::new();
     let (recorder, _capture) = crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
     let setup = Arc::new(AgentLoginSetup::new(
         fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder),
         || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
     ));
-    assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
-    assert_eq!(fs::read(&installed).unwrap(), fake_agent_login_material(1));
     let status = Arc::new(LiveStatus::new(
         "rbt_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
         "rrc_01k0z6r1w8f4jy2m7q9v3x5abe".to_owned(),
@@ -4010,13 +3927,10 @@ async fn replaced_beside_a_wait_arranged(
     start(&mut fixture).await;
     wait_for_waiting(&mut fixture).await;
     let activity = waiting_activity(&mut fixture);
-    assert_eq!(fs::read(&installed).unwrap(), fake_agent_login_material(1));
-    cloud.answer(fake_codex_authorized(2));
-    ReplacedBesideAWait {
+    WaitingRunWithCredentialSetup {
         fixture,
         activity,
         cloud,
-        installed,
         _setup: setup,
         state,
     }
@@ -4054,59 +3968,21 @@ fn codex_home_for_step(log: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-// A command in flight leaves an unheld login available for the next admission to replace.
-#[tokio::test]
-async fn an_admission_replaces_an_unheld_login_beside_an_in_flight_command() {
-    use crate::service::test_support::fake_agent_login_material;
-
-    let mut beside = replaced_beside_a_wait().await;
-    let _command = beside.activity.start_command();
-    let second = other_offer(&beside.fixture.offer, '6');
-    let delivered = beside.cloud.deliveries();
-    assert_eq!(start_other(&mut beside.fixture, &second, '6').await, None);
-    assert_eq!(beside.cloud.deliveries(), delivered + 1);
-    assert_eq!(
-        fs::read(&beside.installed).unwrap(),
-        fake_agent_login_material(2)
-    );
-}
-
 // A run admitted without a mode keeps its own GitHub token and refreshes it
-// after a host-mode admission. The admission can remove an unheld Codex login.
+// after a host-mode admission.
 #[tokio::test]
-async fn an_admission_in_host_beside_a_waiting_run_removes_only_an_unheld_login() {
+async fn an_admission_in_host_beside_a_waiting_run_preserves_its_grant() {
     use crate::control_protocol::{AgentLoginProvider, CredentialMode};
-    use crate::service::test_support::{
-        FakeGrantToken, controlled_sleeper, fake_agent_login_material, fake_grant_token,
-    };
+    use crate::service::test_support::{FakeGrantToken, controlled_sleeper, fake_grant_token};
 
     let in_host = |offer: &AssignmentOffer| AssignmentOffer {
         credential_mode: Some(CredentialMode::Host),
         ..other_offer(offer, '6')
     };
 
-    // The waiting run holds the login: nothing is removed or reported.
-    let mut beside = replaced_beside_a_wait().await;
-    let command = beside.activity.start_command();
-    assert_eq!(
-        codex_home_for_step(&beside.fixture.log).as_deref(),
-        beside.installed.parent()
-    );
-    let second = in_host(&beside.fixture.offer);
-    let reported = beside.cloud.status_requests();
-    assert_eq!(start_other(&mut beside.fixture, &second, '6').await, None);
-    assert_eq!(
-        fs::read(&beside.installed).unwrap(),
-        fake_agent_login_material(1)
-    );
-    assert_eq!(beside.cloud.status_requests(), reported);
-    drop(command);
-
-    // The login is removed and reported once, and the waiting run's tokens and
-    // refresh are its own.
     let mut first_log = PathBuf::new();
     let mut refreshes = None;
-    let mut beside = replaced_beside_a_wait_arranged(|fixture, cloud, status| {
+    let mut beside = waiting_run_with_credential_setup(|fixture, cloud, status| {
         cloud.answer_grant_token(AgentLoginProvider::Github, FakeGrantToken::Issue(3));
         let (sleeper, sleeps) = controlled_sleeper();
         fixture
@@ -4131,20 +4007,11 @@ async fn an_admission_in_host_beside_a_waiting_run_removes_only_an_unheld_login(
         .await
         .expect("the waiting run's refresh sleeps")
         .unwrap();
-    let (reported, delivered, asked) = (
-        beside.cloud.status_requests(),
-        beside.cloud.deliveries(),
-        beside.cloud.grant_requests().len(),
-    );
+    let asked = beside.cloud.grant_requests().len();
 
     let second = in_host(&first);
     assert_eq!(start_other(&mut beside.fixture, &second, '6').await, None);
 
-    assert!(beside.installed.symlink_metadata().is_err());
-    assert_eq!(
-        (beside.cloud.status_requests(), beside.cloud.deliveries()),
-        (reported + 1, delivered)
-    );
     assert_eq!(fs::read_to_string(&token_file).unwrap(), issued);
     refresh.release();
     crate::service::test_support::with_watchdog(refreshes.recv())
@@ -11906,13 +11773,14 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
         fixture.offer.credential_mode = Some(CredentialMode::Cloud);
         let directory = LoginDirectory::beside(&state.path().join("runner-state.json"));
         keep_agent_logins_in(&mut fixture.manager, directory.clone());
-        let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+        let cloud = FakeAgentLoginCloud::new();
         cloud.answer_credential_providers(Ok(Vec::new()));
         let (recorder, _capture) =
             crate::telemetry::test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abe");
+        let (claude, codex) = fake_sign_in_program(state.path());
         let setup = Arc::new(AgentLoginSetup::new(
             fake_agent_login_setup(Arc::clone(&cloud), &home, state.path(), recorder)
-                .with_sign_ins(Some(fake_sign_in_program(state.path())))
+                .with_sign_ins(Some(claude), Some(codex))
                 .unwrap(),
             || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
         ));

@@ -80,7 +80,7 @@ impl Fixture {
         }
         let state = root.path().join("state");
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-        let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+        let cloud = FakeAgentLoginCloud::new();
         let (recorder, capture) = test_recorder(BOOT);
         let home = OsString::from(root.path().join("home"));
         let clock = Arc::new(AtomicI64::new(START));
@@ -98,10 +98,9 @@ impl Fixture {
             recorder,
         );
         let dependencies = if sign_ins {
+            let (claude, codex) = crate::agent_login::sign_in::fake_sign_in_program(&state);
             dependencies
-                .with_sign_ins(Some(crate::agent_login::sign_in::fake_sign_in_program(
-                    &state,
-                )))
+                .with_sign_ins(Some(claude), Some(codex))
                 .unwrap()
         } else {
             dependencies
@@ -122,6 +121,13 @@ impl Fixture {
         self.cloud.answer_assignment_sign_in(generation);
         self.setup
             .install_sign_in_for_test(crate::agent_login::sign_in::FAKE_SIGN_IN_ID, generation)
+    }
+
+    pub(in crate::agent_login) fn install_codex_sign_in(&self, generation: u64) {
+        let id = crate::agent_login::sign_in::FAKE_SIGN_IN_ID;
+        self.cloud.answer_codex_sign_in(id, generation);
+        self.setup
+            .install_sign_in_for_provider(id, generation, AgentLoginProvider::Codex);
     }
 
     /// Moves the setup's clock to `at`.
@@ -550,8 +556,6 @@ fn an_admission_asks_for_tokens_even_where_the_host_provides_a_name() {
     let mut earlier = ReadinessDocument {
         sign_ins: Vec::new(),
         updated_at: now(),
-        codex: None,
-        logins: Vec::new(),
         unknown: Vec::new(),
         declarations: Vec::new(),
     };
@@ -1289,8 +1293,6 @@ fn an_idle_pass_marks_ended_each_entry_an_interrupted_runner_left_and_asks_cloud
     let mut interrupted = ReadinessDocument {
         sign_ins: Vec::new(),
         updated_at: now(),
-        codex: None,
-        logins: Vec::new(),
         unknown: Vec::new(),
         declarations: Vec::new(),
     };

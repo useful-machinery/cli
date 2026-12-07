@@ -1,19 +1,8 @@
-//! The runner's requests to Cloud for what it keeps in its agent-login
-//! directory: its agent-login status and one delivery, which name neither a
-//! boot nor an assignment, since an agent login is a standing install bound
-//! to the runner alone, and the OAuth providers an assignment can be issued
-//! a grant token of, the names of every row of Cloud's
-//! provider table and the token of one of them, which name
-//! both; and its report of where an assignment's credentials
-//! come from and whether a provider refused or limited a key it issued, and
-//! its question whether the assignment's run acts as a member, which name
-//! both too. Each is a POST on the
-//! HTTP base of the runner's endpoint, authenticated by the enrolled runner
-//! credential.
+//! The runner's authenticated Cloud requests for sign-ins, declared host
+//! credentials, assignment tokens and secrets, and credential reports.
 
 use std::time::Duration;
 
-use base64::Engine as _;
 use reqwest::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::OffsetDateTime;
@@ -21,14 +10,12 @@ use time::format_description::well_known::Rfc3339;
 use useful_execution::{ClaudeCodeCloudProvider, IntegrationAs};
 use zeroize::Zeroizing;
 
-use super::readiness::{LastUse, UseOutcome};
+use super::FailureCause;
+use super::readiness::UseOutcome;
 use super::sign_in::{SignInAnswer, SignInReport};
-use super::{FailureCause, OperatingSystem};
-use crate::control_protocol::{AgentLoginProvider, AgentLoginState};
+use crate::control_protocol::AgentLoginProvider;
 use crate::runner_http::{self, SensitiveString, ServingTarget};
 
-const STATUS_PATH: &str = "/v1/runner/credentials/status";
-const DELIVERY_PATH: &str = "/v1/runner/credentials/delivery";
 const GRANT_TOKEN_PATH: &str = "/v1/runner/credentials/access-token";
 const SECRET_PATH: &str = "/v1/runner/credentials/secret";
 const GRANT_PROVIDERS_PATH: &str = "/v1/runner/credentials/oauth-providers";
@@ -37,11 +24,8 @@ const CREDENTIAL_SOURCES_PATH: &str = "/v1/runner/credential-sources";
 const TOKEN_FAILURE_PATH: &str = "/v1/runner/credentials/token-failure";
 const HOST_DECLARATIONS_PATH: &str = "/v1/runner/credentials/host-declarations";
 const SIGN_INS_PATH: &str = "/v1/runner/credentials/sign-ins";
-const ASSIGNMENT_LOGIN_PATH: &str = "/v1/runner/credentials/login";
 const ASSIGNMENT_SIGN_IN_PATH: &str = "/v1/runner/credentials/sign-in";
 const RUN_ACTOR_PATH: &str = "/v1/runner/credentials/run-actor";
-/// Cloud accepts no larger material for any provider.
-const MAXIMUM_MATERIAL_BYTES: usize = 32 * 1024;
 /// Cloud lists no more providers for an assignment.
 const MAXIMUM_LISTED_PROVIDERS: usize = 32;
 /// Cloud's provider table has no more rows, the Gateway's
@@ -54,14 +38,6 @@ const MAXIMUM_PROVIDER_ID_BYTES: usize = 63;
 /// or the request fails, so a caller on an async runtime runs it on a
 /// blocking thread.
 pub(crate) trait AgentLoginCloud: Send + Sync {
-    /// Which agent logins Cloud has authorized for this runner among the
-    /// providers the request names. An entry for a provider this build
-    /// cannot install is dropped.
-    fn status(&self, request: &StatusRequest) -> Result<Vec<ProviderLogin>, CloudFailure>;
-
-    /// One generation of one agent login.
-    fn delivery(&self, request: &DeliveryRequest) -> Result<Delivery, DeliveryFailure>;
-
     /// The access token of the grant Cloud resolves for the assignment the
     /// request names. A Cloud without the route answers `NoRoute`.
     fn grant_token(&self, request: &GrantTokenRequest) -> Result<IssuedToken, GrantTokenFailure>;
@@ -111,20 +87,12 @@ pub(crate) trait AgentLoginCloud: Send + Sync {
         Err(CloudFailure::Status(404))
     }
 
-    /// Resolves the run actor's Codex credential on the runner holding the assignment.
-    fn assignment_login(
-        &self,
-        _boot_id: &str,
-        _assignment_id: &str,
-    ) -> Result<AssignmentLoginAnswer, CloudFailure> {
-        Ok(AssignmentLoginAnswer::NotConnected)
-    }
-
-    /// Resolves the run actor's Claude Code sign-in on the runner that holds this assignment.
+    /// Resolves the run actor's sign-in for this coding agent on the runner holding the assignment.
     fn assignment_sign_in(
         &self,
         _boot_id: &str,
         _assignment_id: &str,
+        _provider: AgentLoginProvider,
     ) -> Result<AssignmentSignInAnswer, CloudFailure> {
         Ok(AssignmentSignInAnswer::NotSignedIn)
     }
@@ -137,49 +105,6 @@ pub(crate) trait AgentLoginCloud: Send + Sync {
     ) -> Result<bool, CloudFailure> {
         Err(CloudFailure::Status(404))
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum AssignmentLoginAnswer {
-    Connected(AssignmentLogin),
-    NotConnected,
-    NoMember,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct AssignmentLogin {
-    schema_version: u32,
-    #[serde(rename = "credentialId")]
-    pub(crate) agent_login_id: String,
-    pub(crate) generation: u64,
-}
-
-#[cfg(test)]
-impl AssignmentLogin {
-    pub(crate) fn fixture(agent_login_id: &str, generation: u64) -> Self {
-        Self {
-            schema_version: 1,
-            agent_login_id: agent_login_id.to_owned(),
-            generation,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct AssignmentLoginRefusal {
-    schema_version: u32,
-    reason: LoginRefusalReason,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LoginRefusalReason {
-    AssignmentNotCurrent,
-    NoMember,
-    Unauthorized,
-    NotConnected,
 }
 
 #[derive(Clone, Debug)]
@@ -282,95 +207,7 @@ pub(crate) struct HostDeclaration {
     pub(crate) cloud_provider: ClaudeCodeCloudProvider,
 }
 
-/// What the runner tells Cloud when it asks for its status.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StatusRequest {
-    pub(crate) os: OperatingSystem,
-    /// Each provider the runner can install, at most once.
-    pub(crate) providers: Vec<AgentLoginProvider>,
-    pub(crate) installed: Vec<InstalledLogin>,
-}
-
-/// One installed credential and the runner's last observation of it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct InstalledLogin {
-    pub(crate) agent_login_id: String,
-    pub(crate) generation: u64,
-    pub(crate) state: AgentLoginState,
-    pub(crate) last_use: Option<LastUse>,
-}
-
-/// Cloud's answer about one provider the runner named.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProviderLogin {
-    pub(crate) provider: AgentLoginProvider,
-    pub(crate) agent_login_id: String,
-    pub(crate) status: LoginStatus,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LoginStatus {
-    Authorized {
-        generation: u64,
-        record_schema_version: u32,
-    },
-    Revoked,
-    Unauthorized,
-    UnsupportedTarget,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DeliveryRequest {
-    pub(crate) os: OperatingSystem,
-    pub(crate) provider: AgentLoginProvider,
-    pub(crate) agent_login_id: String,
-    pub(crate) generation: u64,
-}
-
-/// One delivered generation of an agent login.
-#[derive(Debug)]
-pub(crate) struct Delivery {
-    pub(crate) provider: AgentLoginProvider,
-    pub(crate) agent_login_id: String,
-    pub(crate) generation: u64,
-    pub(crate) record_schema_version: u32,
-    pub(crate) material: LoginMaterial,
-}
-
-/// Decoded agent-login material: cleared when dropped and never shown by
-/// `Debug`.
-pub(crate) struct LoginMaterial(Zeroizing<Vec<u8>>);
-
-impl LoginMaterial {
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
-        Self(Zeroizing::new(bytes.to_vec()))
-    }
-}
-
-impl std::fmt::Debug for LoginMaterial {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("LoginMaterial([redacted])")
-    }
-}
-
-/// The reason Cloud names when it refuses a delivery.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DeliveryRefusal {
-    Unauthorized,
-    Revoked,
-    StaleGeneration,
-    UnsupportedTarget,
-}
-
-/// A request Cloud did not answer usefully; the runner records any of them
-/// as `cloud_unavailable` for a provider it last knew as authorized or
-/// installed, and keeps what it knew of any other.
+/// A request Cloud did not answer usefully.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CloudFailure {
     /// No answer: the connection failed or timed out.
@@ -1007,19 +844,6 @@ impl From<CloudFailure> for TokenFailureReportFailure {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeliveryFailure {
-    Refused(DeliveryRefusal),
-    Cloud(CloudFailure),
-}
-
-impl From<CloudFailure> for DeliveryFailure {
-    fn from(failure: CloudFailure) -> Self {
-        Self::Cloud(failure)
-    }
-}
-
-/// The requests over HTTP with the runner's current credential.
 pub(crate) struct HttpAgentLoginCloud {
     target: ServingTarget,
     timeout: Duration,
@@ -1190,124 +1014,6 @@ impl HttpAgentLoginCloud {
 }
 
 impl AgentLoginCloud for HttpAgentLoginCloud {
-    fn status(&self, request: &StatusRequest) -> Result<Vec<ProviderLogin>, CloudFailure> {
-        let body = StatusRequestBody {
-            schema_version: 2,
-            os: request.os,
-            providers: request
-                .providers
-                .iter()
-                .map(|&provider| ProviderReportBody {
-                    provider,
-                    record_schema_versions: provider.record_schema_versions(),
-                })
-                .collect(),
-            installed: request
-                .installed
-                .iter()
-                .map(InstalledReportBody::from)
-                .collect(),
-        };
-        let response = self.post(STATUS_PATH, &body, &[StatusCode::OK])?;
-        if response.status != StatusCode::OK {
-            return Err(CloudFailure::Status(response.status.as_u16()));
-        }
-        let answer: StatusAnswer =
-            serde_json::from_slice(&response.body).map_err(|_| CloudFailure::InvalidResponse)?;
-        if answer.schema_version != 2 {
-            return Err(CloudFailure::InvalidResponse);
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        let mut logins: Vec<ProviderLogin> = Vec::with_capacity(answer.logins.len());
-        for entry in answer.logins {
-            let Some(provider) = AgentLoginProvider::installable(&entry.provider) else {
-                continue;
-            };
-            let status = match (
-                entry.state.as_str(),
-                entry.generation,
-                entry.record_schema_version,
-            ) {
-                ("authorized", Some(generation), Some(record_schema_version))
-                    if valid_login_generation(generation) && record_schema_version >= 1 =>
-                {
-                    LoginStatus::Authorized {
-                        generation,
-                        record_schema_version,
-                    }
-                }
-                ("revoked", None, None) => LoginStatus::Revoked,
-                ("unauthorized", None, None) => LoginStatus::Unauthorized,
-                ("unsupported_target", None, None) => LoginStatus::UnsupportedTarget,
-                _ => return Err(CloudFailure::InvalidResponse),
-            };
-            if !useful_support::valid_typed_id(&entry.agent_login_id, "agl_")
-                || !ids.insert(entry.agent_login_id.clone())
-            {
-                return Err(CloudFailure::InvalidResponse);
-            }
-            logins.push(ProviderLogin {
-                provider,
-                agent_login_id: entry.agent_login_id,
-                status,
-            });
-        }
-        Ok(logins)
-    }
-
-    fn delivery(&self, request: &DeliveryRequest) -> Result<Delivery, DeliveryFailure> {
-        let body = DeliveryRequestBody {
-            schema_version: 1,
-            os: request.os,
-            provider: request.provider,
-            agent_login_id: &request.agent_login_id,
-            generation: request.generation,
-        };
-        let response = self.post(
-            DELIVERY_PATH,
-            &body,
-            &[StatusCode::OK, StatusCode::CONFLICT],
-        )?;
-        match response.status {
-            StatusCode::OK => {}
-            StatusCode::CONFLICT => {
-                let refusal: RefusalAnswer = serde_json::from_slice(&response.body)
-                    .map_err(|_| CloudFailure::InvalidResponse)?;
-                if refusal.schema_version != 1 {
-                    return Err(CloudFailure::InvalidResponse.into());
-                }
-                return Err(DeliveryFailure::Refused(refusal.reason));
-            }
-            status => {
-                return Err(CloudFailure::Status(status.as_u16()).into());
-            }
-        }
-        let answer: DeliveryAnswer =
-            serde_json::from_slice(&response.body).map_err(|_| CloudFailure::InvalidResponse)?;
-        if answer.schema_version != 1
-            || answer.provider != request.provider.as_str()
-            || answer.agent_login_id != request.agent_login_id
-            || answer.generation != request.generation
-            || answer.record_schema_version < 1
-        {
-            return Err(CloudFailure::InvalidResponse.into());
-        }
-        let material = base64::engine::general_purpose::STANDARD
-            .decode(answer.material.0.as_bytes())
-            .map(Zeroizing::new)
-            .map_err(|_| CloudFailure::InvalidResponse)?;
-        if material.is_empty() || material.len() > MAXIMUM_MATERIAL_BYTES {
-            return Err(CloudFailure::InvalidResponse.into());
-        }
-        Ok(Delivery {
-            provider: request.provider,
-            agent_login_id: answer.agent_login_id,
-            generation: answer.generation,
-            record_schema_version: answer.record_schema_version,
-            material: LoginMaterial(material),
-        })
-    }
-
     fn grant_token(&self, request: &GrantTokenRequest) -> Result<IssuedToken, GrantTokenFailure> {
         if request.provider.is_token_service() {
             return self.provider_key(request);
@@ -1560,62 +1266,17 @@ impl AgentLoginCloud for HttpAgentLoginCloud {
         SignInAnswer::decode(&response.body)
     }
 
-    fn assignment_login(
-        &self,
-        boot_id: &str,
-        assignment_id: &str,
-    ) -> Result<AssignmentLoginAnswer, CloudFailure> {
-        let request = AssignmentCredentialRequest {
-            schema_version: 1,
-            boot_id,
-            assignment_id,
-            provider: AgentLoginProvider::Codex,
-        };
-        let response = self.post(
-            ASSIGNMENT_LOGIN_PATH,
-            &request,
-            &[StatusCode::OK, StatusCode::CONFLICT],
-        )?;
-        match response.status {
-            StatusCode::OK => {
-                let answer: AssignmentLogin = serde_json::from_slice(&response.body)
-                    .map_err(|_| CloudFailure::InvalidResponse)?;
-                if answer.schema_version != 1
-                    || !useful_support::valid_typed_id(&answer.agent_login_id, "agl_")
-                    || !valid_login_generation(answer.generation)
-                {
-                    return Err(CloudFailure::InvalidResponse);
-                }
-                Ok(AssignmentLoginAnswer::Connected(answer))
-            }
-            StatusCode::CONFLICT => {
-                let refusal: AssignmentLoginRefusal = serde_json::from_slice(&response.body)
-                    .map_err(|_| CloudFailure::InvalidResponse)?;
-                if refusal.schema_version != 1 {
-                    return Err(CloudFailure::InvalidResponse);
-                }
-                match refusal.reason {
-                    LoginRefusalReason::AssignmentNotCurrent => Err(CloudFailure::Status(409)),
-                    LoginRefusalReason::NoMember => Ok(AssignmentLoginAnswer::NoMember),
-                    LoginRefusalReason::Unauthorized | LoginRefusalReason::NotConnected => {
-                        Ok(AssignmentLoginAnswer::NotConnected)
-                    }
-                }
-            }
-            status => Err(CloudFailure::Status(status.as_u16())),
-        }
-    }
-
     fn assignment_sign_in(
         &self,
         boot_id: &str,
         assignment_id: &str,
+        provider: AgentLoginProvider,
     ) -> Result<AssignmentSignInAnswer, CloudFailure> {
         let request = AssignmentCredentialRequest {
             schema_version: 1,
             boot_id,
             assignment_id,
-            provider: AgentLoginProvider::ClaudeCode,
+            provider,
         };
         let response = self.post(
             ASSIGNMENT_SIGN_IN_PATH,
@@ -1722,67 +1383,6 @@ fn serialize_check_time<S: Serializer>(
     serialize_rfc3339(&Some(value.to_offset(time::UtcOffset::UTC)), serializer)
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusRequestBody<'a> {
-    schema_version: u32,
-    os: OperatingSystem,
-    providers: Vec<ProviderReportBody>,
-    installed: Vec<InstalledReportBody<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProviderReportBody {
-    provider: AgentLoginProvider,
-    record_schema_versions: &'static [u32],
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct InstalledReportBody<'a> {
-    credential_id: &'a str,
-    generation: u64,
-    state: AgentLoginState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_use: Option<UseOutcome>,
-    /// Stated exactly with `last_use`, in RFC 3339 as the readiness
-    /// document records it.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_rfc3339"
-    )]
-    last_use_at: Option<OffsetDateTime>,
-    /// A reported usage-limit reset, in RFC 3339.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_rfc3339"
-    )]
-    resets_at: Option<OffsetDateTime>,
-}
-
-impl<'a> From<&'a InstalledLogin> for InstalledReportBody<'a> {
-    fn from(install: &'a InstalledLogin) -> Self {
-        let last_use = install
-            .last_use
-            .filter(|_| install.state == AgentLoginState::Ready);
-        Self {
-            credential_id: &install.agent_login_id,
-            generation: install.generation,
-            state: install.state,
-            last_use: last_use.map(|used| used.outcome),
-            last_use_at: last_use.map(|used| used.at),
-            resets_at: last_use
-                .filter(|used| used.outcome == UseOutcome::Exhausted)
-                .and_then(|used| used.resets_at),
-        }
-    }
-}
-
-fn valid_login_generation(generation: u64) -> bool {
-    generation > 0 && i64::try_from(generation).is_ok()
-}
-
 /// An RFC 3339 time; one that has no RFC 3339 form fails the body, which is
 /// then never sent.
 fn serialize_rfc3339<S: Serializer>(
@@ -1797,58 +1397,6 @@ fn serialize_rfc3339<S: Serializer>(
         ),
         None => serializer.serialize_none(),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StatusAnswer {
-    schema_version: u64,
-    #[serde(rename = "credentials")]
-    logins: Vec<StatusEntry>,
-}
-
-/// One entry of the status answer. The provider and state are read as text
-/// so that an entry for a provider this build does not know is dropped
-/// rather than refused.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StatusEntry {
-    provider: String,
-    state: String,
-    #[serde(rename = "credentialId")]
-    agent_login_id: String,
-    generation: Option<u64>,
-    record_schema_version: Option<u32>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DeliveryRequestBody<'a> {
-    schema_version: u32,
-    os: OperatingSystem,
-    provider: AgentLoginProvider,
-    #[serde(rename = "credentialId")]
-    agent_login_id: &'a str,
-    generation: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DeliveryAnswer {
-    schema_version: u64,
-    provider: String,
-    #[serde(rename = "credentialId")]
-    agent_login_id: String,
-    generation: u64,
-    record_schema_version: u32,
-    material: SensitiveString,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RefusalAnswer {
-    schema_version: u64,
-    reason: DeliveryRefusal,
 }
 
 #[derive(Serialize)]

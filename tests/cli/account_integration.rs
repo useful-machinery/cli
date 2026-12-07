@@ -330,12 +330,18 @@ fn connect_refuses_a_token_service_it_cannot_take_before_anything_is_read_or_sto
     assert!(output.stdout.is_empty());
     assert!(sent(server).is_empty());
 
+    for option in ["--login", "--device"] {
+        let (server, _credentials, credential) = prepared(vec![]);
+        let output = run(&server, &credential, &["connect", "openai", option]);
+        assert_eq!(output.status.code(), Some(2), "{option}");
+        assert!(stderr(&output).contains(option), "{option}");
+        assert!(sent(server).is_empty(), "{option}");
+    }
+
     // The options of a sign-in are refused once the deployment is found to serve a token
     // service, before its tokens or the token are read.
     for option in [
-        &["--login"][..],
-        &["--device"],
-        &["--no-wait"],
+        &["--no-wait"][..],
         &["--timeout", "30s"],
         &["--org", "acme"],
     ] {
@@ -350,7 +356,7 @@ fn connect_refuses_a_token_service_it_cannot_take_before_anything_is_read_or_sto
 
     // Signing in to each provider the member lacks selects no token service.
     let (server, _credentials, credential) = prepared(vec![
-        holding(&["github", "gitlab.com", "linear", "example"], true),
+        holding(&["github", "gitlab.com", "linear", "example"]),
         serving_with(true),
     ]);
     let output = run(&server, &credential, &["connect", "--all", "--json"]);
@@ -524,9 +530,8 @@ fn connect_refuses_a_held_token_naming_reconnect_which_stores_its_next_version()
     assert_eq!(replaced.status.code(), Some(0), "{transcript}");
     assert!(reports(&replaced, 2));
 
-    // The options of a sign-in are refused for a token once it is found, before it is read.
-    let (server, _credentials, credential) =
-        prepared(vec![nothing_held(), serving_with(true), held()]);
+    // The removed option is refused before any token lookup.
+    let (server, _credentials, credential) = prepared(vec![]);
     let unsuited = run_with_input(
         &server,
         &credential,
@@ -536,10 +541,8 @@ fn connect_refuses_a_held_token_naming_reconnect_which_stores_its_next_version()
     );
     assert_eq!(unsuited.status.code(), Some(2));
     assert!(unsuited.stdout.is_empty());
-    assert_eq!(
-        sent(server),
-        [LIST_EVERY_KIND, READ_SERVED, LIST_MEMBER_TOKENS]
-    );
+    assert!(stderr(&unsuited).contains("--device"));
+    assert!(sent(server).is_empty());
 }
 
 #[test]
@@ -942,9 +945,9 @@ fn account_integration_classifies_token_route_problems() {
             "idempotency_conflict",
         ),
         (
-            "409 Conflict",
-            409,
-            "credential-kind-mismatch",
+            "404 Not Found",
+            404,
+            "credential-runner-not-found",
             "invalid_response",
         ),
         (

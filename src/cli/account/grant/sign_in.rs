@@ -1,4 +1,4 @@
-//! The member's Claude Code sign-in on a runner. Cloud relays the sealed code to that runner.
+//! The member's coding agent sign-in on a runner. Cloud relays sealed codes to the runner.
 
 use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
@@ -11,8 +11,8 @@ use rustix::termios::{
 };
 use serde_json::json;
 use useful_api::{
-    MemberGrantApi, MemberGrantFailure, RunnerSignIn, RunnerSignInMethod, RunnerSignInRefusal,
-    RunnerSignInSession, RunnerSignInSessionState as State,
+    MemberGrantApi, MemberGrantFailure, RunnerSignIn, RunnerSignInMethod, RunnerSignInProvider,
+    RunnerSignInRefusal, RunnerSignInSession, RunnerSignInSessionState as State,
 };
 use useful_human_auth::Deployment;
 use zeroize::Zeroizing;
@@ -29,14 +29,27 @@ use crate::exit_code::{ExitCode, OutcomeClass};
 use super::{browser, create::Flow, output, replayed, runner_choice};
 
 pub(super) const CONNECT: &str = "useful account credential connect claude_code --runner RUNNER";
+pub(super) const PASTE_HELP: &str = "Sign in to Codex by pasting the browser redirect address";
 const MAX_CODE_BYTES: usize = 2_000;
 type Control = OperationControl<Option<String>>;
 
-pub(super) const fn method(console: bool) -> RunnerSignInMethod {
-    if console {
-        RunnerSignInMethod::Console
-    } else {
-        RunnerSignInMethod::Claudeai
+pub(super) const fn method(
+    provider: RunnerSignInProvider,
+    console: bool,
+    paste: bool,
+) -> RunnerSignInMethod {
+    match provider {
+        RunnerSignInProvider::ClaudeCode if console => RunnerSignInMethod::Console,
+        RunnerSignInProvider::ClaudeCode => RunnerSignInMethod::Claudeai,
+        RunnerSignInProvider::Codex if paste => RunnerSignInMethod::Browser,
+        RunnerSignInProvider::Codex => RunnerSignInMethod::DeviceCode,
+    }
+}
+
+fn agent_name(provider: RunnerSignInProvider) -> &'static str {
+    match provider {
+        RunnerSignInProvider::ClaudeCode => "Claude Code",
+        RunnerSignInProvider::Codex => "Codex",
     }
 }
 
@@ -44,8 +57,7 @@ pub(super) fn connect(
     deployment: &Deployment,
     flow: &Flow<'_>,
     runner: &str,
-    method: RunnerSignInMethod,
-    sso: bool,
+    provider: RunnerSignInProvider,
 ) -> CommandResult {
     let policy = crate::cli::HttpOptions {
         allow_insecure_http: flow.allow_insecure_http,
@@ -60,7 +72,7 @@ pub(super) fn connect(
             Some(org) => runner_choice::in_organization(deployment, policy, org),
             None => runner_choice::in_active_organizations(deployment, policy),
         },
-        |id| format!("useful account credential connect claude_code --runner {id}"),
+        |id| format!("useful account credential connect {provider} --runner {id}"),
     )? {
         Ok(found) => found.id,
         Err(code) => return Ok(code),
@@ -68,17 +80,19 @@ pub(super) fn connect(
     let output = Events {
         deployment: deployment.fingerprint().api_url().to_owned(),
         runner: runner_id.clone(),
+        provider,
         json: flow.json,
     };
     let held = match flow.with_api(deployment, every_sign_in)? {
-        Ok(sign_ins) => sign_ins
-            .into_iter()
-            .find(|sign_in| sign_in.runner_id == runner_id && sign_in.ended_at.is_none()),
+        Ok(sign_ins) => sign_ins.into_iter().find(|sign_in| {
+            sign_in.runner_id == runner_id
+                && sign_in.provider == provider
+                && sign_in.ended_at.is_none()
+        }),
         Err(failure) => return Ok(output.failure(None, &failure)?),
     };
     if let Some(held) = held {
-        let reconnect =
-            format!("useful account credential reconnect claude_code --runner {runner}");
+        let reconnect = format!("useful account credential reconnect {provider} --runner {runner}");
         if output.json {
             let mut event = output.event(None, "already_signed_in");
             event["signInId"] = json!(held.id);
@@ -87,7 +101,8 @@ pub(super) fn connect(
         } else {
             writeln!(
                 io::stderr().lock(),
-                "error: you already have sign-in {} on {}\n\nSign in again:\n  {reconnect}",
+                "error: you already have a {} sign-in {} on {}\n\nSign in again:\n  {reconnect}",
+                agent_name(provider),
                 held.id,
                 held.runner_name
             )
@@ -95,7 +110,7 @@ pub(super) fn connect(
         }
         return Ok(ExitCode::UsageError);
     }
-    run(deployment, flow, runner_id, method, sso)
+    run(deployment, flow, runner_id, provider)
 }
 
 pub(super) fn every_sign_in(api: &MemberGrantApi) -> Result<Vec<RunnerSignIn>, MemberGrantFailure> {
@@ -109,10 +124,9 @@ pub(super) fn run(
     deployment: &Deployment,
     flow: &Flow<'_>,
     runner: String,
-    method: RunnerSignInMethod,
-    sso: bool,
+    provider: RunnerSignInProvider,
 ) -> CommandResult {
-    run_ceremony(deployment, flow, runner, method, sso, None)
+    run_ceremony(deployment, flow, runner, provider, None)
 }
 
 pub(super) fn reconnect(
@@ -124,6 +138,7 @@ pub(super) fn reconnect(
         let events = Events {
             deployment: deployment.fingerprint().api_url().to_owned(),
             runner: sign_in.runner_id.clone(),
+            provider: sign_in.provider,
             json: flow.json,
         };
         return Ok(events
@@ -134,8 +149,7 @@ pub(super) fn reconnect(
         deployment,
         flow,
         sign_in.runner_id,
-        flow.sign_in_method,
-        flow.sso,
+        sign_in.provider,
         Some(Renewing {
             id: sign_in.id,
             generation: sign_in.generation,
@@ -152,14 +166,20 @@ fn run_ceremony(
     deployment: &Deployment,
     flow: &Flow<'_>,
     runner: String,
-    method: RunnerSignInMethod,
-    sso: bool,
+    provider: RunnerSignInProvider,
     renewing: Option<Renewing>,
 ) -> CommandResult {
     let key = useful_support::generate_idempotency_key().context("generate sign-in request key")?;
+    let method = method(provider, flow.console, flow.paste);
+    let sso = provider == RunnerSignInProvider::ClaudeCode && flow.sso;
+    let label = match provider {
+        RunnerSignInProvider::ClaudeCode => "Claude Code sign-in",
+        RunnerSignInProvider::Codex => "Codex sign-in",
+    };
     let events = Events {
         deployment: deployment.fingerprint().api_url().to_owned(),
         runner,
+        provider,
         json: flow.json,
     };
     let flow = Flow {
@@ -171,7 +191,7 @@ fn run_ceremony(
     let prompt = Arc::new(Prompt::default());
     let abandoned_prompt = Arc::clone(&prompt);
     execute_mutation_with_signal_cleanup(
-        "Claude Code sign-in",
+        label,
         None,
         move |control, stop| {
             let ceremony = Ceremony {
@@ -222,7 +242,8 @@ impl Ceremony {
             replayed(|| {
                 api.create_runner_sign_in_session(
                     &self.events.runner,
-                    Some(method),
+                    self.events.provider,
+                    method,
                     sso.then_some(true),
                     &self.key,
                 )
@@ -254,9 +275,20 @@ impl Ceremony {
                     "code_missing",
                     None,
                     None,
-                    "Enter one line containing the authorization code.",
+                    if method == RunnerSignInMethod::Browser {
+                        "Enter one line containing the browser redirect address."
+                    } else {
+                        "Enter one line containing the authorization code."
+                    },
                     ExitCode::GeneralFailure,
                 )?)
+            }
+            Ok(Err(ExchangeFailure::AddressInvalid)) => {
+                let _ = self.cancel(&session);
+                Ok(self
+                    .events
+                    .address_invalid(&session.id)
+                    .context("write redirect address refusal")?)
             }
             Ok(Err(ExchangeFailure::Api(failure))) => {
                 let _ = self.cancel(&session);
@@ -274,7 +306,21 @@ impl Ceremony {
         session: &mut RunnerSignInSession,
         control: &Control,
     ) -> anyhow::Result<Result<(), ExchangeFailure>> {
+        let mut prompted_for_approval = false;
         while open(session.state) && !control.is_cancelled() {
+            if session.state == State::AwaitingApproval && !prompted_for_approval {
+                let (Some(address), Some(code)) = (&session.authorization_url, &session.user_code)
+                else {
+                    return Ok(Err(invalid().into()));
+                };
+                let opened = self.can_open(address);
+                self.events
+                    .awaiting_approval(session, address, code, opened)?;
+                if opened {
+                    browser::open(address);
+                }
+                prompted_for_approval = true;
+            }
             let observed = if session.state == State::AwaitingCode {
                 self.submit(session, control)?
             } else {
@@ -288,6 +334,11 @@ impl Ceremony {
             *session = next;
         }
         Ok(Ok(()))
+    }
+
+    fn can_open(&self, address: &str) -> bool {
+        provider_address(self.events.provider, address)
+            && browser::available(|name| std::env::var_os(name))
     }
 
     fn observe(
@@ -323,18 +374,23 @@ impl Ceremony {
         else {
             return Ok(Err(invalid().into()));
         };
-        let opened = provider_address(address) && browser::available(|name| std::env::var_os(name));
-        self.events.awaiting_code(&session.id, address, opened)?;
+        let opened = self.can_open(address);
+        let paste = session.method == RunnerSignInMethod::Browser;
+        self.events
+            .awaiting_code(&session.id, address, opened, paste)?;
         if opened {
             browser::open(address);
         }
-        let code = self.prompt.read(control);
+        let code = self.prompt.read(control, paste);
         if control.is_cancelled() {
             return Ok(Ok(None));
         }
         let Ok(code) = code else {
             return Ok(Err(ExchangeFailure::CodeMissing));
         };
+        if paste && !codex_callback_address(&code) {
+            return Ok(Err(ExchangeFailure::AddressInvalid));
+        }
         let Ok(sealed) = useful_runner::seal_sign_in_code(&public, &session.id, &code) else {
             return Ok(Err(invalid().into()));
         };
@@ -403,7 +459,7 @@ impl Ceremony {
                     "signed_in",
                     None,
                     Some(&sign_in),
-                    "✓ Signed in to Claude Code.",
+                    &format!("✓ Signed in to {}.", agent_name(self.events.provider)),
                     ExitCode::Success,
                 )?)
             }
@@ -417,6 +473,7 @@ type Observation = Result<Option<RunnerSignInSession>, ExchangeFailure>;
 
 enum ExchangeFailure {
     CodeMissing,
+    AddressInvalid,
     Api(MemberGrantFailure),
 }
 
@@ -434,8 +491,11 @@ fn checked(
     if observed.id != started.id
         || observed.runner_id != started.runner_id
         || observed.provider != started.provider
+        || observed.method != started.method
+        || observed.sso != started.sso
         || (started.state == State::CodeSubmitted
             && matches!(observed.state, State::Starting | State::AwaitingCode))
+        || (started.state == State::AwaitingApproval && observed.state == State::Starting)
     {
         return Err(invalid().into());
     }
@@ -451,24 +511,46 @@ const fn invalid() -> MemberGrantFailure {
 fn open(state: State) -> bool {
     matches!(
         state,
-        State::Starting | State::AwaitingCode | State::CodeSubmitted
+        State::Starting | State::AwaitingCode | State::AwaitingApproval | State::CodeSubmitted
     )
 }
 
-fn provider_address(address: &str) -> bool {
+fn provider_address(provider: RunnerSignInProvider, address: &str) -> bool {
+    let domains: &[&str] = match provider {
+        RunnerSignInProvider::ClaudeCode => &["claude.ai", "claude.com", "anthropic.com"],
+        RunnerSignInProvider::Codex => &["openai.com", "chatgpt.com"],
+    };
     url::Url::parse(address).is_ok_and(|url| {
         url.scheme() == "https"
             && url.domain().is_some_and(|host| {
-                ["claude.ai", "claude.com", "anthropic.com"]
-                    .into_iter()
-                    .any(|domain| {
-                        host == domain
-                            || host
-                                .strip_suffix(domain)
-                                .is_some_and(|label| label.ends_with('.'))
-                    })
+                domains.iter().any(|&domain| {
+                    host == domain
+                        || host
+                            .strip_suffix(domain)
+                            .is_some_and(|label| label.ends_with('.'))
+                })
             })
     })
+}
+
+fn codex_callback_address(code: &[u8]) -> bool {
+    let Ok(address) = std::str::from_utf8(code) else {
+        return false;
+    };
+    // Check the literal authority and path before URL normalization, as the runner does.
+    let Some((authority, path)) = address
+        .strip_prefix("http://")
+        .and_then(|local| local.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((host, port)) = authority.split_once(':') else {
+        return false;
+    };
+    matches!(host, "localhost" | "127.0.0.1")
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+        && path.split(['?', '#']).next() == Some("auth/callback")
+        && url::Url::parse(address).is_ok()
 }
 
 // The operation runtime receives signals while the worker waits for input. Both the worker and
@@ -512,7 +594,7 @@ impl Prompt {
         }
     }
 
-    fn read(&self, control: &Control) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    fn read(&self, control: &Control, paste: bool) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         let stdin = io::stdin();
         let terminal = stdin.is_terminal();
         if terminal {
@@ -521,13 +603,23 @@ impl Prompt {
         let read = (|| {
             if terminal && !control.is_cancelled() {
                 let mut stderr = io::stderr().lock();
-                stderr.write_all(b"Paste the authorization code: ")?;
+                let prompt = if paste {
+                    "Paste the address your browser was sent to: "
+                } else {
+                    "Paste the authorization code: "
+                };
+                stderr.write_all(prompt.as_bytes())?;
                 stderr.flush()?;
             }
             read_line(&stdin, terminal, control)
         })();
         self.restore(control.is_cancelled() || read.is_err());
-        one_line("authorization code", MAX_CODE_BYTES, read?)
+        let label = if paste {
+            "browser redirect address"
+        } else {
+            "authorization code"
+        };
+        one_line(label, MAX_CODE_BYTES, read?)
     }
 }
 
@@ -585,14 +677,15 @@ fn read_line(
 struct Events {
     deployment: String,
     runner: String,
+    provider: RunnerSignInProvider,
     json: bool,
 }
 
 impl Events {
     fn refuse_ended_sign_in(&self, sign_in: &RunnerSignIn) -> io::Result<ExitCode> {
         let connect = format!(
-            "useful account credential connect claude_code --runner {}",
-            sign_in.runner_id
+            "useful account credential connect {} --runner {}",
+            self.provider, sign_in.runner_id
         );
         if self.json {
             let mut event = self.event(None, "sign_in_ended");
@@ -602,7 +695,8 @@ impl Events {
         } else {
             writeln!(
                 io::stderr().lock(),
-                "error: sign-in {} on {} has ended\n\nStart a new sign-in:\n  {connect}",
+                "error: {} sign-in {} on {} has ended\n\nStart a new sign-in:\n  {connect}",
+                agent_name(self.provider),
                 sign_in.id,
                 sign_in.runner_name,
             )?;
@@ -610,7 +704,13 @@ impl Events {
         Ok(ExitCode::GeneralFailure)
     }
 
-    fn awaiting_code(&self, session: &str, address: &str, opened: bool) -> io::Result<()> {
+    fn awaiting_code(
+        &self,
+        session: &str,
+        address: &str,
+        opened: bool,
+        paste: bool,
+    ) -> io::Result<()> {
         if self.json {
             return write_json_line(&json!({
                 "schemaVersion": 1,
@@ -624,25 +724,83 @@ impl Events {
             }));
         }
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "Open this address to sign in to Claude Code:")?;
+        if paste {
+            writeln!(
+                stdout,
+                "Sign in to Codex by pasting the browser redirect address."
+            )?;
+        }
+        writeln!(
+            stdout,
+            "Open this address to sign in to {}:",
+            agent_name(self.provider)
+        )?;
         writeln!(stdout, "  {address}")?;
+        if paste {
+            writeln!(
+                stdout,
+                "After you approve, your browser is sent to an address on localhost that will not load. Paste that address into this command."
+            )?;
+        }
         stdout.flush()
     }
 
-    fn stopped(&self, session: Option<&str>, signal: ExitCode) -> anyhow::Result<ExitCode> {
-        let (outcome, text) = if signal == ExitCode::Terminated {
-            ("terminated", "Sign-in terminated.")
+    fn awaiting_approval(
+        &self,
+        session: &RunnerSignInSession,
+        address: &str,
+        code: &str,
+        opened: bool,
+    ) -> io::Result<()> {
+        if self.json {
+            let mut event = self.event(Some(&session.id), "awaiting_approval");
+            event["method"] = json!(session.method);
+            event["authorizationUrl"] = json!(address);
+            event["userCode"] = json!(code);
+            event["opened"] = json!(opened);
+            return write_json_line(&event);
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Sign in to {} with a device code.",
+            agent_name(self.provider)
+        )?;
+        writeln!(stdout, "Open {address} and enter {code}.")?;
+        writeln!(
+            stdout,
+            "Enable device code login in ChatGPT security settings or ask your workspace admin to enable it. You can also sign in with --paste."
+        )?;
+        stdout.flush()
+    }
+
+    fn address_invalid(&self, session: &str) -> io::Result<ExitCode> {
+        if self.json {
+            write_json_line(&self.event(Some(session), "address_invalid"))?;
         } else {
-            ("interrupted", "Sign-in interrupted.")
+            writeln!(
+                io::stderr().lock(),
+                "error: invalid browser redirect address\n\nPaste the redirect address from this sign-in. It must use http://localhost or http://127.0.0.1 with a port and the /auth/callback path."
+            )?;
+        }
+        Ok(ExitCode::GeneralFailure)
+    }
+
+    fn stopped(&self, session: Option<&str>, signal: ExitCode) -> anyhow::Result<ExitCode> {
+        let outcome = if signal == ExitCode::Terminated {
+            "terminated"
+        } else {
+            "interrupted"
         };
-        self.result(session, outcome, None, None, text, signal)
+        let text = format!("{} sign-in {outcome}.", agent_name(self.provider));
+        self.result(session, outcome, None, None, &text, signal)
     }
 
     fn ended(&self, session: &RunnerSignInSession) -> anyhow::Result<ExitCode> {
-        let (outcome, text) = match session.state {
-            State::Failed => ("sign_in_failed", "Claude Code sign-in failed."),
-            State::Expired => ("sign_in_expired", "Claude Code sign-in expired."),
-            State::Cancelled => ("sign_in_cancelled", "Claude Code sign-in was cancelled."),
+        let (outcome, ending) = match session.state {
+            State::Failed => ("sign_in_failed", "failed"),
+            State::Expired => ("sign_in_expired", "expired"),
+            State::Cancelled => ("sign_in_cancelled", "was cancelled"),
             _ => return self.failure(Some(&session.id), &invalid()),
         };
         let reason = session.failure_reason.and_then(useful_support::wire_name);
@@ -651,7 +809,7 @@ impl Events {
             outcome,
             reason.as_deref(),
             None,
-            text,
+            &format!("{} sign-in {ending}.", agent_name(self.provider)),
             ExitCode::GeneralFailure,
         )
     }

@@ -52,7 +52,6 @@ const MET: &str = "met";
 /// What meets a requirement, in the order the doctor considers them.
 #[derive(Clone, Copy)]
 enum MetBy {
-    Host,
     Credential,
     Organization,
     Connection,
@@ -61,7 +60,6 @@ enum MetBy {
 impl MetBy {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Host => "host",
             Self::Credential => "credential",
             Self::Organization => "organization",
             Self::Connection => "integration",
@@ -208,7 +206,7 @@ impl<'a> Report<'a> {
         Some(self.grants.as_ref()?.of(requirement.provider()?.kind))
     }
 
-    /// With a runner named, the host's Codex login and the member's usable credentials take precedence.
+    /// With a runner named, the member's usable credentials take precedence.
     /// A coding agent may also be served by an API key or a host declaration; an integration
     /// takes the state of its Cloud read before falling back to the member's grant status.
     fn verdict(&self, requirement: &CredentialRequirement) -> Verdict {
@@ -220,15 +218,6 @@ impl<'a> Report<'a> {
         let title = requirement.kind.title();
         let runner_name = runner.unwrap_or("RUNNER");
         let shortfall = match on_runner {
-            Some(OnRunner::Host) => {
-                return Verdict::met(
-                    MetBy::Host,
-                    "host_login",
-                    format!(
-                        "The host of runner {runner_name} supplies its own {title} login, which the runner uses before a credential."
-                    ),
-                );
-            }
             Some(OnRunner::Grant) => {
                 return Verdict::met(
                     MetBy::Credential,

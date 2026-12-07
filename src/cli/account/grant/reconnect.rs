@@ -1,33 +1,28 @@
 //! `useful account credential reconnect CREDENTIAL`: signs in again to a grant the member holds,
 //! or stores the next version of the member's token credential or secret, keeping its ID. Naming the grant,
-//! the token or the secret is the decision, so it asks nothing. A coding agent's login is read or signed in
-//! to as `create` does and stored as the grant's next generation; an OAuth grant's provider is
-//! consented to, and the account the member consents as decides which grant the consent renews; a
-//! token is read as `connect` reads one.
+//! the token or the secret is the decision. The command also renews runner sign-ins.
 
 use std::path::PathBuf;
 
 use anyhow::anyhow;
 use clap::{ArgGroup, Args};
-use zeroize::Zeroizing;
 
 use crate::cli::integration_token::{self, SecretTarget};
 use crate::cli::{CommandFailure, CommandResult};
 use crate::exit_code::ExitCode;
 use useful_api::{
-    IntegrationToken, IntegrationTokenOwner, MemberGrant, MemberGrantFailure, MemberGrantKind,
+    IntegrationToken, IntegrationTokenOwner, MemberGrant, MemberGrantFailure, RunnerSignInProvider,
     ServedTokenService,
 };
 use useful_human_auth::Deployment;
 
-use super::super::super::secret_file::FileMode;
 use super::consent::{ConsentProvider, Options, write_not_reconnected, write_refusal};
-use super::create::{self, Flow, Login, ProviderArg, Store, first_given};
-use super::{
-    CredentialSelection, GRANT_HELP, GrantArg, RUNNER_HELP, Resolved, material, output, sign_in,
-};
+use super::create::{self, Flow, ProviderArg, first_given};
+use super::{CredentialSelection, GRANT_HELP, GrantArg, RUNNER_HELP, Resolved, output, sign_in};
 
 pub(super) const ABOUT: &str = "Sign in again to a credential you hold, or store the next version of your token credential or secret, keeping its ID";
+const SIGN_IN_OPTIONS_REMEDY: &str =
+    "Use --console or --sso for Claude Code sign-ins and --paste for Codex sign-ins.";
 
 /// What `reconnect` acts on: the member's unrevoked grant, or the member's token with the token
 /// service the deployment serves it as.
@@ -57,12 +52,6 @@ pub(super) struct Command {
     #[arg(long, value_name = "TIME", value_parser = integration_token::parse_expiry, help = integration_token::EXPIRES_HELP)]
     expires_at: Option<String>,
 
-    #[arg(long, group = "source", help = create::LOGIN_HELP)]
-    login: bool,
-
-    #[arg(long, group = "source", help = create::DEVICE_HELP)]
-    device: bool,
-
     #[arg(long, value_name = "PATH", group = "source", help = create::FROM_FILE_HELP)]
     from_file: Option<PathBuf>,
 
@@ -80,6 +69,9 @@ pub(super) struct Command {
     )]
     sso: bool,
 
+    #[arg(long, group = "source", conflicts_with = "secret", help = sign_in::PASTE_HELP)]
+    paste: bool,
+
     #[command(flatten)]
     wait: super::super::super::WaitTimeoutArgs,
 
@@ -94,20 +86,22 @@ pub(super) struct Command {
 }
 
 impl Command {
-    /// Reads the file or stream a source option names, before any request, so that an insecurely
-    /// held or malformed one is refused with exit 2, where the name can name a coding agent's
-    /// grant; then reads the grant or token, refuses an option that does not suit it with exit 2
-    /// before any sign-in or token read, and signs in to it again or stores the token's next
-    /// version.
+    /// Finds the credential, checks its options, and renews it.
     pub(super) fn run(self, deployment: &Deployment) -> CommandResult {
         let target = super::selected(self.grant.clone(), self.secret.clone())
             .ok_or_else(|| anyhow!("choose a credential or --secret KEY"))?;
         super::check_sign_in_runner(&target, self.runner.as_deref())?;
-        if !target.runner_sign_in() {
+        if let Some(agent) = target.agent() {
+            self.refuse_sign_in_options(agent)?;
+        } else if !target.runner_sign_in() {
             Self::refuse_unsuited(
                 "provider",
-                [(self.console, "--console"), (self.sso, "--sso")],
-                || "These options apply to Claude Code sign-ins.".to_owned(),
+                [
+                    (self.console, "--console"),
+                    (self.sso, "--sso"),
+                    (self.paste, "--paste"),
+                ],
+                || SIGN_IN_OPTIONS_REMEDY.to_owned(),
             )?;
         }
         if let GrantArg::Secret(secret) = &target {
@@ -121,24 +115,13 @@ impl Command {
         if target.runner_sign_in() {
             return self.renew_runner_sign_in(deployment, &target);
         }
-        // A provider name that is no coding agent's names an OAuth grant, which takes no source,
-        // or a token, whose `--from-file` is read as a token once it is found.
-        let read = match &target {
-            GrantArg::Provider(_) if !target.native() => None,
-            _ => self.read_login()?,
-        };
         let selection = CredentialSelection::new(&target, &self.org)?;
         let found = match self.read_grant(deployment, &selection)? {
             Ok(found) => found,
             Err(exit) => return Ok(exit),
         };
         match found {
-            Reconnecting::Grant(grant) => match grant.kind {
-                MemberGrantKind::ProviderCredentialKindOAuth => self.reconsent(deployment, &grant),
-                MemberGrantKind::ProviderCredentialKindNative => {
-                    self.renew(deployment, &grant, read)
-                }
-            },
+            Reconnecting::Grant(grant) => self.reconsent(deployment, &grant),
             Reconnecting::Token(token, service) => self.replace_token(deployment, &token, &service),
         }
     }
@@ -148,32 +131,47 @@ impl Command {
             json: self.options.json,
             allow_insecure_http: self.options.http.allow_insecure_http,
             organization: None,
-            device: self.device,
             no_wait: self.no_wait,
             timeout: self.wait.timeout,
             runner: None,
-            sign_in_method: sign_in::method(self.console),
+            console: self.console,
             sso: self.sso,
+            paste: self.paste,
         }
+    }
+
+    fn refuse_sign_in_options(&self, provider: RunnerSignInProvider) -> Result<(), CommandFailure> {
+        let claude = provider == RunnerSignInProvider::ClaudeCode;
+        Self::refuse_unsuited_to(
+            "sign-in",
+            &provider.to_string(),
+            [
+                (self.console && !claude, "--console"),
+                (self.sso && !claude, "--sso"),
+                (self.paste && claude, "--paste"),
+            ],
+            || SIGN_IN_OPTIONS_REMEDY.to_owned(),
+        )
     }
 
     fn renew_runner_sign_in(&self, deployment: &Deployment, target: &GrantArg) -> CommandResult {
         Self::refuse_unsuited_to(
             "sign-in",
-            "Claude Code",
+            "runner",
             [
                 (self.from_file.is_some(), "--from-file"),
-                (self.login, "--login"),
-                (self.device, "--device"),
                 (self.no_wait, "--no-wait"),
                 (self.wait.timeout.is_some(), "--timeout"),
             ],
-            || match target {
-                GrantArg::RunnerSignIn(id) => format!("  useful account credential reconnect {id}"),
-                _ => format!(
-                    "  useful account credential reconnect claude_code --runner {}",
-                    self.runner.as_deref().unwrap_or("RUNNER")
+            || match (target, target.agent()) {
+                (GrantArg::RunnerSignIn(id), _) => {
+                    format!("  useful account credential reconnect {id}")
+                }
+                (_, Some(agent)) => format!(
+                    "  useful account credential reconnect {agent} --runner {}",
+                    self.runner.as_deref().unwrap_or("RUNNER"),
                 ),
+                _ => "  useful account credential reconnect SIGN_IN_ID".to_owned(),
             },
         )?;
         let flow = self.flow();
@@ -187,25 +185,10 @@ impl Command {
             Ok(sign_in) => sign_in,
             Err(exit) => return Ok(exit),
         };
+        self.refuse_sign_in_options(sign_in.provider)?;
         sign_in::reconnect(deployment, &flow, sign_in)
     }
 
-    /// The Codex login `--from-file` names, read and checked before any request.
-    fn read_login(&self) -> Result<Option<Zeroizing<Vec<u8>>>, CommandFailure> {
-        let Some(path) = &self.from_file else {
-            return Ok(None);
-        };
-        material::read_codex_login(path, FileMode::Private)
-            .map(Some)
-            .map_err(|error| CommandFailure::with_exit_code(error, ExitCode::UsageError))
-    }
-
-    /// The unrevoked grant `CREDENTIAL` names, or where a provider name names none the member's
-    /// token of the token service it names, read once the served read names a token service; or
-    /// the exit status of the refusal reported in its place: a revoked grant is
-    /// `credential_not_found`, and a provider that names several grants is refused with exit 2,
-    /// naming them. Before the grant is read its kind is known from its name alone, so a refusal
-    /// is reported as the event of a grant of that kind.
     fn read_grant(
         &self,
         deployment: &Deployment,
@@ -281,11 +264,7 @@ impl Command {
             }
             Err(failure) => {
                 let report = output::report(api_url, &failure);
-                Err(if target.native() {
-                    output::write_import_refusal(api_url, &report, json)?
-                } else {
-                    write_refusal(api_url, None, &report, json)?
-                })
+                Err(write_refusal(api_url, None, &report, json)?)
             }
         })
     }
@@ -332,8 +311,6 @@ impl Command {
             "token credential",
             name,
             [
-                (self.login, "--login"),
-                (self.device, "--device"),
                 (self.no_wait, "--no-wait"),
                 (self.wait.timeout.is_some(), "--timeout"),
             ],
@@ -363,8 +340,6 @@ impl Command {
     fn replace_secret(&self, deployment: &Deployment, target: &SecretTarget) -> CommandResult {
         let argument = target.argument();
         if let Some(option) = first_given([
-            (self.login, "--login"),
-            (self.device, "--device"),
             (self.no_wait, "--no-wait"),
             (self.wait.timeout.is_some(), "--timeout"),
         ]) {
@@ -429,21 +404,13 @@ impl Command {
     /// `--no-wait` it ends once the consent started.
     fn reconsent(&self, deployment: &Deployment, grant: &MemberGrant) -> CommandResult {
         let name = grant.provider.as_str();
-        Self::refuse_unsuited(
-            name,
-            [
-                (self.login, "--login"),
-                (self.device, "--device"),
-                (self.from_file.is_some(), "--from-file"),
-            ],
-            || {
-                format!(
-                    "A {name} credential is signed in to again by the provider's consent:\n  \
+        Self::refuse_unsuited(name, [(self.from_file.is_some(), "--from-file")], || {
+            format!(
+                "A {name} credential is signed in to again by the provider's consent:\n  \
                      useful account credential reconnect {}",
-                    grant.id
-                )
-            },
-        )?;
+                grant.id
+            )
+        })?;
         let flow = self.flow();
         let organization_id = grant.organization_id.as_deref();
         let title = match ProviderArg::from_name(name).and_then(ProviderArg::consent) {
@@ -473,61 +440,5 @@ impl Command {
             }
             _ => Ok(ended.code),
         }
-    }
-
-    /// Stores a coding agent's login as the native grant's next generation, in the grant's own
-    /// runner: the login `read` from the file or stream named, or the coding agent's own
-    /// sign-in, run once the checks `create` makes before one pass.
-    fn renew(
-        &self,
-        deployment: &Deployment,
-        grant: &MemberGrant,
-        read: Option<Zeroizing<Vec<u8>>>,
-    ) -> CommandResult {
-        let api_url = deployment.fingerprint().api_url();
-        let json = self.options.json;
-        let name = grant.provider.as_str();
-        let Some(provider) = ProviderArg::from_name(name).filter(|provider| provider.native())
-        else {
-            let report = output::report(api_url, &MemberGrantFailure::ProviderUnavailable);
-            return Ok(output::write_import_refusal(api_url, &report, json)?);
-        };
-        let again = || format!("useful account credential reconnect {}", grant.id);
-        if provider == ProviderArg::ClaudeCode {
-            return Err(CommandFailure::with_exit_code(
-                anyhow!(
-                    "Cloud takes no Claude Code token. Sign in on a runner:\n  {}",
-                    sign_in::CONNECT
-                ),
-                ExitCode::UsageError,
-            ));
-        }
-        Self::refuse_unsuited(
-            name,
-            [
-                (self.no_wait, "--no-wait"),
-                (self.wait.timeout.is_some(), "--timeout"),
-            ],
-            || {
-                format!(
-                    "A {name} credential is signed in to again by the coding agent's own sign-in, \
-                     which has no consent to wait for:\n  {}",
-                    again()
-                )
-            },
-        )?;
-        let flow = self.flow();
-        let login = match read {
-            Some(material) => Login::Read(material),
-            None => flow.codex_sign_in(),
-        };
-        if !matches!(login, Login::Read(_))
-            && let Err(failure) = flow.with_api(deployment, |api| Flow::check_served(api, name))?
-        {
-            let report = output::report(api_url, &failure);
-            return Ok(output::write_import_refusal(api_url, &report, json)?);
-        }
-        flow.import(deployment, login, Store::Next(grant))
-            .map(|imported| imported.ended.code)
     }
 }

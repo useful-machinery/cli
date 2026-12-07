@@ -14,8 +14,7 @@ use rustix::fs::{AtFlags, Mode, fchmod, mkdirat, unlinkat};
 use rustix::io::Errno;
 
 use super::admission::{
-    CODEX_LOGIN_VARIABLE, CancellationReason, EnvironmentSnapshot, HarnessLoginOutcome,
-    claude_code_stream_json_v1_limits, codex_app_server_v1_limits,
+    CancellationReason, EnvironmentSnapshot, HarnessLoginOutcome, claude_code_stream_json_v1_limits,
 };
 use super::agent::dispatch::production_agent_dispatcher;
 use super::agent::{
@@ -27,10 +26,6 @@ use super::agent::{
 use super::agent_diagnostics::AgentDiagnosticSessionStore;
 use super::cancellation::MINIMUM_CANCELLATION_GRACE;
 use super::claude_code::{ClaudeCodeConfig, LOGIN_CHECK_EFFORT as CLAUDE_CODE_LOGIN_CHECK_EFFORT};
-use super::codex::{
-    CodexConfig, LOGIN_CHECK_EFFORT as CODEX_LOGIN_CHECK_EFFORT,
-    LOGIN_CHECK_MODEL as CODEX_LOGIN_CHECK_MODEL,
-};
 use super::coordinator::CoordinatorClock;
 use super::diagnostic::StepDiagnosticLog;
 use super::document::ClaudeCodeCloudProvider;
@@ -40,7 +35,6 @@ use super::private_staging::open_directory_path;
 use super::process_group::ProcessGuardRegistry;
 use super::runtime::{ActionId, TransitionSequence};
 use crate::claude_code::ValidatedClaudeCodeInstallation;
-use crate::codex::ValidatedCodexInstallation;
 use crate::owned_tree::remove_open_tree_at;
 
 const CHECK_DIRECTORY_PREFIX: &str = "useful-login-check-";
@@ -138,38 +132,7 @@ where
         login_variables: cloud_provider.selectors(),
         environment,
     };
-    check_login(launch, bound, clock, "").await
-}
-
-/// Checks the Codex login whose home `environment` carries in `CODEX_HOME`, as
-/// `check_claude_code_login` does; `client_version` is the version the adapter
-/// introduces itself with to the App Server.
-pub async fn check_codex_login<Clock>(
-    installation: &ValidatedCodexInstallation,
-    environment: EnvironmentSnapshot,
-    bound: Duration,
-    clock: Clock,
-    client_version: &str,
-) -> HarnessLoginCheck
-where
-    Clock: CoordinatorClock,
-{
-    let adapter = AdmittedAgentAdapter::new(
-        AgentCompatibilityProfile::CodexAppServerV1,
-        installation.executable().to_owned(),
-        Arc::from(installation.version().as_str()),
-        CodexConfig {
-            model: CODEX_LOGIN_CHECK_MODEL.to_owned(),
-            effort: CODEX_LOGIN_CHECK_EFFORT.to_owned(),
-        },
-    );
-    let launch = CheckLaunch {
-        adapter,
-        limits: codex_app_server_v1_limits(),
-        login_variables: &[CODEX_LOGIN_VARIABLE],
-        environment,
-    };
-    check_login(launch, bound, clock, client_version).await
+    check_login(launch, bound, clock).await
 }
 
 struct CheckLaunch<Configuration, Limits> {
@@ -183,7 +146,6 @@ async fn check_login<Clock, Configuration, Limits>(
     launch: CheckLaunch<Configuration, Limits>,
     bound: Duration,
     clock: Clock,
-    client_version: &str,
 ) -> HarnessLoginCheck
 where
     Clock: CoordinatorClock,
@@ -212,7 +174,7 @@ where
         CHECK_DIAGNOSTIC_BYTES,
         clock.clone(),
         NoopExecutionObserver,
-        client_version,
+        "",
     ) {
         Ok(dispatcher) => dispatcher,
         Err(error) => return no_answer_preparing(HarnessLoginCheckStage::Adapter, error.kind()),

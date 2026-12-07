@@ -50,10 +50,9 @@ pub(crate) use control::control_timeout;
 pub use retirement::{Retirement, RetirementCause};
 #[cfg(test)]
 pub(crate) use test_support::{
-    FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL, FAKE_GRANT_ID, FAKE_GRANT_TOKEN_SENTINEL,
-    FakeAgentLoginCloud, FakeGrantToken, FakeLoginCheck, SleepRelease, controlled_sleeper,
-    fake_agent_login_material, fake_codex_authorized, fake_grant_expiry, fake_grant_token,
-    with_bound, with_watchdog,
+    FAKE_GRANT_ID, FAKE_GRANT_TOKEN_SENTINEL, FakeAgentLoginCloud, FakeGrantToken, FakeLoginCheck,
+    SleepRelease, controlled_sleeper, fake_grant_expiry, fake_grant_token, with_bound,
+    with_watchdog,
 };
 
 use crate::agent_login::check::ProgramLoginCheck;
@@ -1096,13 +1095,9 @@ async fn run_until_cancelled(
         config.log_directory().map(Path::to_path_buf),
     );
     let agent_login_setup = if let Some(state) = config.state_access() {
-        // A login is checked with the programs `serve` validated when it
-        // started.
+        // A declared host credential is checked with the validated Claude Code binary.
         let check = ProgramLoginCheck::new(
             config.claude_code_installation().cloned(),
-            config.codex_installation().cloned(),
-            state.path(),
-            service_version,
             execution::RunnerExecutionClock,
         );
         let dependencies = SetupDependencies::enrolled(
@@ -1111,13 +1106,17 @@ async fn run_until_cancelled(
             state.path(),
             Arc::clone(&recorder),
         );
-        let program = config
+        let claude = config
             .claude_code_installation()
             .map(|installation| SignInProgram::new(installation.executable()));
-        let dependencies = tokio::task::spawn_blocking(move || dependencies.with_sign_ins(program))
-            .await
-            .map_err(|_| ServiceError::BuildRuntime)?
-            .map_err(ServiceError::StepIsolationDirectory)?;
+        let codex = config
+            .codex_installation()
+            .map(|installation| SignInProgram::codex(installation.executable()));
+        let dependencies =
+            tokio::task::spawn_blocking(move || dependencies.with_sign_ins(claude, codex))
+                .await
+                .map_err(|_| ServiceError::BuildRuntime)?
+                .map_err(ServiceError::StepIsolationDirectory)?;
         Some(dependencies)
     } else {
         None
@@ -6804,7 +6803,7 @@ mod tests {
                 first_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(first_hello["payload"]["credentialRoutes"], 6);
+            assert_eq!(first_hello["payload"]["credentialRoutes"], 7);
             let first_sequence = first_hello["sequence"]
                 .as_u64()
                 .expect("first opening sequence");
@@ -6857,7 +6856,7 @@ mod tests {
                 second_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(second_hello["payload"]["credentialRoutes"], 6);
+            assert_eq!(second_hello["payload"]["credentialRoutes"], 7);
         });
 
         let (sleeper, mut sleep_requests) = controlled_sleeper();
@@ -8412,23 +8411,19 @@ mod tests {
     mod agent_login_setup {
         use std::fs;
         use std::os::unix::fs::PermissionsExt as _;
-        use std::path::PathBuf;
         use std::sync::Arc;
         use std::time::Duration;
 
-        use futures_util::{SinkExt as _, StreamExt as _};
+        use futures_util::SinkExt as _;
         use tokio_tungstenite::tungstenite::Message;
 
         use super::super::source::test_support::unavailable_source_broker;
         use super::super::test_support::{
-            ConfigFixture, ControlledShutdownTrigger, FAKE_AGENT_LOGIN_SENTINEL,
-            FakeAgentLoginCloud, ScriptedConnection, SleepRelease, accept_fixture_socket,
-            assignment_offer, assignment_prepare, begin_assignment_preparation,
-            controlled_shutdown, controlled_sleeper, deterministic_frame_source,
-            effect_acknowledgement, effect_observation_acknowledgement, fake_agent_login_material,
-            fake_agent_login_setup, fake_codex_answer, fake_codex_authorized, fixture_listener,
-            observation_acknowledgement, scripted_connector, sleep_request, welcome,
-            welcome_with_credential_mode, with_bound, with_watchdog,
+            ConfigFixture, ControlledShutdownTrigger, FakeAgentLoginCloud, ScriptedConnection,
+            SleepRelease, controlled_shutdown, controlled_sleeper, deterministic_frame_source,
+            fake_agent_login_setup, fixture_listener, observation_acknowledgement,
+            scripted_connector, sleep_request, welcome, welcome_with_credential_mode, with_bound,
+            with_watchdog,
         };
         use super::super::workspace::WorkRootLease;
         use super::super::{
@@ -8436,24 +8431,16 @@ mod tests {
             JoinKeyMode, RejoinAnswer, ServiceEnd, ServiceError, WebSocketConnector,
             run_connection_loop_in_mode,
         };
-        use super::{
-            acknowledge_runner_frame, held_join_key, next_semantic_assignment_frame,
-            refuse_every_upgrade,
-        };
-        use crate::agent_login::cloud::{CloudFailure, LoginStatus};
-        use crate::agent_login::readiness::{LoginReadiness, ReadinessDocument, readiness_path};
-        use crate::control_protocol::{AgentLoginProvider, AgentLoginState, CredentialMode};
+        use super::{held_join_key, refuse_every_upgrade};
+        use crate::control_protocol::CredentialMode;
         use crate::credential::test_credential;
-        use crate::telemetry::{TestCapture, test_recorder};
-
-        const SETUP_RECORD: &str = "runner.agent_login_setup";
+        use crate::telemetry::test_recorder;
 
         /// A serving runner whose agent-login setup asks `cloud`, on the
         /// controlled sleeper, with its own `HOME` and state directory.
         struct SetupService {
-            home: tempfile::TempDir,
-            state: tempfile::TempDir,
-            capture: TestCapture,
+            _home: tempfile::TempDir,
+            _state: tempfile::TempDir,
             sleeps: tokio::sync::mpsc::UnboundedReceiver<(Duration, SleepRelease)>,
             pending_setup: Option<SleepRelease>,
             task: tokio::task::JoinHandle<Result<ServiceEnd, ServiceError>>,
@@ -8485,7 +8472,7 @@ mod tests {
                     .expect("private state directory");
                 let frame_source = deterministic_frame_source();
                 let boot_id = frame_source.public_id("rbt_");
-                let (recorder, capture) = test_recorder(&boot_id);
+                let (recorder, _capture) = test_recorder(&boot_id);
                 let (sleeper, sleeps) = controlled_sleeper();
                 let (mut shutdown, shutdown_trigger) = controlled_shutdown();
                 let dependencies = ConnectionLoopDependencies {
@@ -8519,9 +8506,8 @@ mod tests {
                     .await
                 });
                 Self {
-                    home,
-                    state,
-                    capture,
+                    _home: home,
+                    _state: state,
                     sleeps,
                     pending_setup: None,
                     task,
@@ -8549,62 +8535,12 @@ mod tests {
                 self.pass_ended().await;
             }
 
-            fn auth_path(&self) -> PathBuf {
-                self.state
-                    .path()
-                    .join(".runner-agent-login/codex-logins")
-                    .join(crate::service::FAKE_AGENT_LOGIN_ID)
-                    .join("auth.json")
-            }
-
-            fn installed_material(&self) -> Option<Vec<u8>> {
-                fs::read(self.auth_path()).ok()
-            }
-
-            fn codex(&self) -> LoginReadiness {
-                self.recorded_codex().expect("codex readiness")
-            }
-
-            fn recorded_codex(&self) -> Option<LoginReadiness> {
-                ReadinessDocument::load(&readiness_path(
-                    &self.state.path().join("runner-state.json"),
-                ))
-                .expect("read readiness")
-                .and_then(|document| document.login(AgentLoginProvider::Codex).cloned())
-            }
-
-            fn generation(&self) -> Option<u64> {
-                self.codex()
-                    .installation()
-                    .map(|installation| installation.generation)
-            }
-
-            fn setup_records(&self) -> Vec<serde_json::Map<String, serde_json::Value>> {
-                self.capture
-                    .events()
-                    .into_iter()
-                    .filter(|event| event["event.name"] == SETUP_RECORD)
-                    .collect()
-            }
-
             async fn stop(self) {
                 self.shutdown.notify_one();
                 let _ = with_watchdog(self.task)
                     .await
                     .expect("runner ignored controlled shutdown");
             }
-        }
-
-        fn assert_no_material_outside_the_login(service: &SetupService) {
-            let readiness = fs::read_to_string(readiness_path(
-                &service.state.path().join("runner-state.json"),
-            ))
-            .expect("read readiness document");
-            assert!(!readiness.contains(FAKE_AGENT_LOGIN_SENTINEL));
-            let records = serde_json::to_string(&service.capture.records()).unwrap();
-            assert!(!records.contains(FAKE_AGENT_LOGIN_SENTINEL));
-            let spans = format!("{:?}", service.capture.spans());
-            assert!(!spans.contains(FAKE_AGENT_LOGIN_SENTINEL));
         }
 
         async fn next_text(
@@ -8648,7 +8584,7 @@ mod tests {
 
         #[tokio::test]
         async fn the_schedule_makes_its_first_setup_once_cloud_first_welcomes_the_runner() {
-            let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
+            let cloud = FakeAgentLoginCloud::new();
             let (connector, mut attempts) = scripted_connector(Default::default());
             let mut service = SetupService::spawn(
                 "ws://127.0.0.1:1/v1/runner/connect",
@@ -8663,7 +8599,7 @@ mod tests {
 
             // Connected but not yet welcomed, the runner has made no setup
             // and waits for no next one.
-            assert_eq!(cloud.status_requests(), 0);
+            assert_eq!(cloud.declaration_reports().len(), 0);
             let mut waiting = Vec::new();
             while let Ok((duration, release)) = service.sleeps.try_recv() {
                 assert_ne!(duration, AGENT_LOGIN_SETUP_INTERVAL);
@@ -8676,19 +8612,14 @@ mod tests {
                 hello["sequence"].as_u64().unwrap(),
             ));
             service.pass_ended().await;
-            assert!(cloud.status_requests() >= 1);
-            assert_eq!(service.codex().state, AgentLoginState::Ready);
-            assert_eq!(
-                service.installed_material(),
-                Some(fake_agent_login_material(1))
-            );
+            assert!(!cloud.declaration_reports().is_empty());
             drop(waiting);
             service.stop().await;
         }
 
         #[tokio::test]
         async fn sign_in_waiting_requests_a_setup_pass_before_the_interval() {
-            let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
+            let cloud = FakeAgentLoginCloud::new();
             let (connector, mut attempts) = scripted_connector(Default::default());
             let mut service = SetupService::spawn(
                 "ws://127.0.0.1:1/v1/runner/connect",
@@ -8697,7 +8628,7 @@ mod tests {
             );
             let connection = welcomed(&mut attempts, None).await;
             service.pass_ended().await;
-            let requests = cloud.status_requests();
+            let requests = cloud.declaration_reports().len();
 
             let waiting = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -8705,13 +8636,13 @@ mod tests {
             ));
             connection.inbound.send(Message::Text(waiting.into()));
             service.pass_ended().await;
-            assert!(cloud.status_requests() > requests);
+            assert!(cloud.declaration_reports().len() > requests);
             service.stop().await;
         }
 
         #[tokio::test]
         async fn a_runner_welcomed_in_host_asks_cloud_nothing_at_any_setup() {
-            let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
+            let cloud = FakeAgentLoginCloud::new();
             let (connector, mut attempts) = scripted_connector(Default::default());
             let mut service = SetupService::spawn(
                 "ws://127.0.0.1:1/v1/runner/connect",
@@ -8725,239 +8656,8 @@ mod tests {
             service.next_pass().await;
             service.next_pass().await;
 
-            assert_eq!(cloud.status_requests(), 0);
-            assert_eq!(cloud.deliveries(), 0);
-            assert_eq!(service.installed_material(), None);
-            assert_eq!(service.codex().state, AgentLoginState::ForeignLogin);
+            assert_eq!(cloud.declaration_reports().len(), 0);
             service.stop().await;
-        }
-
-        #[tokio::test]
-        async fn starting_installs_an_authorized_login_without_holding_up_the_connection() {
-            let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-            let status_held = cloud.hold_next_status();
-            let (connector, mut attempts) = scripted_connector(Default::default());
-            let mut service = SetupService::spawn(
-                "ws://127.0.0.1:1/v1/runner/connect",
-                connector,
-                Arc::clone(&cloud),
-            );
-
-            // Cloud has not answered setup, and the runner is connecting.
-            let mut connection = with_watchdog(attempts.recv())
-                .await
-                .expect("the runner did not connect while setup waited")
-                .expect("connection attempt");
-            let hello = next_text(&mut connection.outbound, "hello").await;
-            assert_eq!(hello["type"], "hello");
-            connection.inbound.send(welcome());
-            connection.inbound.send(observation_acknowledgement(
-                hello["messageId"].as_str().unwrap(),
-                hello["sequence"].as_u64().unwrap(),
-            ));
-            assert_eq!(cloud.status_requests(), 0);
-            drop(status_held);
-            service.pass_ended().await;
-
-            assert_eq!(
-                service.installed_material(),
-                Some(fake_agent_login_material(1))
-            );
-            assert_eq!(
-                fs::metadata(service.auth_path())
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-            assert_eq!(service.codex().state, AgentLoginState::Ready);
-            assert_eq!(service.generation(), Some(1));
-            let records = service.setup_records();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0]["um.agent_login.codex.state"], "delivered");
-            assert_eq!(records[0]["um.agent_login.codex.generation"], 1);
-            assert_eq!(records[0]["um.outcome"], "success");
-
-            // Five minutes later, with no assignment, setup runs again; it
-            // finds the installed generation and changes nothing.
-            service.next_pass().await;
-            assert_eq!(cloud.status_requests(), 3);
-            assert_eq!(cloud.deliveries(), 1);
-            assert_eq!(service.codex().state, AgentLoginState::Ready);
-            assert_eq!(service.setup_records().len(), 1);
-            assert_no_material_outside_the_login(&service);
-            service.stop().await;
-        }
-
-        #[tokio::test]
-        async fn cloud_recovery_sets_up_an_unheld_login_during_assignment_preparation() {
-            let cloud = FakeAgentLoginCloud::new(Err(CloudFailure::Transport));
-            let (connector, mut attempts) = scripted_connector(Default::default());
-            let mut service = SetupService::spawn(
-                "ws://127.0.0.1:1/v1/runner/connect",
-                connector,
-                Arc::clone(&cloud),
-            );
-            // The runner still connects and serves.
-            let mut connection = welcomed(&mut attempts, None).await;
-            service.pass_ended().await;
-            // Nothing was authorized, so an unanswered Cloud changes
-            // nothing.
-            assert_eq!(service.recorded_codex(), None);
-            assert!(service.setup_records().is_empty());
-
-            // It takes an assignment.
-            connection.inbound.send(assignment_offer());
-            let offered = next_text(&mut connection.outbound, "effect_acknowledged").await;
-            let preparing = next_text(&mut connection.outbound, "assignment_preparing").await;
-
-            // Cloud recovers while the runner still holds the assignment
-            // at preparation, before any step can lease the Codex login.
-            cloud.answer(fake_codex_authorized(1));
-            service.next_pass().await;
-            assert_eq!(cloud.deliveries(), 1);
-            assert_eq!(
-                service.installed_material(),
-                Some(fake_agent_login_material(1))
-            );
-            assert_eq!(service.codex().state, AgentLoginState::Ready);
-            assert_eq!(service.generation(), Some(1));
-
-            // A runner holding a preparation stops only once Cloud has its
-            // answer, so let the assignment go before stopping: with no
-            // source broker it rejects the preparation.
-            let acknowledge = |frame: &serde_json::Value| {
-                connection.inbound.send(effect_observation_acknowledgement(
-                    frame["messageId"].as_str().unwrap(),
-                    frame["sequence"].as_u64().unwrap(),
-                ));
-            };
-            acknowledge(&offered);
-            acknowledge(&preparing);
-            connection.inbound.send(assignment_prepare());
-            let rejection = next_text(&mut connection.outbound, "assignment_rejected").await;
-            acknowledge(&rejection);
-            service.stop().await;
-        }
-
-        #[tokio::test]
-        async fn an_ended_login_is_removed_and_an_unrecorded_one_is_the_runners_own() {
-            let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-            let (connector, mut attempts) = scripted_connector(Default::default());
-            let mut service = SetupService::spawn(
-                "ws://127.0.0.1:1/v1/runner/connect",
-                connector,
-                Arc::clone(&cloud),
-            );
-            let _connection = welcomed(&mut attempts, None).await;
-            service.pass_ended().await;
-            assert_eq!(service.generation(), Some(1));
-
-            let ended = [
-                (fake_codex_answer(LoginStatus::Revoked), "revoked"),
-                (
-                    fake_codex_answer(LoginStatus::Unauthorized),
-                    "not_authorized",
-                ),
-                (Ok(Vec::new()), "not_authorized"),
-            ];
-            for (generation, (answer, state)) in (2..).zip(ended) {
-                cloud.answer(answer);
-                service.next_pass().await;
-                assert_eq!(service.installed_material(), None, "{state}");
-                assert_eq!(service.codex().state.as_str(), state);
-                assert_eq!(service.generation(), None);
-                let records = service.setup_records();
-                let last = records.last().unwrap();
-                assert_eq!(last["um.agent_login.codex.state"], state);
-                assert!(last.get("um.agent_login.codex.generation").is_none());
-
-                cloud.answer(fake_codex_authorized(generation));
-                service.next_pass().await;
-                assert_eq!(
-                    service.installed_material(),
-                    Some(fake_agent_login_material(generation))
-                );
-                assert_eq!(service.generation(), Some(generation));
-            }
-
-            // A file in the runner's directory it has no record of is its
-            // own: replaced by a delivery, and removed when the login ends.
-            cloud.answer(Ok(Vec::new()));
-            service.next_pass().await;
-            // The ending removed the whole Codex home.
-            fs::create_dir_all(service.auth_path().parent().unwrap()).unwrap();
-            fs::write(service.auth_path(), b"{\"unrecorded\":true}").unwrap();
-            cloud.answer(fake_codex_authorized(5));
-            service.next_pass().await;
-            assert_eq!(service.codex().state, AgentLoginState::Ready);
-            assert_eq!(
-                service.installed_material(),
-                Some(fake_agent_login_material(5))
-            );
-            cloud.answer(fake_codex_answer(LoginStatus::Revoked));
-            service.next_pass().await;
-            assert_eq!(service.codex().state, AgentLoginState::Revoked);
-            assert_eq!(service.installed_material(), None);
-            assert_eq!(fs::read_dir(service.home.path()).unwrap().count(), 0);
-            assert_no_material_outside_the_login(&service);
-            service.stop().await;
-        }
-
-        #[tokio::test]
-        async fn scheduled_setup_removes_a_revoked_login_before_an_assignment_without_a_hold_ends()
-        {
-            let (listener, endpoint) = fixture_listener().await;
-            let (offer_sent, offer) = tokio::sync::oneshot::channel::<()>();
-            let (held_sent, held) = tokio::sync::oneshot::channel();
-            let (release_sent, release) = tokio::sync::oneshot::channel::<()>();
-            let (released_sent, released) = tokio::sync::oneshot::channel();
-            let gateway = tokio::spawn(async move {
-                let mut socket = accept_fixture_socket(&listener).await;
-                let Some(Ok(Message::Text(hello))) = socket.next().await else {
-                    panic!("the runner sent no hello");
-                };
-                let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
-                socket.send(welcome()).await.unwrap();
-                socket
-                    .send(observation_acknowledgement(
-                        hello["messageId"].as_str().unwrap(),
-                        hello["sequence"].as_u64().unwrap(),
-                    ))
-                    .await
-                    .unwrap();
-                offer.await.unwrap();
-                socket.send(assignment_offer()).await.unwrap();
-                let offered = effect_acknowledgement(&mut socket).await;
-                acknowledge_runner_frame(&mut socket, &offered, "acknowledge offer").await;
-                held_sent.send(()).unwrap();
-                release.await.unwrap();
-                let prepare = begin_assignment_preparation(&mut socket).await;
-                acknowledge_runner_frame(&mut socket, &prepare, "acknowledge prepare").await;
-                let rejection =
-                    next_semantic_assignment_frame(&mut socket, "assignment_rejected", true).await;
-                acknowledge_runner_frame(&mut socket, &rejection, "acknowledge rejection").await;
-                released_sent.send(()).unwrap();
-                while let Some(Ok(_)) = socket.next().await {}
-            });
-            let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-            let mut service =
-                SetupService::spawn(&endpoint, WebSocketConnector, Arc::clone(&cloud));
-            service.pass_ended().await;
-            assert_eq!(service.generation(), Some(1));
-            offer_sent.send(()).unwrap();
-            with_watchdog(held).await.unwrap().unwrap();
-
-            cloud.answer(fake_codex_answer(LoginStatus::Revoked));
-            service.next_pass().await;
-            assert_eq!(service.installed_material(), None);
-            assert_eq!(service.codex().state, AgentLoginState::Revoked);
-
-            release_sent.send(()).unwrap();
-            with_watchdog(released).await.unwrap().unwrap();
-            service.stop().await;
-            gateway.abort();
         }
 
         /// How long a rejoined service has to stay running while its setup's
@@ -8978,8 +8678,8 @@ mod tests {
         impl HeldRejoin {
             async fn start() -> Self {
                 let (listener, endpoint) = fixture_listener().await;
-                let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-                let (held, arrival) = cloud.hold_next_status_arrival();
+                let cloud = FakeAgentLoginCloud::new();
+                let (held, arrival) = cloud.hold_next_declaration();
                 let (join_key, calls) = held_join_key(&[RejoinAnswer::Rejoined]);
                 let mut service = SetupService::spawn_in_mode(
                     &endpoint,
@@ -9041,9 +8741,7 @@ mod tests {
                 "rbt_00000000000000000000000009",
             )
             .expect("the ended service's setup still holds its work root");
-            // The ended setup asked Cloud for no delivery after its request.
-            assert_eq!(cloud.status_requests(), 1);
-            assert_eq!(cloud.deliveries(), 0);
+            assert_eq!(cloud.declaration_reports().len(), 1);
             server.abort();
         }
 

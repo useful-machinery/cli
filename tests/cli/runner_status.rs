@@ -687,44 +687,10 @@ fn runner_status_prints_the_credential_mode_the_runner_goes_by() {
     assert!(credential_mode_lines(&stdout).is_empty(), "{stdout}");
 }
 
-// Both `foreign_login` steps name the command an owner uses to change the credential mode.
-// The `host` step identifies the active mode.
-#[test]
-fn runner_status_names_the_credential_mode_beside_foreign_login_in_host() {
-    let in_host = run_status_with_response(
-        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentialMode\":\"host\",\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"codex\",\"state\":\"foreign_login\",\"checkedAt\":\"2026-11-12T01:00:00Z\"}],\"logins\":[]}}}\n",
-    );
-    let no_mode = run_status_with_response(
-        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"codex\",\"state\":\"foreign_login\",\"checkedAt\":\"2026-11-12T01:00:00Z\"}],\"logins\":[]}}}\n",
-    );
-
-    assert!(in_host.status.success(), "{in_host:?}");
-    assert!(no_mode.status.success(), "{no_mode:?}");
-    let in_host = String::from_utf8(in_host.stdout).unwrap();
-    let no_mode = String::from_utf8(no_mode.stdout).unwrap();
-    for stdout in [&in_host, &no_mode] {
-        super::runner_agent_login::assert_provider_lines(
-            stdout,
-            &[("codex", "foreign_login", "not_delivered")],
-        );
-    }
-    let step =
-        |stdout| super::runner_agent_login::printed_step(stdout, "codex", "resolve_service_login");
-    assert!(
-        step(&in_host).contains("`useful runner credentials`"),
-        "{in_host}"
-    );
-    assert!(
-        step(&no_mode).contains("`useful runner credentials`"),
-        "{no_mode}"
-    );
-    assert_ne!(step(&in_host), step(&no_mode), "{in_host}");
-}
-
 #[test]
 fn runner_status_prints_each_provider_readiness_once_the_runner_has_set_up() {
     let output = run_status_with_response(
-        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"codex\",\"state\":\"delivered\",\"checkedAt\":\"2026-11-12T01:00:00Z\"},{\"provider\":\"claude_code\",\"state\":\"foreign_login\",\"checkedAt\":\"2026-11-12T01:00:00Z\"},{\"provider\":\"github\",\"state\":\"delivered\",\"credentialId\":\"pgr_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":4,\"expiresAt\":\"2026-11-12T09:00:00Z\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"gitlab\",\"state\":\"cloud_unavailable\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"linear\",\"state\":\"not_delivered\"}],\"logins\":[{\"state\":\"delivered\",\"credentialId\":\"agl_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":3,\"installedAt\":\"2026-11-12T00:55:00Z\"}]}}}\n",
+        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"github\",\"state\":\"delivered\",\"credentialId\":\"pgr_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":4,\"expiresAt\":\"2026-11-12T09:00:00Z\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"gitlab\",\"state\":\"cloud_unavailable\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"linear\",\"state\":\"not_delivered\"}]}}}\n",
     );
 
     assert!(output.status.success());
@@ -738,12 +704,9 @@ fn runner_status_prints_each_provider_readiness_once_the_runner_has_set_up() {
     ]
     .concat();
     assert!(stdout.starts_with(&expected), "{stdout}");
-    // A delivered provider without a recorded successful check is unverified.
     super::runner_agent_login::assert_provider_lines(
         &stdout,
         &[
-            ("codex", "delivered", "unverified"),
-            ("claude_code", "foreign_login", "not_delivered"),
             ("github", "delivered", "ready"),
             ("gitlab", "cloud_unavailable", "not_delivered"),
             ("linear", "not_delivered", "not_delivered"),
@@ -766,7 +729,7 @@ fn runner_status_prints_each_provider_readiness_once_the_runner_has_set_up() {
 
 #[test]
 fn runner_status_prints_each_cloud_provider_declaration() {
-    let output = run_status_with_response(br#"{"schemaVersion":1,"outcome":"ok","status":{"processState":"running","bootId":"rbt_01k0z6r1w8f4jy2m7q9v3x5abc","uptimeMilliseconds":10000,"connectionState":"connected","assignmentCounts":{"preparing":0,"accepted":0,"running":0,"finishing":0,"reporting":0},"credentials":{"updatedAt":"2026-11-12T01:00:00Z","providers":[],"declarations":[{"id":"hcd_00000000000000000000000001","cloudProvider":"bedrock","state":"found","lastUse":"accepted","lastUseAt":"2026-11-12T00:55:00Z"},{"id":"hcd_00000000000000000000000002","cloudProvider":"vertex","state":"not_found"}],"logins":[]}}}
+    let output = run_status_with_response(br#"{"schemaVersion":1,"outcome":"ok","status":{"processState":"running","bootId":"rbt_01k0z6r1w8f4jy2m7q9v3x5abc","uptimeMilliseconds":10000,"connectionState":"connected","assignmentCounts":{"preparing":0,"accepted":0,"running":0,"finishing":0,"reporting":0},"credentials":{"updatedAt":"2026-11-12T01:00:00Z","providers":[],"declarations":[{"id":"hcd_00000000000000000000000001","cloudProvider":"bedrock","state":"found","lastUse":"accepted","lastUseAt":"2026-11-12T00:55:00Z"},{"id":"hcd_00000000000000000000000002","cloudProvider":"vertex","state":"not_found"}]}}}
 "#);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -791,7 +754,7 @@ fn runner_status_prints_each_cloud_provider_declaration() {
 #[test]
 fn runner_status_prints_each_recorded_source_beside_its_provider() {
     let output = run_status_with_response(
-        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"codex\",\"state\":\"delivered\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"source\":\"credential\"},{\"provider\":\"claude_code\",\"state\":\"not_authorized\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"source\":\"host\"},{\"provider\":\"github\",\"state\":\"not_delivered\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\",\"source\":\"host\"},{\"provider\":\"gitlab\",\"state\":\"not_authorized\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\"},{\"provider\":\"linear\",\"state\":\"not_delivered\"}],\"logins\":[{\"state\":\"delivered\",\"credentialId\":\"agl_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":3,\"installedAt\":\"2026-11-12T00:55:00Z\"}]}}}\n",
+        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"github\",\"state\":\"not_delivered\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\",\"source\":\"host\"},{\"provider\":\"gitlab\",\"state\":\"not_authorized\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\"},{\"provider\":\"linear\",\"state\":\"not_delivered\"}]}}}\n",
     );
 
     assert!(output.status.success(), "{output:?}");
@@ -799,20 +762,12 @@ fn runner_status_prints_each_recorded_source_beside_its_provider() {
     super::runner_agent_login::assert_provider_lines(
         &stdout,
         &[
-            ("codex", "delivered", "unverified"),
-            ("claude_code", "not_authorized", "not_delivered"),
             ("github", "not_delivered", "not_delivered"),
             ("gitlab", "not_authorized", "not_delivered"),
             ("linear", "not_delivered", "not_delivered"),
         ],
     );
-    for (provider, source) in [
-        ("codex", Some("credential")),
-        ("claude_code", Some("host")),
-        ("github", Some("host")),
-        ("gitlab", None),
-        ("linear", None),
-    ] {
+    for (provider, source) in [("github", Some("host")), ("gitlab", None), ("linear", None)] {
         assert_eq!(
             super::runner_agent_login::printed_source(&stdout, provider),
             source,
@@ -825,7 +780,7 @@ fn runner_status_prints_each_recorded_source_beside_its_provider() {
 #[test]
 fn runner_status_prints_an_ended_oauth_entry_as_of_its_run_and_not_as_current() {
     let output = run_status_with_response(
-        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T02:00:00Z\",\"providers\":[{\"provider\":\"github\",\"state\":\"delivered\",\"credentialId\":\"pgr_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":4,\"expiresAt\":\"2026-11-12T09:00:00Z\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true,\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\",\"endedAt\":\"2026-11-12T02:00:00Z\"},{\"provider\":\"gitlab\",\"state\":\"revoked\",\"checkedAt\":\"2026-11-12T01:30:00Z\",\"selected\":true,\"endedAt\":\"2026-11-12T02:00:00Z\"},{\"provider\":\"linear\",\"state\":\"delivered\",\"credentialId\":\"pgr_01k0z6r1w8f4jy2m7q9v3x5abd\",\"generation\":1,\"expiresAt\":\"2026-11-12T09:00:00Z\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true,\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abq\"}],\"logins\":[]}}}\n",
+        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T02:00:00Z\",\"providers\":[{\"provider\":\"github\",\"state\":\"delivered\",\"credentialId\":\"pgr_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":4,\"expiresAt\":\"2026-11-12T09:00:00Z\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true,\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abp\",\"endedAt\":\"2026-11-12T02:00:00Z\"},{\"provider\":\"gitlab\",\"state\":\"revoked\",\"checkedAt\":\"2026-11-12T01:30:00Z\",\"selected\":true,\"endedAt\":\"2026-11-12T02:00:00Z\"},{\"provider\":\"linear\",\"state\":\"delivered\",\"credentialId\":\"pgr_01k0z6r1w8f4jy2m7q9v3x5abd\",\"generation\":1,\"expiresAt\":\"2026-11-12T09:00:00Z\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true,\"runId\":\"run_01k0z6r1w8f4jy2m7q9v3x5abq\"}]}}}\n",
     );
 
     assert!(output.status.success());
@@ -867,7 +822,7 @@ fn runner_status_prints_an_ended_oauth_entry_as_of_its_run_and_not_as_current() 
 #[test]
 fn runner_status_names_the_grant_to_reconnect_by_its_grant_provider() {
     let output = run_status_with_response(
-        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"github\",\"state\":\"not_delivered\"},{\"provider\":\"gitlab\",\"state\":\"needs_attention\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"linear\",\"state\":\"needs_attention\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true}],\"logins\":[]}}}\n",
+        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"github\",\"state\":\"not_delivered\"},{\"provider\":\"gitlab\",\"state\":\"needs_attention\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"linear\",\"state\":\"needs_attention\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true}]}}}\n",
     );
 
     assert!(output.status.success());
@@ -894,39 +849,6 @@ fn runner_status_names_the_grant_to_reconnect_by_its_grant_provider() {
             "{stdout}"
         );
     }
-    assert!(output.stderr.is_empty());
-}
-
-#[test]
-fn runner_status_prints_the_runner_state_projected_from_the_record_and_last_use() {
-    let output = run_status_with_response(
-        b"{\"schemaVersion\":1,\"outcome\":\"ok\",\"status\":{\"processState\":\"running\",\"bootId\":\"rbt_01k0z6r1w8f4jy2m7q9v3x5abc\",\"uptimeMilliseconds\":10000,\"connectionState\":\"connected\",\"assignmentCounts\":{\"preparing\":0,\"accepted\":0,\"running\":0,\"finishing\":0,\"reporting\":0},\"credentials\":{\"updatedAt\":\"2026-11-12T01:00:00Z\",\"providers\":[{\"provider\":\"codex\",\"state\":\"delivered\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"claude_code\",\"state\":\"not_authorized\",\"checkedAt\":\"2026-11-12T01:00:00Z\",\"selected\":true},{\"provider\":\"github\",\"state\":\"not_delivered\"},{\"provider\":\"gitlab\",\"state\":\"not_delivered\"},{\"provider\":\"linear\",\"state\":\"not_delivered\"}],\"logins\":[{\"state\":\"delivered\",\"credentialId\":\"agl_01k0z6r1w8f4jy2m7q9v3x5abc\",\"generation\":3,\"installedAt\":\"2026-11-12T00:55:00Z\",\"lastUse\":\"refused\",\"lastUseAt\":\"2026-11-12T00:58:00Z\"}]}}}\n",
-    );
-
-    // Status reports a refused login without failing the command.
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    super::runner_agent_login::assert_provider_lines(
-        &stdout,
-        &[
-            ("codex", "delivered", "unverified"),
-            ("claude_code", "not_authorized", "not_delivered"),
-            ("github", "not_delivered", "not_delivered"),
-            ("gitlab", "not_delivered", "not_delivered"),
-            ("linear", "not_delivered", "not_delivered"),
-        ],
-    );
-    // The owner reconnects with the credential ID from the login's own line.
-    let line = stdout
-        .lines()
-        .find(|line| line.starts_with("codex agl_"))
-        .unwrap();
-    assert!(
-        line.contains("runner state refused")
-            && line
-                .contains("`useful account credential reconnect agl_01k0z6r1w8f4jy2m7q9v3x5abc`"),
-        "{stdout}"
-    );
     assert!(output.stderr.is_empty());
 }
 

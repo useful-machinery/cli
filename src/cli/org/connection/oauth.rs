@@ -384,7 +384,7 @@ impl Management<'_> {
                 })
             })?;
         match revoked {
-            Ok(()) => output::write_revoke(self.api_url(), credential, None, self.json),
+            Ok(()) => output::write_revoke(self.api_url(), credential, self.json),
             Err(failure) => self.refuse(&credential.provider, &failure),
         }
     }

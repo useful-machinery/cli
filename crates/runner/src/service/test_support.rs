@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt as _;
@@ -31,16 +30,13 @@ use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, WatchdogExpired, host_sca
 use crate::agent_login::ServiceEnvironment;
 use crate::agent_login::check::{LoginCheck, LoginCheckOutcome};
 use crate::agent_login::cloud::{
-    AgentLoginCloud, AssignmentLogin, AssignmentLoginAnswer, AssignmentSignIn,
-    AssignmentSignInAnswer, CloudFailure, CredentialPicksFailure, CredentialPicksRequest, Delivery,
-    DeliveryFailure, DeliveryRefusal, DeliveryRequest, GrantAccessToken, GrantProvider,
+    AgentLoginCloud, AssignmentSignIn, AssignmentSignInAnswer, CloudFailure,
+    CredentialPicksFailure, CredentialPicksRequest, GrantAccessToken, GrantProvider,
     GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
     GrantTokenRequest, HostDeclaration, HostDeclarationReport, IssuedSecret, IssuedToken,
-    IssuedTokenSide, Issuer, ListedProvider, LoginMaterial, LoginStatus, ProviderLogin,
-    SecretFailure, SecretRefusal, SecretRequest, StatusRequest, TokenFailureReportFailure,
-    TokenFailureRequest,
+    IssuedTokenSide, Issuer, ListedProvider, SecretFailure, SecretRefusal, SecretRequest,
+    TokenFailureReportFailure, TokenFailureRequest,
 };
-use crate::agent_login::readiness::Installation;
 use crate::agent_login::setup::SetupDependencies;
 use crate::agent_login::sign_in::FAKE_SIGN_IN_ID;
 use crate::control_protocol::{AgentLoginCheckCause, AgentLoginProvider, CredentialMode};
@@ -1151,64 +1147,6 @@ pub(crate) async fn expect_close_frame(socket: &mut FixtureSocket) -> CloseFrame
     }
 }
 
-/// The agent login the fake Cloud names.
-pub(crate) const FAKE_AGENT_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
-/// Text in every material the fake Cloud delivers, which no output but the
-/// installed login may hold.
-pub(crate) const FAKE_AGENT_LOGIN_SENTINEL: &str = "agent-login-material-sentinel";
-
-/// The Codex `auth.json` the fake Cloud delivers for `generation`.
-pub(crate) fn fake_agent_login_material(generation: u64) -> Vec<u8> {
-    json!({"tokens": {"access_token": format!("{FAKE_AGENT_LOGIN_SENTINEL}-{generation}")}})
-        .to_string()
-        .into_bytes()
-}
-
-/// Cloud's answer naming the fake agent login for `provider` with `status`.
-fn fake_answer(
-    provider: AgentLoginProvider,
-    status: LoginStatus,
-) -> Result<Vec<ProviderLogin>, CloudFailure> {
-    Ok(vec![ProviderLogin {
-        provider,
-        agent_login_id: FAKE_AGENT_LOGIN_ID.to_owned(),
-        status,
-    }])
-}
-
-/// Cloud's answer authorizing the fake agent login for `provider` at `generation`.
-fn fake_authorized(
-    provider: AgentLoginProvider,
-    generation: u64,
-) -> Result<Vec<ProviderLogin>, CloudFailure> {
-    fake_answer(
-        provider,
-        LoginStatus::Authorized {
-            generation,
-            record_schema_version: 1,
-        },
-    )
-}
-
-/// Cloud's answer naming the fake agent login for Codex with `status`.
-pub(crate) fn fake_codex_answer(status: LoginStatus) -> Result<Vec<ProviderLogin>, CloudFailure> {
-    fake_answer(AgentLoginProvider::Codex, status)
-}
-
-/// Cloud's answer authorizing the fake agent login for Codex at `generation`.
-pub(crate) fn fake_codex_authorized(generation: u64) -> Result<Vec<ProviderLogin>, CloudFailure> {
-    fake_authorized(AgentLoginProvider::Codex, generation)
-}
-
-/// Cloud's answer authorizing the fake agent login for Claude Code at
-/// `generation`, whose delivered material, `fake_agent_login_material`, is
-/// also a valid token.
-pub(crate) fn fake_claude_code_authorized(
-    generation: u64,
-) -> Result<Vec<ProviderLogin>, CloudFailure> {
-    fake_authorized(AgentLoginProvider::ClaudeCode, generation)
-}
-
 /// The grant the fake Cloud issues tokens from.
 pub(crate) const FAKE_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
 /// The integration token the fake Cloud issues a key service's keys
@@ -1290,21 +1228,10 @@ pub(crate) fn fake_grant_expiry() -> time::OffsetDateTime {
 type GrantRequestHook = Box<dyn Fn(&GrantTokenRequest) + Send + Sync>;
 type FakeSecretAnswer = Result<(IssuedTokenSide, u64), SecretFailure>;
 
-/// Cloud's side of agent-login setup for service tests: answers each status
-/// request with what the test last set, or the next one only with what it set
-/// for it, and delivers the fake material for the generation asked for, or
-/// fails or refuses each delivery as the test last set. It counts both
-/// requests and keeps each status request, and each credential-source
-/// report, which it answers as the test last set.
+/// The fake Cloud's sign-in, host declaration, and assignment credential routes.
 pub(crate) struct FakeAgentLoginCloud {
-    answer: Mutex<Result<Vec<ProviderLogin>, CloudFailure>>,
-    later: Mutex<Option<Result<Vec<ProviderLogin>, CloudFailure>>>,
-    delivery_failure: Mutex<Option<DeliveryFailure>>,
-    held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-    arrived: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
-    status_requests: AtomicU64,
-    reports: Mutex<Vec<StatusRequest>>,
-    deliveries: AtomicU64,
+    held_declaration: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    declaration_arrived: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     grant_tokens: Mutex<Vec<(GrantProvider, Option<IntegrationAs>, FakeGrantToken)>>,
     /// The wait and the expiry each issued token carries.
     grant_terms: Mutex<(Duration, time::OffsetDateTime)>,
@@ -1325,22 +1252,17 @@ pub(crate) struct FakeAgentLoginCloud {
     declaration_answer: Mutex<Result<Vec<HostDeclaration>, CloudFailure>>,
     declaration_reports: Mutex<Vec<HostDeclarationReport>>,
     assignment_sign_in: Mutex<Result<AssignmentSignInAnswer, CloudFailure>>,
-    assignment_logins: Mutex<BTreeMap<String, AssignmentLoginAnswer>>,
+    codex_sign_in: Mutex<Option<AssignmentSignInAnswer>>,
+    sign_ins: Mutex<Option<Vec<u8>>>,
     assignment_has_member: Mutex<Result<bool, CloudFailure>>,
     assignment_has_member_requests: AtomicU64,
 }
 
 impl FakeAgentLoginCloud {
-    pub(crate) fn new(answer: Result<Vec<ProviderLogin>, CloudFailure>) -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            answer: Mutex::new(answer),
-            later: Mutex::new(None),
-            delivery_failure: Mutex::new(None),
-            held: Mutex::new(None),
-            arrived: Mutex::new(None),
-            status_requests: AtomicU64::new(0),
-            reports: Mutex::new(Vec::new()),
-            deliveries: AtomicU64::new(0),
+            held_declaration: Mutex::default(),
+            declaration_arrived: Mutex::default(),
             grant_tokens: Mutex::new(Vec::new()),
             grant_terms: Mutex::new((FAKE_GRANT_REFRESH_AFTER, fake_grant_expiry())),
             grant_providers_answer: Mutex::new(Err(GrantProvidersFailure::NoRoute)),
@@ -1358,21 +1280,26 @@ impl FakeAgentLoginCloud {
             declaration_answer: Mutex::new(Ok(Vec::new())),
             declaration_reports: Mutex::default(),
             assignment_sign_in: Mutex::new(Ok(AssignmentSignInAnswer::NotSignedIn)),
-            assignment_logins: Mutex::default(),
+            codex_sign_in: Mutex::default(),
+            sign_ins: Mutex::default(),
             assignment_has_member: Mutex::new(Err(CloudFailure::Status(404))),
             assignment_has_member_requests: AtomicU64::new(0),
         })
     }
 
-    pub(crate) fn answer_assignment_login(
-        &self,
-        assignment_id: &str,
-        answer: AssignmentLoginAnswer,
-    ) {
-        self.assignment_logins
-            .lock()
-            .unwrap()
-            .insert(assignment_id.to_owned(), answer);
+    pub(crate) fn answer_codex_sign_in(&self, id: &str, generation: u64) {
+        *self.codex_sign_in.lock().unwrap() = Some(AssignmentSignInAnswer::SignedIn(
+            AssignmentSignIn::fixture(id, generation),
+        ));
+    }
+
+    pub(crate) fn answer_sign_ins(&self, sign_ins: serde_json::Value) {
+        *self.sign_ins.lock().unwrap() = Some(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1, "signIns": sign_ins, "sessions": []
+            }))
+            .unwrap(),
+        );
     }
 
     pub(crate) fn secret_value(key: &str, version: u64) -> String {
@@ -1630,115 +1557,46 @@ impl FakeAgentLoginCloud {
             .collect()
     }
 
-    /// What later status requests answer.
-    pub(crate) fn answer(&self, answer: Result<Vec<ProviderLogin>, CloudFailure>) {
-        *self.answer.lock().expect("fake Cloud mutex poisoned") = answer;
-    }
-
-    /// What the next status request answers, and `later` what each after it
-    /// answers.
-    pub(crate) fn answer_next_then(
-        &self,
-        next: Result<Vec<ProviderLogin>, CloudFailure>,
-        later: Result<Vec<ProviderLogin>, CloudFailure>,
-    ) {
-        self.answer(next);
-        *self.later.lock().expect("fake Cloud mutex poisoned") = Some(later);
-    }
-
-    /// How later delivery requests fail; `None` delivers again.
-    pub(crate) fn fail_deliveries(&self, failure: Option<CloudFailure>) {
-        *self
-            .delivery_failure
-            .lock()
-            .expect("fake Cloud mutex poisoned") = failure.map(DeliveryFailure::from);
-    }
-
-    /// Refuses later delivery requests with `refusal`.
-    pub(crate) fn refuse_deliveries(&self, refusal: DeliveryRefusal) {
-        *self
-            .delivery_failure
-            .lock()
-            .expect("fake Cloud mutex poisoned") = Some(DeliveryFailure::Refused(refusal));
-    }
-
-    /// Makes the next status request wait until the returned sender sends or
-    /// is dropped.
-    pub(crate) fn hold_next_status(&self) -> std::sync::mpsc::SyncSender<()> {
-        let (release, held) = std::sync::mpsc::sync_channel(1);
-        *self.held.lock().expect("fake Cloud mutex poisoned") = Some(held);
-        release
-    }
-
-    /// `hold_next_status`, and a receiver that hears when the held request
-    /// has arrived.
-    pub(crate) fn hold_next_status_arrival(
+    /// Holds the next declaration report. The first channel releases the report
+    /// when dropped or sent to, and the second signals the report's arrival.
+    pub(crate) fn hold_next_declaration(
         &self,
     ) -> (
         std::sync::mpsc::SyncSender<()>,
         std::sync::mpsc::Receiver<()>,
     ) {
-        let release = self.hold_next_status();
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        *self.held_declaration.lock().unwrap() = Some(held);
         let (arrived, arrival) = std::sync::mpsc::sync_channel(1);
-        *self.arrived.lock().expect("fake Cloud mutex poisoned") = Some(arrived);
+        *self.declaration_arrived.lock().unwrap() = Some(arrived);
         (release, arrival)
-    }
-
-    pub(crate) fn status_requests(&self) -> u64 {
-        self.status_requests.load(Ordering::SeqCst)
-    }
-
-    /// Each status request answered so far, in order.
-    pub(crate) fn reports(&self) -> Vec<StatusRequest> {
-        self.reports
-            .lock()
-            .expect("fake Cloud mutex poisoned")
-            .clone()
-    }
-
-    pub(crate) fn deliveries(&self) -> u64 {
-        self.deliveries.load(Ordering::SeqCst)
     }
 }
 
 impl AgentLoginCloud for FakeAgentLoginCloud {
-    fn assignment_login(
+    fn sign_ins(
         &self,
-        _boot_id: &str,
-        assignment_id: &str,
-    ) -> Result<AssignmentLoginAnswer, CloudFailure> {
-        if let Some(answer) = self
-            .assignment_logins
-            .lock()
-            .unwrap()
-            .get(assignment_id)
-            .cloned()
-        {
-            return Ok(answer);
-        }
-        let answer = self.answer.lock().unwrap();
-        Ok(answer
-            .as_ref()
-            .ok()
-            .into_iter()
-            .flatten()
-            .find_map(|login| match login.status {
-                LoginStatus::Authorized { generation, .. } => {
-                    Some(AssignmentLoginAnswer::Connected(AssignmentLogin::fixture(
-                        &login.agent_login_id,
-                        generation,
-                    )))
-                }
-                _ => None,
-            })
-            .unwrap_or(AssignmentLoginAnswer::NotConnected))
+        _report: &crate::agent_login::sign_in::SignInReport<'_>,
+    ) -> Result<crate::agent_login::sign_in::SignInAnswer, CloudFailure> {
+        let answer = self.sign_ins.lock().unwrap();
+        let body = answer.as_deref().ok_or(CloudFailure::Status(404))?;
+        crate::agent_login::sign_in::SignInAnswer::decode(body)
     }
 
     fn assignment_sign_in(
         &self,
         _boot_id: &str,
         _assignment_id: &str,
+        provider: AgentLoginProvider,
     ) -> Result<AssignmentSignInAnswer, CloudFailure> {
+        if provider == AgentLoginProvider::Codex {
+            return Ok(self
+                .codex_sign_in
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(AssignmentSignInAnswer::NotSignedIn));
+        }
         self.assignment_sign_in.lock().unwrap().clone()
     }
 
@@ -1750,50 +1608,6 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
         self.assignment_has_member_requests
             .fetch_add(1, Ordering::SeqCst);
         *self.assignment_has_member.lock().unwrap()
-    }
-
-    fn status(&self, request: &StatusRequest) -> Result<Vec<ProviderLogin>, CloudFailure> {
-        let held = self.held.lock().expect("fake Cloud mutex poisoned").take();
-        if let Some(held) = held {
-            if let Some(arrived) = self
-                .arrived
-                .lock()
-                .expect("fake Cloud mutex poisoned")
-                .take()
-            {
-                let _ = arrived.send(());
-            }
-            let _ = held.recv();
-        }
-        self.status_requests.fetch_add(1, Ordering::SeqCst);
-        self.reports
-            .lock()
-            .expect("fake Cloud mutex poisoned")
-            .push(request.clone());
-        let mut answer = self.answer.lock().expect("fake Cloud mutex poisoned");
-        let answered = answer.clone();
-        if let Some(later) = self.later.lock().expect("fake Cloud mutex poisoned").take() {
-            *answer = later;
-        }
-        answered
-    }
-
-    fn delivery(&self, request: &DeliveryRequest) -> Result<Delivery, DeliveryFailure> {
-        self.deliveries.fetch_add(1, Ordering::SeqCst);
-        if let Some(failure) = *self
-            .delivery_failure
-            .lock()
-            .expect("fake Cloud mutex poisoned")
-        {
-            return Err(failure);
-        }
-        Ok(Delivery {
-            provider: request.provider,
-            agent_login_id: request.agent_login_id.clone(),
-            generation: request.generation,
-            record_schema_version: 1,
-            material: LoginMaterial::from_bytes(&fake_agent_login_material(request.generation)),
-        })
     }
 
     fn grant_token(&self, request: &GrantTokenRequest) -> Result<IssuedToken, GrantTokenFailure> {
@@ -1957,6 +1771,13 @@ impl AgentLoginCloud for FakeAgentLoginCloud {
             .lock()
             .expect("fake Cloud mutex poisoned")
             .push(report.clone());
+        let held = self.held_declaration.lock().unwrap().take();
+        if let Some(held) = held {
+            if let Some(arrived) = self.declaration_arrived.lock().unwrap().take() {
+                let _ = arrived.send(());
+            }
+            let _ = held.recv();
+        }
         self.declaration_answer
             .lock()
             .expect("fake Cloud mutex poisoned")
@@ -1984,15 +1805,8 @@ impl FakeAgentLoginCloud {
     }
 }
 
-/// A login check for service tests: answers each provider as the test last
-/// set, and until then `program_unavailable`, as a runner without the
-/// coding agents' programs does. It keeps each login it was asked to check,
-/// as its provider and generation, and the credential mode it was asked
-/// under.
+/// Answers declared host credential checks as configured by the test.
 pub(crate) struct FakeLoginCheck {
-    answers: Mutex<Vec<(AgentLoginProvider, LoginCheckOutcome)>>,
-    checked: Mutex<Vec<(AgentLoginProvider, u64)>>,
-    modes: Mutex<Vec<Option<CredentialMode>>>,
     declaration_answer: Mutex<LoginCheckOutcome>,
     checked_declarations: Mutex<Vec<ClaudeCodeCloudProvider>>,
 }
@@ -2000,37 +1814,11 @@ pub(crate) struct FakeLoginCheck {
 impl FakeLoginCheck {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            answers: Mutex::new(Vec::new()),
-            checked: Mutex::new(Vec::new()),
-            modes: Mutex::new(Vec::new()),
             declaration_answer: Mutex::new(LoginCheckOutcome::NoAnswer(
                 AgentLoginCheckCause::ProgramUnavailable,
             )),
             checked_declarations: Mutex::default(),
         })
-    }
-
-    /// What later checks of `provider`'s login answer.
-    pub(crate) fn answer(&self, provider: AgentLoginProvider, outcome: LoginCheckOutcome) {
-        let mut answers = self.answers.lock().expect("fake check mutex poisoned");
-        answers.retain(|(answered, _)| *answered != provider);
-        answers.push((provider, outcome));
-    }
-
-    /// Each login checked so far, in order.
-    pub(crate) fn checked(&self) -> Vec<(AgentLoginProvider, u64)> {
-        self.checked
-            .lock()
-            .expect("fake check mutex poisoned")
-            .clone()
-    }
-
-    /// The credential mode each check so far was asked under, in order.
-    pub(crate) fn checked_modes(&self) -> Vec<Option<CredentialMode>> {
-        self.modes
-            .lock()
-            .expect("fake check mutex poisoned")
-            .clone()
     }
 
     pub(crate) fn answer_declaration_check(&self, outcome: LoginCheckOutcome) {
@@ -2049,31 +1837,6 @@ impl FakeLoginCheck {
 }
 
 impl LoginCheck for FakeLoginCheck {
-    fn check(
-        &self,
-        provider: AgentLoginProvider,
-        login: &Installation,
-        mode: Option<CredentialMode>,
-    ) -> LoginCheckOutcome {
-        self.checked
-            .lock()
-            .expect("fake check mutex poisoned")
-            .push((provider, login.generation));
-        self.modes
-            .lock()
-            .expect("fake check mutex poisoned")
-            .push(mode);
-        self.answers
-            .lock()
-            .expect("fake check mutex poisoned")
-            .iter()
-            .find(|(answered, _)| *answered == provider)
-            .map_or(
-                LoginCheckOutcome::NoAnswer(AgentLoginCheckCause::ProgramUnavailable),
-                |(_, outcome)| *outcome,
-            )
-    }
-
     fn check_declaration(&self, provider: ClaudeCodeCloudProvider) -> LoginCheckOutcome {
         self.checked_declarations
             .lock()
@@ -3537,7 +3300,7 @@ esac
             .grant_token(&fixture.offer.assignment_id, AgentLoginProvider::Github)
             .unwrap();
         keep_agent_logins_in(&mut fixture.manager, directory);
-        let cloud = FakeAgentLoginCloud::new(Ok(Vec::new()));
+        let cloud = FakeAgentLoginCloud::new();
         cloud.answer_grant_token(AgentLoginProvider::Github, FakeGrantToken::Issue(3));
         cloud.answer_grant_token(
             AgentLoginProvider::Gitlab,
@@ -3554,9 +3317,8 @@ esac
             recorder,
         );
         let setup = if sign_in {
-            setup
-                .with_sign_ins(Some(fake_sign_in_program(state.path())))
-                .unwrap()
+            let (claude, codex) = fake_sign_in_program(state.path());
+            setup.with_sign_ins(Some(claude), Some(codex)).unwrap()
         } else {
             setup
         };

@@ -1,15 +1,6 @@
 {
   "groups": [
     {
-      "path": "crates/api/src/agent_logins",
-      "area": "other",
-      "status": "settled",
-      "coveredBy": [
-        "tests/cli/grant.rs",
-        "tests/cli/runner_agent_login.rs"
-      ]
-    },
-    {
       "path": "crates/api/src/artifacts_tests",
       "area": "other",
       "status": "settled",

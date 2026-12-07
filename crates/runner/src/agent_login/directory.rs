@@ -1,13 +1,6 @@
-//! The runner's own agent-login directory, `.runner-agent-login/` in the
-//! directory of `runnerStatePath`, mode `0700`: the members' homes under
-//! `codex-logins/` and, in
-//! `assignments/<assignment id>/`, mode `0700`, the grant tokens of each
-//! assignment the runner holds, `github.token`, `gitlab.token` and
-//! `linear.token`, and, for any other provider Cloud lists,
-//! `grant-tokens/<provider id>.token`. An earlier release kept the grant
-//! tokens of its one assignment at those names in the directory itself, where
-//! they are only ever removed. Nothing but the runner writes there, so
-//! whatever is at one of its locations is the runner's to replace or remove.
+//! The private agent credential directory beside `runnerStatePath`: sign-ins
+//! and the tokens and secrets of assignments the runner holds. Credential paths
+//! from earlier releases are kept here only so startup can remove them.
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
@@ -55,7 +48,7 @@ pub(crate) const CONFIGURED_GRANT_TOKEN_TEMPORARY_PREFIX: &str = ".useful-grant-
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 
 /// Where the runner whose protected state is at a given path keeps the
-/// agent logins it is delivered.
+/// agent credentials it holds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LoginDirectory(PathBuf);
 
@@ -95,39 +88,6 @@ impl LoginDirectory {
         self.0.join(CODEX_LOGINS)
     }
 
-    pub(crate) fn codex_home(&self, id: &str) -> Option<PathBuf> {
-        useful_support::valid_typed_id(id, "agl_").then(|| self.codex_logins().join(id))
-    }
-
-    pub(super) fn codex_home_ids(&self) -> impl Iterator<Item = String> {
-        let entries = if real_directory(self.path()) && real_directory(&self.codex_logins()) {
-            fs::read_dir(self.codex_logins()).ok()
-        } else {
-            None
-        };
-        entries.into_iter().flatten().filter_map(|entry| {
-            let id = entry.ok()?.file_name().into_string().ok()?;
-            useful_support::valid_typed_id(&id, "agl_").then_some(id)
-        })
-    }
-
-    pub(super) fn prepare_codex_logins(&self) -> io::Result<()> {
-        ensure_private_directory(self.path())?;
-        ensure_private_directory(&self.codex_logins())
-    }
-
-    pub(super) fn codex_view_root(&self) -> io::Result<useful_execution::StepViewRoot> {
-        use rustix::fs::{OFlags, open};
-        self.prepare_codex_logins()?;
-        let path = std::path::absolute(self.codex_logins())?;
-        let fd = open(
-            &path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        useful_execution::StepViewRoot::from_directory(path, &fs::File::from(fd))
-    }
-
     /// Removes the Claude Code token a previous runner release may have left.
     pub(super) fn remove_legacy_claude_code_token(&self) -> io::Result<()> {
         if real_directory(self.path()) {
@@ -152,7 +112,7 @@ impl LoginDirectory {
 
     /// The file the runner keeps an OAuth provider's grant token in for the
     /// assignment `assignment_id`, and the prefix of the temporary files it
-    /// is written through; `None` for an installable provider, and for
+    /// is written through; `None` for a coding agent, and for
     /// anything but an assignment ID.
     pub(crate) fn grant_token(
         &self,

@@ -5,8 +5,8 @@ use reqwest::StatusCode;
 use super::generated::{apis, models};
 use super::grants::valid_organization_owner;
 use super::member_grants::{
-    MemberGrant, MemberGrantApi, MemberGrantFailure, MemberGrantKind, MemberGrantList,
-    ORGANIZATION_PROBLEMS, SHARED_PROBLEMS, invalid, oauth_provider,
+    MemberGrant, MemberGrantApi, MemberGrantFailure, MemberGrantList, ORGANIZATION_PROBLEMS,
+    SHARED_PROBLEMS, invalid, oauth_provider,
 };
 use super::problem;
 use super::resource::{ProblemRow, classify_problem_error};
@@ -49,8 +49,7 @@ fn names_organization(reference: &str, id: &str) -> bool {
 }
 
 fn valid_credential(value: &MemberGrant, organization: &str) -> bool {
-    value.kind == MemberGrantKind::ProviderCredentialKindOAuth
-        && useful_support::valid_typed_id(&value.id, "pgr_")
+    useful_support::valid_typed_id(&value.id, "pgr_")
         && oauth_provider(&value.provider)
         && value
             .organization_id
@@ -138,6 +137,7 @@ impl MemberGrantApi {
     reason = "organization provider credential client unit tests use Rust test assertions"
 )]
 mod tests {
+    use super::super::member_grants::MemberGrantKind;
     use super::*;
 
     #[test]

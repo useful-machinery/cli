@@ -43,11 +43,11 @@ use useful_execution::{
 };
 
 use super::cloud::{
-    AgentLoginCloud, AssignmentLoginAnswer, AssignmentSignInAnswer, CloudFailure,
-    CredentialPicksRequest, CredentialReason, GrantAccessToken, GrantProvider,
-    GrantProvidersFailure, GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal,
-    GrantTokenRequest, IssuedSecret, IssuedToken, IssuedTokenSide, Issuer, ListedProvider,
-    SecretFailure, SecretRefusal, SecretRequest, TokenFailureOutcome, TokenFailureRequest,
+    AgentLoginCloud, AssignmentSignInAnswer, CloudFailure, CredentialPicksRequest,
+    CredentialReason, GrantAccessToken, GrantProvider, GrantProvidersFailure,
+    GrantProvidersRequest, GrantTokenFailure, GrantTokenRefusal, GrantTokenRequest, IssuedSecret,
+    IssuedToken, IssuedTokenSide, Issuer, ListedProvider, SecretFailure, SecretRefusal,
+    SecretRequest, TokenFailureOutcome, TokenFailureRequest,
 };
 use super::codex;
 use super::directory::{self, LoginDirectory};
@@ -924,32 +924,13 @@ impl StepTokens {
         self.wait_for_answer(step, || self.resolve_once(provider, side, wait_for_cloud))
     }
 
-    pub(super) fn ask_login(&self) -> io::Result<Result<AssignmentLoginAnswer, CloudFailure>> {
-        self.ensure_active()?;
-        let setup = self.setup.upgrade().ok_or_else(hold_ended)?;
-        let answer = setup.assignment_login(&self.boot_id, &self.assignment_id);
-        self.ensure_active()?;
-        Ok(answer)
-    }
-
-    pub(super) fn resolve_login(
+    pub(super) fn ask_sign_in(
         &self,
-        step: (&str, &str),
-        declared: bool,
-    ) -> io::Result<AssignmentLoginAnswer> {
-        if declared {
-            self.wait_for_answer(step, || Ok(self.ask_login()?.ok()))
-        } else {
-            Ok(self
-                .ask_login()?
-                .unwrap_or(AssignmentLoginAnswer::NotConnected))
-        }
-    }
-
-    pub(super) fn ask_sign_in(&self) -> io::Result<Result<AssignmentSignInAnswer, CloudFailure>> {
+        provider: AgentLoginProvider,
+    ) -> io::Result<Result<AssignmentSignInAnswer, CloudFailure>> {
         self.ensure_active()?;
         let setup = self.setup.upgrade().ok_or_else(hold_ended)?;
-        let answer = setup.assignment_sign_in(&self.boot_id, &self.assignment_id);
+        let answer = setup.assignment_sign_in(&self.boot_id, &self.assignment_id, provider);
         self.ensure_active()?;
         Ok(answer)
     }
@@ -976,8 +957,19 @@ impl StepTokens {
         Ok(*self.assignment_has_member.get_or_init(|| has_member))
     }
 
-    pub(super) fn resolve_sign_in(&self, step: (&str, &str)) -> io::Result<AssignmentSignInAnswer> {
-        self.wait_for_answer(step, || Ok(self.ask_sign_in()?.ok()))
+    pub(super) fn resolve_sign_in(
+        &self,
+        provider: AgentLoginProvider,
+        step: (&str, &str),
+        wait_for_cloud: bool,
+    ) -> io::Result<AssignmentSignInAnswer> {
+        if wait_for_cloud {
+            self.wait_for_answer(step, || Ok(self.ask_sign_in(provider)?.ok()))
+        } else {
+            Ok(self
+                .ask_sign_in(provider)?
+                .unwrap_or(AssignmentSignInAnswer::NotSignedIn))
+        }
     }
 
     fn wait_for_answer<T>(

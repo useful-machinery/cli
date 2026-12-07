@@ -1,4 +1,3 @@
-mod agent_logins;
 mod artifacts;
 #[cfg(test)]
 #[allow(
@@ -77,7 +76,6 @@ fn bearer_authorization(access_token: &str) -> Result<HeaderValue, InvalidHeader
     HeaderValue::from_str(&value)
 }
 
-pub use agent_logins::AgentLoginReportState;
 pub use artifacts::{
     ArtifactApi, ArtifactApiError, ArtifactCapabilityMember, ArtifactInventoryPage, ArtifactMember,
     ArtifactSource,
@@ -166,9 +164,9 @@ pub use linear::{
     LinearSessionStatus, LinearTeamList, LinearTeamStateList,
 };
 pub use member_grants::{
-    ActiveMembership, GrantReport, GrantRunnerRemoval, MEMBER_GRANT_PAGE, MemberGrant,
-    MemberGrantApi, MemberGrantApiError, MemberGrantFailure, MemberGrantKind, MemberGrantList,
-    MemberGrantProvider, MemberGrantState, ServedGrantProvider, valid_provider_id,
+    ActiveMembership, MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi, MemberGrantApiError,
+    MemberGrantFailure, MemberGrantKind, MemberGrantList, MemberGrantProvider, MemberGrantState,
+    ServedGrantProvider, valid_provider_id,
 };
 pub use organizations::{
     AcceptInvitationOutcome, AcceptedInvitationMembership, AuditActor, AuditProjectionWarning,
@@ -211,8 +209,8 @@ pub use run_inputs::{
 };
 pub use run_records::{RecordDownloadCapability, RunRecordFacts, RunRecordRead};
 pub use runner_sign_ins::{
-    RunnerSignIn, RunnerSignInLastUse, RunnerSignInList, RunnerSignInMethod, RunnerSignInRefusal,
-    RunnerSignInReport, RunnerSignInReportState, RunnerSignInSession,
+    RunnerSignIn, RunnerSignInLastUse, RunnerSignInList, RunnerSignInMethod, RunnerSignInProvider,
+    RunnerSignInRefusal, RunnerSignInReport, RunnerSignInReportState, RunnerSignInSession,
     RunnerSignInSessionFailureReason, RunnerSignInSessionState,
 };
 pub use runners::{

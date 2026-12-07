@@ -261,19 +261,19 @@ impl Command {
             .iter()
             .any(|requirement| requirement.kind == CredentialKind::Github);
         let slack = read_slack(&session, &organization, &reported, bindings);
-        // Read the member's grants and any Claude Code sign-ins. A service principal
-        // holds no member credentials.
+        // Read the member's grants and any sign-ins for the coding agents the workflows need.
+        // A service principal holds no member credentials.
         let held = if human {
-            let read_sign_ins = reported
-                .reported
-                .requirements
-                .iter()
-                .any(|requirement| requirement.kind == CredentialKind::ClaudeCode);
+            let read_sign_ins = reported.reported.requirements.iter().any(|requirement| {
+                matches!(
+                    requirement.kind,
+                    CredentialKind::ClaudeCode | CredentialKind::Codex
+                )
+            });
             match grant::held(
                 deployment,
                 policy,
                 Some(&organization),
-                runner.as_deref(),
                 read_sign_ins,
                 needs_github,
             )? {

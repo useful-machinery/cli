@@ -1,4 +1,4 @@
-//! Private Claude Code directories and the runner's separate generation records.
+//! Private agent sign-in directories and the runner's separate generation records.
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -15,7 +15,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use useful_execution::{RemovalError, StepViewRoot, open_directory_at, remove_open_tree_at};
 
-use super::wire::valid_generation;
+use super::wire::{Provider, valid_generation};
 use crate::agent_login::directory::{DIRECTORY, LoginDirectory, ensure_private_directory_at};
 
 const SIGN_INS: &str = "sign-ins";
@@ -35,6 +35,7 @@ pub(super) struct SignInDirectories {
 pub(super) struct StoredSignIn {
     pub(super) id: String,
     pub(super) generation: u64,
+    pub(super) provider: Provider,
     identity: Stat,
 }
 
@@ -51,11 +52,13 @@ impl SignInDirectories {
         let opened = File::from(ensure_private_directory_at(&login, SIGN_INS)?);
         let root = path.join(SIGN_INS);
         let view_root = StepViewRoot::from_directory(root.clone(), &opened)?;
-        Ok(Self {
+        let directories = Self {
             root,
             directory: Arc::new(opened.into()),
             view_root,
-        })
+        };
+        directories.upgrade_legacy_generations()?;
+        Ok(directories)
     }
 
     pub(super) fn step_view_root(&self) -> StepViewRoot {
@@ -80,16 +83,43 @@ impl SignInDirectories {
 
     pub(super) fn stored(&self) -> io::Result<Vec<StoredSignIn>> {
         let mut stored = Vec::new();
+        self.for_each_sign_in(|id| {
+            stored.extend(self.installed(id)?);
+            Ok(())
+        })?;
+        stored.sort_by(|first, second| first.id.cmp(&second.id));
+        Ok(stored)
+    }
+
+    fn upgrade_legacy_generations(&self) -> io::Result<()> {
+        let mut legacy = Vec::new();
+        self.for_each_sign_in(|id| {
+            if let Ok(Some(directory)) = self.open_installed(id)
+                && let Ok(metadata) = fstat(&*directory)
+                && let Ok(Some(bytes)) = self.read_generation(id)
+                && let Some((generation, mut fields)) = generation_fields(&bytes, &metadata)
+                && fields.next().is_none()
+            {
+                legacy.push((id.to_owned(), generation, metadata));
+            }
+            Ok(())
+        })?;
+        for (id, generation, metadata) in legacy {
+            self.write_generation(&id, generation, &metadata, Provider::ClaudeCode)?;
+        }
+        Ok(())
+    }
+
+    fn for_each_sign_in(&self, mut visit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
         for entry in Dir::read_from(&*self.directory)? {
             let entry = entry?;
             if let Ok(id) = entry.file_name().to_str()
                 && useful_support::valid_typed_id(id, "rsi_")
             {
-                stored.extend(self.installed(id)?);
+                visit(id)?;
             }
         }
-        stored.sort_by(|first, second| first.id.cmp(&second.id));
-        Ok(stored)
+        Ok(())
     }
 
     pub(super) fn clear_interrupted_staging(&self) -> io::Result<()> {
@@ -122,6 +152,7 @@ impl SignInDirectories {
         session_id: &str,
         id: &str,
         generation: u64,
+        provider: Provider,
     ) -> io::Result<()> {
         let root = &*self.directory;
         let metadata = fstat(&*stage.directory)?;
@@ -133,7 +164,6 @@ impl SignInDirectories {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let backup = format!("{PREVIOUS_PREFIX}{session_id}");
-        let record = format!("{generation} {} {}\n", metadata.st_dev, metadata.st_ino);
         let had_previous = match renameat(root, id, root, backup.as_str()) {
             Ok(()) => true,
             Err(Errno::NOENT) => false,
@@ -141,7 +171,7 @@ impl SignInDirectories {
         };
         let promote = || -> io::Result<()> {
             renameat(root, stage.name.as_str(), root, id)?;
-            if let Err(error) = self.write_generation(id, record.as_bytes()) {
+            if let Err(error) = self.write_generation(id, generation, &metadata, provider) {
                 renameat(root, id, root, stage.name.as_str())?;
                 return Err(error);
             }
@@ -191,9 +221,10 @@ impl SignInDirectories {
         let record = self.read_generation(id)?;
         Ok(record
             .and_then(|bytes| recorded_generation(&bytes, &metadata))
-            .map(|generation| StoredSignIn {
+            .map(|(generation, provider)| StoredSignIn {
                 id: id.to_owned(),
                 generation,
+                provider,
                 identity: metadata,
             }))
     }
@@ -240,7 +271,19 @@ impl SignInDirectories {
         Ok(Some(bytes))
     }
 
-    fn write_generation(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
+    fn write_generation(
+        &self,
+        id: &str,
+        generation: u64,
+        metadata: &Stat,
+        provider: Provider,
+    ) -> io::Result<()> {
+        let record = format!(
+            "{generation} {} {} {}\n",
+            metadata.st_dev,
+            metadata.st_ino,
+            provider.as_str()
+        );
         let root = &*self.directory;
         fsync(root)?;
         let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -254,7 +297,7 @@ impl SignInDirectories {
         let write = || -> io::Result<()> {
             fchmod(&descriptor, Mode::from_raw_mode(0o600))?;
             let mut file = File::from(descriptor);
-            file.write_all(bytes)?;
+            file.write_all(record.as_bytes())?;
             file.sync_all()?;
             renameat(root, temporary.as_str(), root, generation_name(id).as_str())?;
             Ok(fsync(root)?)
@@ -275,16 +318,24 @@ fn same_directory(first: &Stat, second: &Stat) -> bool {
     first.st_dev == second.st_dev && first.st_ino == second.st_ino
 }
 
-fn recorded_generation(bytes: &[u8], metadata: &Stat) -> Option<u64> {
+fn recorded_generation(bytes: &[u8], metadata: &Stat) -> Option<(u64, Provider)> {
+    let (generation, mut fields) = generation_fields(bytes, metadata)?;
+    let provider = Provider::named(fields.next()?)?;
+    fields.next().is_none().then_some((generation, provider))
+}
+
+fn generation_fields<'a>(
+    bytes: &'a [u8],
+    metadata: &Stat,
+) -> Option<(u64, std::str::SplitAsciiWhitespace<'a>)> {
     let mut fields = std::str::from_utf8(bytes).ok()?.split_ascii_whitespace();
     let generation: u64 = fields.next()?.parse().ok()?;
     // A generation belongs to the directory installed with it, even if the
     // runner stopped partway through replacing that directory.
     (valid_generation(generation)
         && fields.next()?.parse().ok() == Some(metadata.st_dev)
-        && fields.next()?.parse().ok() == Some(metadata.st_ino)
-        && fields.next().is_none())
-    .then_some(generation)
+        && fields.next()?.parse().ok() == Some(metadata.st_ino))
+    .then_some((generation, fields))
 }
 
 fn remove_entry(parent: &OwnedFd, name: &str) -> io::Result<()> {

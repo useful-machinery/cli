@@ -10,10 +10,6 @@ use clap::{ArgAction, ArgMatches, Args, FromArgMatches};
 use crate::exit_code::ExitCode;
 use useful_api::MemberGrantKind;
 
-/// The stop Cloud requests of the owner's runs when a native grant is revoked.
-pub(in crate::cli) const NATIVE_REVOKE: &[&str] =
-    &["each of your runs the credential's runner is serving will be asked to stop"];
-
 /// What revoking an OAuth credential does.
 pub(in crate::cli) const OAUTH_REVOKE: &[&str] = &[
     "Revoking this credential in Cloud also revokes it at the provider only where the provider supports revocation.",
@@ -44,7 +40,6 @@ impl Kind {
     const fn subject(self) -> &'static str {
         match self {
             Self::Grant(MemberGrantKind::ProviderCredentialKindOAuth) => "an OAuth credential",
-            Self::Grant(MemberGrantKind::ProviderCredentialKindNative) => "a native credential",
             Self::RunnerSignIn => "a runner sign-in",
             Self::Token => "your token credential",
             Self::OrgToken => "the organization's token credential",

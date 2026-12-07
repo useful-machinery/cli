@@ -7,10 +7,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::grant::{
-    ENDED_RUNNER_ID, Git, IDENTITY_ID, LIST_FIRST_PAGE, NATIVE_GRANT_ID, OAUTH_GRANT_ID,
-    ORGANIZATION_ID, READ_ACME, READ_SERVED, REVOKED_OAUTH_GRANT_ID, RUNNER_ID, SENTINEL,
-    native_grant_in_use, oauth_grant, organization, page, predating_served,
-    serving_organization_providers,
+    ENDED_RUNNER_ID, Git, IDENTITY_ID, LIST_FIRST_PAGE, OAUTH_GRANT_ID, ORGANIZATION_ID, READ_ACME,
+    READ_SERVED, REVOKED_OAUTH_GRANT_ID, RUNNER_ID, SENTINEL, oauth_grant, organization, page,
+    predating_served, serving_organization_providers,
 };
 use super::{
     CREDENTIALS_FILE_VARIABLE, ScriptedServer, assert_no_secret_output,
@@ -1686,6 +1685,7 @@ fn claude_code_tree() -> WorkflowTree {
 }
 
 const CLAUDE_SIGN_IN_ID: &str = "rsi_00000000000000000000000001";
+const CODEX_SIGN_IN_ID: &str = "rsi_00000000000000000000000002";
 const SIGN_INS_READ: &str = "GET /api/v2/me/runner-sign-ins?limit=200 HTTP/1.1";
 
 fn claude_sign_in(runner: &str, name: &str) -> Value {
@@ -1704,7 +1704,13 @@ fn claude_sign_in(runner: &str, name: &str) -> Value {
     })
 }
 
-// SC-CREDREADY-4
+fn codex_sign_in(runner: &str, name: &str) -> Value {
+    let mut record = claude_sign_in(runner, name);
+    record["id"] = json!(CODEX_SIGN_IN_ID);
+    record["provider"] = json!("codex");
+    record
+}
+
 #[test]
 fn workflow_doctor_judges_claude_code_by_the_members_sign_in_on_the_named_runner() {
     let tree = claude_code_tree();
@@ -1806,37 +1812,161 @@ fn workflow_doctor_judges_claude_code_by_the_members_sign_in_on_the_named_runner
 }
 
 #[test]
-fn workflow_doctor_codex_login_belongs_to_the_named_runner() {
-    let tree = single_file_tree(&codex_workflow(LINEAR_WORKFLOW));
+fn workflow_doctor_judges_codex_by_the_members_sign_in_on_the_named_runner() {
+    let tree = single_file_tree(&codex_workflow(
+        &LINEAR_WORKFLOW.replace("environmentPassthrough: [LINEAR_API_KEY]\n", ""),
+    ));
     let runner =
         super::grant::registration((RUNNER_ID, ORGANIZATION_ID, "build-1"), "online", "enabled");
-    let mut elsewhere = native_grant_in_use();
-    elsewhere["runnerId"] = ENDED_RUNNER_ID.into();
-    let mut responses = ready_linear_reads(&[elsewhere]);
-    responses.splice(
-        0..0,
-        [
+    let claude = claude_sign_in(RUNNER_ID, "build-1");
+    let active = codex_sign_in(RUNNER_ID, "build-1");
+    let mut expired = active.clone();
+    expired["state"] = json!("needs_attention");
+    expired["reason"] = json!("expired");
+    expired["report"] = json!({
+        "state": "signed_out",
+        "reportedAt": "2026-12-04T02:00:00Z"
+    });
+    let elsewhere = codex_sign_in(ENDED_RUNNER_ID, "build-2");
+    for (sign_ins, state, code, met_by, action) in [
+        (
+            vec![active],
+            "met",
+            "credential_usable",
+            Some("credential"),
+            None,
+        ),
+        (
+            vec![expired],
+            "needs_attention",
+            "credential_needs_attention",
+            None,
+            Some("useful account credential reconnect codex --runner build-1"),
+        ),
+        (
+            vec![],
+            "missing",
+            "credential_not_connected",
+            None,
+            Some("useful account credential connect codex --runner"),
+        ),
+        (
+            vec![claude],
+            "missing",
+            "credential_not_connected",
+            None,
+            Some("useful account credential connect codex --runner"),
+        ),
+        (
+            vec![elsewhere],
+            "missing",
+            "credential_not_connected",
+            None,
+            Some("useful account credential connect codex --runner"),
+        ),
+    ] {
+        let mut responses = with_no_grants(vec![
             super::grant::memberships(&[(ORGANIZATION_ID, ORGANIZATION)]),
-            super::grant::registrations(&[runner]),
-        ],
+            super::grant::registrations(std::slice::from_ref(&runner)),
+        ]);
+        responses.push(connection_page(&sign_ins, None));
+        let deployment = Deployment::signed_in(responses);
+        let output = deployment.doctor_on(&tree, true, "build-1");
+        let report = json_report(&output);
+        assert_judged(&report, "codex", state, code, met_by);
+        assert_eq!(output.status.code(), Some(i32::from(met_by.is_none())));
+        if let Some(command) = action {
+            let next = next_action(requirement(&report, "codex"));
+            assert!(next.contains(command), "{next}");
+        } else {
+            let credential = held(&report, "codex");
+            assert_eq!(credential["id"], CODEX_SIGN_IN_ID);
+            assert_eq!(credential["runnerId"], RUNNER_ID);
+            assert_eq!(credential["runnerState"], "pending");
+        }
+        assert_read_paths(
+            deployment,
+            &[
+                super::grant::LIST_MEMBERSHIPS,
+                super::grant::LIST_ACME_RUNNERS,
+                READ_ACME,
+                LIST_FIRST_PAGE,
+                SIGN_INS_READ,
+            ],
+        );
+    }
+}
+
+// SC-CREDREADY-4
+#[test]
+fn workflow_doctor_reports_each_coding_agent_as_its_runner_sign_in_is_connected() {
+    let main = MAIN_WORKFLOW.replace(
+        "LINEAR_API_KEY, MERGIFY_TOKEN, CARGO_TARGET_DIR, CLAUDE_CONFIG_DIR",
+        "CODEX_HOME, CLAUDE_CODE_OAUTH_TOKEN, BUILDKITE_API_TOKEN",
     );
-    let deployment = Deployment::signed_in(responses);
-    let output = deployment.doctor_on(&tree, true, "build-1");
-    let report = json_report(&output);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_judged(
-        &report,
-        "codex",
-        "missing",
-        "credential_not_connected",
-        None,
-    );
-    assert!(
-        next_action(requirement(&report, "codex")).contains(&format!(
-            "useful account credential connect codex --runner {RUNNER_ID}"
-        ))
-    );
-    assert_only_reads(deployment);
+    let tree = WorkflowTree::with_files(&[
+        ("main.yaml", &main),
+        ("stage.yaml", STAGE_WORKFLOW),
+        ("prompts/system.md", "System prompt."),
+        ("prompts/message.md", "Message."),
+        ("prompts/recovery.md", "Recovery prompt."),
+    ]);
+    let codex_home = tempfile::tempdir().unwrap();
+    fs::write(
+        codex_home.path().join("auth.json"),
+        r#"{"auth_mode":"apikey","OPENAI_API_KEY":"local-only-key"}"#,
+    )
+    .unwrap();
+    let codex = codex_sign_in(RUNNER_ID, "build-1");
+    let claude = claude_sign_in(RUNNER_ID, "build-1");
+    for (sign_ins, available) in [
+        (vec![], &[][..]),
+        (vec![codex.clone()], &["codex"][..]),
+        (vec![codex, claude], &["codex", "claude_code"][..]),
+    ] {
+        let mut responses = with_no_grants(Vec::new());
+        responses.push(connection_page(&sign_ins, None));
+        let deployment = Deployment::signed_in(responses);
+        let output = deployment.doctor_with(
+            &deployment.server.api_url,
+            &tree,
+            true,
+            &["--runner", RUNNER_ID],
+            &[("CODEX_HOME", codex_home.path().to_str().unwrap())],
+        );
+        assert_eq!(output.status.code(), Some(i32::from(available.len() != 2)));
+        let report = json_report(&output);
+        assert_eq!(report["requirements"].as_array().unwrap().len(), 2);
+        assert!(
+            report["unknown"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|origin| origin["name"] == "BUILDKITE_API_TOKEN")
+        );
+        for kind in ["codex", "claude_code"] {
+            if available.contains(&kind) {
+                assert_judged(
+                    &report,
+                    kind,
+                    "met",
+                    "credential_usable",
+                    Some("credential"),
+                );
+                assert_eq!(held(&report, kind)["runnerState"], "pending");
+            } else {
+                assert_grant_fails(
+                    &report,
+                    kind,
+                    "missing",
+                    "credential_not_connected",
+                    "connect",
+                    &format!("useful account credential connect {kind} --runner"),
+                );
+            }
+        }
+        assert_read_paths(deployment, &[READ_ACME, LIST_FIRST_PAGE, SIGN_INS_READ]);
+    }
 }
 
 /// A Git whose `origin` remote is at `gitlab.com` and which leaves a file named `invoked`
@@ -2154,14 +2284,12 @@ fn codex_workflow(workflow: &str) -> String {
         .replace("model: claude-opus-4-1", "model: gpt-5.4")
 }
 
-/// The member's grants list: an active GitHub grant authorized for `RUNNER_ID`, a Codex grant
-/// that runner reported delivered and accepted at its last use, and a revoked Linear grant.
+/// The member's grants list has an active GitHub grant and a revoked Linear grant.
 fn held_grants() -> Vec<u8> {
     page(
         &[
             oauth_grant(OAUTH_GRANT_ID, "github", "active"),
             oauth_grant(REVOKED_OAUTH_GRANT_ID, "linear", "revoked"),
-            native_grant_in_use(),
         ],
         None,
     )
@@ -2176,10 +2304,16 @@ fn grants_tree_connections() -> Vec<Vec<u8>> {
     ]
 }
 
-/// The scripted connection and grant reads for `grants_tree()` in `acme`.
+/// The scripted connection and credential reads for `grants_tree()` in `acme`.
 fn grants_tree_reads(grants: Vec<u8>) -> Vec<Vec<u8>> {
     let mut responses = grants_tree_connections();
-    responses.extend(github_grants_read(grants));
+    let mut codex = codex_sign_in(RUNNER_ID, "build-1");
+    codex["report"] = json!({
+        "state": "signed_in", "lastUse": "accepted", "reportedAt": "2026-12-04T02:00:00Z"
+    });
+    responses.extend(grants_read(grants));
+    responses.push(connection_page(&[codex], None));
+    responses.push(predating_served());
     responses
 }
 
@@ -2189,6 +2323,7 @@ fn assert_grants_tree_requests(deployment: Deployment, reports: usize) {
         LINEAR_LIST,
         READ_ACME,
         LIST_FIRST_PAGE,
+        SIGN_INS_READ,
         READ_SERVED,
     ];
     assert_read_paths(deployment, &one_report.repeat(reports));
@@ -2248,8 +2383,8 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
         ("github", OAUTH_GRANT_ID, 1, "identityId", IDENTITY_ID),
         (
             "codex",
-            NATIVE_GRANT_ID,
-            2,
+            CODEX_SIGN_IN_ID,
+            1,
             "organizationId",
             ORGANIZATION_ID,
         ),
@@ -2278,7 +2413,7 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
     for fragment in [
         "credentials of github:",
         &format!("credential {OAUTH_GRANT_ID} ·"),
-        &format!("credential {NATIVE_GRANT_ID} ·"),
+        &format!("sign-in {CODEX_SIGN_IN_ID} ·"),
         RUNNER_ID,
         "useful account credential connect linear",
         deployment.server.api_url.as_str(),
@@ -2292,12 +2427,16 @@ fn workflow_doctor_shows_the_members_grants_beside_each_requirement() {
 }
 
 #[test]
-fn workflow_doctor_keeps_the_coding_agent_grants_of_the_organization_in_effect() {
+fn workflow_doctor_reads_sign_ins_when_the_organization_is_named_by_id() {
     let tree = grants_tree();
     let deployment = Deployment::signed_in(
         [
             grants_tree_connections(),
-            vec![held_grants(), predating_served()],
+            vec![
+                held_grants(),
+                connection_page(&[], None),
+                predating_served(),
+            ],
         ]
         .concat(),
     );
@@ -2319,9 +2458,10 @@ fn workflow_doctor_keeps_the_coding_agent_grants_of_the_organization_in_effect()
     );
     // An organization named by ID is not read before the grants.
     let requests = deployment.requests();
-    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert_eq!(requests.len(), 5, "{requests:?}");
     assert!(requests[2].starts_with(LIST_FIRST_PAGE), "{}", requests[2]);
-    assert!(requests[3].starts_with(READ_SERVED), "{}", requests[3]);
+    assert!(requests[3].starts_with(SIGN_INS_READ), "{}", requests[3]);
+    assert!(requests[4].starts_with(READ_SERVED), "{}", requests[4]);
 }
 
 #[test]
@@ -2329,12 +2469,7 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
     let tree = grants_tree();
     let github = oauth_grant(OAUTH_GRANT_ID, "github", "active");
     let linear = oauth_grant(LINEAR_GRANT_ID, "linear", "active");
-    let grants = || {
-        page(
-            &[github.clone(), linear.clone(), native_grant_in_use()],
-            None,
-        )
-    };
+    let grants = || page(&[github.clone(), linear.clone()], None);
     let deployment =
         Deployment::signed_in([grants_tree_reads(grants()), grants_tree_reads(grants())].concat());
 
@@ -2361,109 +2496,15 @@ fn workflow_doctor_reports_each_grant_on_the_named_runner() {
     }
     let codex = held(&other, "codex");
     assert_eq!(codex["runnerId"], RUNNER_ID);
-    assert!(codex.get("runnerState").is_none(), "{codex}");
+    assert_eq!(codex["runnerState"], "ready", "{codex}");
     assert_judged(&other, "codex", "missing", "credential_not_connected", None);
     assert_grants_tree_requests(deployment, 2);
-
-    let report = |state: &str, last_use: Option<&str>| {
-        let mut report =
-            json!({"state": state, "generation": 2, "reportedAt": "2026-11-02T10:07:00Z"});
-        if let Some(last_use) = last_use {
-            report["lastUse"] = last_use.into();
-        }
-        report
-    };
-    for (runner_report, runner_state, next_action, state, code) in [
-        (
-            None,
-            "pending",
-            "wait_for_runner",
-            "met",
-            "credential_usable",
-        ),
-        (
-            Some(report("delivered", Some("refused"))),
-            "refused",
-            "reconnect",
-            "needs_attention",
-            "credential_needs_attention",
-        ),
-        (
-            Some(report("install_failed", None)),
-            "not_delivered",
-            "sync_runner",
-            "missing",
-            "credential_not_ready",
-        ),
-    ] {
-        let mut codex = native_grant_in_use();
-        let binding = codex
-            .as_object_mut()
-            .expect("credential should be an object");
-        match &runner_report {
-            None => binding.remove("report"),
-            Some(runner_report) => binding.insert("report".to_owned(), runner_report.clone()),
-        };
-        let deployment = Deployment::signed_in(grants_tree_reads(page(&[codex], None)));
-
-        let output = deployment.doctor_on(&tree, true, RUNNER_ID);
-        // GitHub is still missing even when the Codex credential meets its requirement.
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-
-        let report = json_report(&output);
-        let codex = held(&report, "codex");
-        assert_eq!(codex["runnerId"], RUNNER_ID);
-        assert_eq!(codex["runnerState"], runner_state, "{runner_report:?}");
-        assert_eq!(codex["nextAction"], next_action, "{runner_report:?}");
-        // GitHub keeps the code its integration read gave it.
-        assert_judged(&report, "github", "missing", "not_connected", None);
-        assert_judged(
-            &report,
-            "codex",
-            state,
-            code,
-            (state == "met").then_some("credential"),
-        );
-        assert_grants_tree_requests(deployment, 1);
-    }
 }
 
 const LINEAR_GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abe";
 
 fn linear_grant() -> Value {
     oauth_grant(LINEAR_GRANT_ID, "linear", "active")
-}
-
-/// A Codex grant authorized for `RUNNER_ID`, whose runner made `report`, or none.
-fn codex_grant_with_report(report: Option<Value>) -> Value {
-    let mut grant = native_grant_in_use();
-    let binding = grant
-        .as_object_mut()
-        .expect("credential should be an object");
-    match report {
-        None => binding.remove("report"),
-        Some(report) => binding.insert("report".to_owned(), report),
-    };
-    grant
-}
-
-/// A second Codex grant, authorized for no runner.
-fn unauthorized_codex_grant() -> Value {
-    let mut grant = codex_grant_with_report(None);
-    grant["id"] = "agl_01k0z6r1w8f4jy2m7q9v3x5abd".into();
-    let grant_fields = grant.as_object_mut().unwrap();
-    grant_fields.remove("runnerId");
-    grant_fields.remove("delivery");
-    grant
-}
-
-/// A runner's report of a coding agent grant at its generation.
-fn runner_report(state: &str, last_use: Option<&str>) -> Value {
-    let mut report = json!({"state": state, "generation": 2, "reportedAt": "2026-11-02T10:07:00Z"});
-    if let Some(last_use) = last_use {
-        report["lastUse"] = last_use.into();
-    }
-    report
 }
 
 /// The reads of one doctor of a tree that needs Linear in `acme`: a ready Linear connection,
@@ -2743,7 +2784,7 @@ fn workflow_doctor_names_the_openai_key_for_codex_on_a_runner() {
         ("prompts/message.md", "Message."),
         ("prompts/recovery.md", "Recovery prompt."),
     ]);
-    let mut responses = with_no_grants(Vec::new());
+    let mut responses = with_no_member_credentials(Vec::new());
     responses.extend([page(&[], None), page(&[], None)]);
     let deployment = Deployment::signed_in(responses);
 
@@ -2765,7 +2806,13 @@ fn workflow_doctor_names_the_openai_key_for_codex_on_a_runner() {
     );
     assert_read_paths(
         deployment,
-        &[READ_ACME, LIST_FIRST_PAGE, KEY_READS[0], KEY_READS[1]],
+        &[
+            READ_ACME,
+            LIST_FIRST_PAGE,
+            SIGN_INS_READ,
+            KEY_READS[0],
+            KEY_READS[1],
+        ],
     );
 }
 
@@ -2814,9 +2861,13 @@ fn workflow_doctor_requires_a_declaration_in_every_workflow_that_calls_for_an_ag
 fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
     // Linear, Claude Code and Codex.
     let tree = WorkflowTree::new();
-    let mut codex = native_grant_in_use();
-    codex["report"] = runner_report("foreign_login", None);
-    let reads = ready_linear_and_sign_in_reads(&[codex], &[claude_sign_in(RUNNER_ID, "build-1")]);
+    let reads = ready_linear_and_sign_in_reads(
+        &[],
+        &[
+            claude_sign_in(RUNNER_ID, "build-1"),
+            codex_sign_in(RUNNER_ID, "build-1"),
+        ],
+    );
     let deployment = Deployment::signed_in([reads.clone(), reads].concat());
 
     let output = deployment.doctor_on(&tree, true, RUNNER_ID);
@@ -2830,16 +2881,15 @@ fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
         "integration_ready",
         Some("integration"),
     );
-    // The host's own Codex login, which the runner reported on the grant's authorization.
-    assert_judged(&report, "codex", "met", "host_login", Some("host"));
-    // A Claude Code sign-in pending on the runner.
-    assert_judged(
-        &report,
-        "claude_code",
-        "met",
-        "credential_usable",
-        Some("credential"),
-    );
+    for kind in ["codex", "claude_code"] {
+        assert_judged(
+            &report,
+            kind,
+            "met",
+            "credential_usable",
+            Some("credential"),
+        );
+    }
     assert_eq!(
         report["summary"],
         json!({"met": 3, "missing": 0, "needsAttention": 0, "unverified": 0, "unknown": 10})
@@ -2850,183 +2900,10 @@ fn workflow_doctor_on_a_runner_reports_what_meets_each_requirement() {
     assert_eq!(human.status.code(), Some(0), "{human:?}");
     let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
     let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
-    for field in [
-        "met by: integration",
-        "met by: host",
-        "met by: credential",
-        "met: 3",
-    ] {
+    for field in ["met by: integration", "met by: credential", "met: 3"] {
         assert!(lines.contains(&field), "{field} missing from:\n{stdout}");
     }
     assert_only_reads(deployment);
-}
-
-#[test]
-fn workflow_doctor_ignores_a_legacy_claude_code_grant() {
-    let tree = WorkflowTree::new();
-    let mut codex = native_grant_in_use();
-    codex["report"] = runner_report("foreign_login", None);
-    let mut legacy = codex_grant_with_report(Some(runner_report("foreign_login", None)));
-    legacy["provider"] = json!("claude_code");
-    legacy["id"] = json!("agl_01k0z6r1w8f4jy2m7q9v3x5abe");
-    let deployment = Deployment::signed_in(ready_linear_and_sign_in_reads(&[codex, legacy], &[]));
-
-    let output = deployment.doctor_on(&tree, true, RUNNER_ID);
-
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let report = json_report(&output);
-    assert_grant_fails(
-        &report,
-        "claude_code",
-        "missing",
-        "credential_not_connected",
-        "connect",
-        "useful account credential connect claude_code --runner",
-    );
-    assert_judged(&report, "codex", "met", "host_login", Some("host"));
-    assert_eq!(report["summary"]["missing"], 1);
-    assert_only_reads(deployment);
-}
-
-#[test]
-fn workflow_doctor_on_a_runner_fails_a_coding_agent_no_grant_serves() {
-    let tree = single_file_tree(&codex_workflow(LINEAR_WORKFLOW));
-    let cases = [
-        (
-            vec![],
-            "missing",
-            "credential_not_connected",
-            "connect",
-            "useful account credential connect codex --runner",
-        ),
-        (
-            vec![codex_grant_with_report(Some(runner_report(
-                "delivered",
-                Some("refused"),
-            )))],
-            "needs_attention",
-            "credential_needs_attention",
-            "reconnect",
-            "useful account credential reconnect",
-        ),
-        (
-            vec![codex_grant_with_report(Some(runner_report(
-                "install_failed",
-                None,
-            )))],
-            "missing",
-            "credential_not_ready",
-            "sync_runner",
-            "useful runner sync",
-        ),
-        // A grant authorized for the runner is reported before one that is not.
-        (
-            vec![
-                unauthorized_codex_grant(),
-                codex_grant_with_report(Some(runner_report("install_failed", None))),
-            ],
-            "missing",
-            "credential_not_ready",
-            "sync_runner",
-            "useful runner sync",
-        ),
-    ];
-    for (grants, state, code, next_action, command) in cases {
-        let deployment = Deployment::signed_in(ready_linear_reads(&grants));
-
-        let output = deployment.doctor_on(&tree, true, RUNNER_ID);
-
-        assert_eq!(output.status.code(), Some(1), "{code}: {output:?}");
-        let report = json_report(&output);
-        assert_grant_fails(&report, "codex", state, code, next_action, command);
-        assert_judged(
-            &report,
-            "linear",
-            "met",
-            "integration_ready",
-            Some("integration"),
-        );
-        assert_eq!(deployment.linear_list_requests().len(), 1);
-    }
-
-    let deployment = Deployment::signed_in(ready_linear_reads(&[]));
-    let human = deployment.doctor_on(&tree, false, RUNNER_ID);
-
-    assert_eq!(human.status.code(), Some(1), "{human:?}");
-    let stdout = String::from_utf8(human.stdout).expect("report should be UTF-8");
-    let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
-    for field in ["✗ Codex", "code: credential_not_connected", "missing: 1"] {
-        assert!(lines.contains(&field), "{field} missing from:\n{stdout}");
-    }
-    deployment.linear_list_requests();
-}
-
-#[test]
-fn workflow_doctor_on_a_runner_meets_a_need_with_a_grant_it_can_use() {
-    let tree = single_file_tree(&codex_workflow(LINEAR_WORKFLOW));
-    // Available, unverified at its generation and pending the runner's report.
-    for codex in [
-        codex_grant_with_report(Some(runner_report("delivered", Some("accepted")))),
-        codex_grant_with_report(Some(runner_report("delivered", None))),
-        codex_grant_with_report(None),
-    ] {
-        let grants = [
-            oauth_grant(OAUTH_GRANT_ID, "github", "active"),
-            linear_grant(),
-            codex,
-        ];
-        // No Linear connection: the grant meets the need before the connection would.
-        let deployment = Deployment::signed_in(
-            [
-                vec![connection_page(&[], None)],
-                grants_read(page(&grants, None)).to_vec(),
-            ]
-            .concat(),
-        );
-
-        let output = deployment.doctor_on(&tree, true, RUNNER_ID);
-
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let report = json_report(&output);
-        for kind in ["linear", "codex"] {
-            assert_judged(
-                &report,
-                kind,
-                "met",
-                "credential_usable",
-                Some("credential"),
-            );
-        }
-        assert_eq!(deployment.linear_list_requests().len(), 1);
-    }
-}
-
-#[test]
-fn workflow_doctor_judges_the_codex_binding_report() {
-    let tree = single_file_tree(&codex_workflow(LINEAR_WORKFLOW));
-    for (report, expected) in [
-        (runner_report("delivered", Some("accepted")), "credential"),
-        (runner_report("foreign_login", None), "host"),
-    ] {
-        let grant = codex_grant_with_report(Some(report));
-        let deployment = Deployment::signed_in(ready_linear_reads(&[grant]));
-        let output = deployment.doctor_on(&tree, true, RUNNER_ID);
-        let report = json_report(&output);
-        let login = held(&report, "codex");
-        assert_eq!(login["runnerId"], RUNNER_ID);
-        assert!(login.get("authorizations").is_none(), "{login}");
-        match expected {
-            "host" => assert_judged(&report, "codex", "met", "host_login", Some("host")),
-            _ => assert_judged(
-                &report,
-                "codex",
-                "met",
-                "credential_usable",
-                Some("credential"),
-            ),
-        }
-        assert_only_reads(deployment);
-    }
 }
 
 #[test]

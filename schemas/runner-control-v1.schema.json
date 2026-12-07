@@ -23,41 +23,6 @@
     { "$ref": "#/$defs/errorResponse" }
   ],
   "$defs": {
-    "codexLogins": {
-      "type": "array",
-      "maxItems": 256,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["credentialId", "state"],
-        "properties": {
-          "credentialId": { "type": "string", "pattern": "^agl_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
-          "generation": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
-          "state": {
-            "enum": [
-              "delivered", "not_authorized", "revoked", "foreign_login", "unsupported_target",
-              "stale_generation", "cloud_unavailable", "install_failed"
-            ]
-          },
-          "installedAt": { "type": "string", "format": "date-time" },
-          "lastUse": { "enum": ["accepted", "refused", "exhausted"] },
-          "lastUseAt": { "type": "string", "format": "date-time" },
-          "resetsAt": { "type": "string", "format": "date-time" }
-        },
-        "dependentRequired": {
-          "generation": ["installedAt"],
-          "installedAt": ["generation"],
-          "lastUse": ["lastUseAt", "generation"],
-          "lastUseAt": ["lastUse"],
-          "resetsAt": ["lastUse"]
-        },
-        "dependentSchemas": {
-          "resetsAt": { "properties": { "lastUse": { "const": "exhausted" } } }
-        },
-        "if": { "properties": { "state": { "const": "delivered" } } },
-        "then": { "required": ["generation"] }
-      }
-    },
     "statusRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -236,10 +201,11 @@
     "signIn": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "generation", "state"],
+      "required": ["id", "generation", "provider", "state"],
       "properties": {
         "id": { "type": "string", "pattern": "^rsi_[0-7][0-9a-hjkmnp-tv-z]{25}$" },
         "generation": { "type": "integer", "minimum": 1 },
+        "provider": { "enum": ["claude_code", "codex"] },
         "state": { "enum": ["signed_in", "signed_out"] },
         "loginExpiresAt": { "type": "string", "format": "date-time" },
         "lastUse": { "enum": ["accepted", "refused", "exhausted"] },
@@ -303,10 +269,10 @@
       }
     },
     "credentialReadiness": {
-      "description": "Each provider's readiness as the runner last recorded it in runner-credentials-v3, without the path of an install.",
+      "description": "OAuth provider, host declaration and sign-in readiness as the runner last recorded it.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["updatedAt", "providers", "logins"],
+      "required": ["updatedAt", "providers"],
       "properties": {
         "updatedAt": { "type": "string", "format": "date-time" },
         "declarations": {
@@ -314,7 +280,6 @@
           "maxItems": 3,
           "items": { "$ref": "#/$defs/declarationReadiness" }
         },
-        "logins": { "$ref": "#/$defs/codexLogins" },
         "signIns": {
           "type": "array",
           "maxItems": 256,
@@ -324,26 +289,9 @@
           "type": "array",
           "maxItems": 16,
           "items": {
-            "oneOf": [{ "$ref": "#/$defs/installableAgentLogin" }, { "$ref": "#/$defs/brokeredAgentLogin" }]
+            "$ref": "#/$defs/brokeredAgentLogin"
           }
         }
-      }
-    },
-    "installableAgentLogin": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["provider", "state"],
-      "properties": {
-        "provider": { "enum": ["claude_code", "codex"] },
-        "state": {
-          "enum": [
-            "delivered", "not_authorized", "revoked", "foreign_login", "unsupported_target",
-            "stale_generation", "cloud_unavailable", "install_failed"
-          ]
-        },
-        "checkedAt": { "type": "string", "format": "date-time" },
-        "selected": { "type": "boolean" },
-        "source": { "enum": ["host", "credential"] }
       }
     },
     "brokeredAgentLogin": {
@@ -466,26 +414,10 @@
         "schemaVersion": { "const": 1 },
         "outcome": { "const": "synced" },
         "credentials": { "$ref": "#/$defs/credentialReadiness" },
-        "unansweredChecks": {
-          "description": "Each installed login whose check in the setup gave no answer, with why; absent when there is none.",
-          "type": "array",
-          "minItems": 1,
-          "uniqueItems": true,
-          "items": { "$ref": "#/$defs/unansweredCheck" }
-        },
         "credentialMode": {
           "description": "The credential mode the setup went by, as Cloud last named it in a welcome or an assignment offer when the setup began; absent while the runner goes by none, and where a serving process that predates it answers.",
           "enum": ["cloud", "host"]
         }
-      }
-    },
-    "unansweredCheck": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["provider", "cause"],
-      "properties": {
-        "provider": { "enum": ["claude_code", "codex"] },
-        "cause": { "enum": ["program_unavailable", "start_failed", "timed_out", "harness_error"] }
       }
     },
     "overviewResponse": {
@@ -510,10 +442,9 @@
         "credentials": {
           "description": "Each provider's readiness with the members status gives; an entry a reader cannot read as its own is kept as its provider and state.",
           "type": "object",
-          "required": ["updatedAt", "providers", "logins"],
+          "required": ["updatedAt", "providers"],
           "properties": {
             "updatedAt": { "type": "string", "format": "date-time" },
-            "logins": { "$ref": "#/$defs/codexLogins" },
             "providers": {
               "type": "array",
               "items": {

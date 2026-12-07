@@ -1159,7 +1159,7 @@
                 "holdsWaitingRuns": {"const": 1},
                 "isolatesSteps": {"const": 1},
                 "credentialMode": {"const": 1},
-                "credentialRoutes": {"const": 6},
+                "credentialRoutes": {"const": 7},
                 "heldAssignments": {
                   "type": "array",
                   "maxItems": 1024,

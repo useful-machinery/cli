@@ -402,34 +402,6 @@ fn the_disk_reading_and_its_low_warning_are_drawn_without_color() {
 }
 
 #[test]
-fn codex_logins_get_separate_rows_and_unshown_logins_are_counted() {
-    let ids = [
-        "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
-        "agl_01k0z6r1w8f4jy2m7q9v3x5abd",
-        "agl_01k0z6r1w8f4jy2m7q9v3x5abe",
-    ];
-    for area in [MINIMUM, Rect::new(0, 0, 120, 30)] {
-        let mut overview = overview(BOOT_A);
-        overview.logins.extend(ids.map(|id| RunnerWatchLogin {
-            provider: "codex".to_owned(),
-            credential_id: Some(id.to_owned()),
-            ready: true,
-            state: "ready".to_owned(),
-            reason: None,
-        }));
-        let screen = RunnerWatchScreen::new(overview, observed_at(0));
-        let mut interaction = RunnerWatchInteraction::new(area);
-        let rows = buffer_rows(&render_screen(&screen, &mut interaction, area, false));
-
-        let first = rows.iter().find(|row| row.contains(ids[0])).unwrap();
-        let second = rows.iter().find(|row| row.contains(ids[1])).unwrap();
-        assert_ne!(first, second, "{rows:#?}");
-        assert!(second.contains("+1 more"), "{rows:#?}");
-        assert!(!rows.iter().any(|row| row.contains(ids[2])), "{rows:#?}");
-    }
-}
-
-#[test]
 fn an_outcome_shows_each_fact_whole_or_counts_it_at_the_minimum_size() {
     let facts = [
         "claude-code set up",
@@ -1918,21 +1890,18 @@ fn overview(boot_id: &str) -> RunnerWatchOverview {
         logins: vec![
             RunnerWatchLogin {
                 provider: "claude-code".to_owned(),
-                credential_id: None,
                 ready: true,
                 state: "ready".to_owned(),
                 reason: None,
             },
             RunnerWatchLogin {
                 provider: "linear".to_owned(),
-                credential_id: None,
                 ready: false,
                 state: "not_delivered".to_owned(),
                 reason: Some("not_authorized".to_owned()),
             },
             RunnerWatchLogin {
                 provider: "codex".to_owned(),
-                credential_id: None,
                 ready: true,
                 state: "unverified".to_owned(),
                 reason: None,

@@ -21,6 +21,10 @@ pub enum RunnerSignInMethod {
     Claudeai,
     #[serde(rename = "console")]
     Console,
+    #[serde(rename = "device_code")]
+    DeviceCode,
+    #[serde(rename = "browser")]
+    Browser,
 }
 
 impl std::fmt::Display for RunnerSignInMethod {
@@ -28,6 +32,8 @@ impl std::fmt::Display for RunnerSignInMethod {
         match self {
             Self::Claudeai => write!(f, "claudeai"),
             Self::Console => write!(f, "console"),
+            Self::DeviceCode => write!(f, "device_code"),
+            Self::Browser => write!(f, "browser"),
         }
     }
 }

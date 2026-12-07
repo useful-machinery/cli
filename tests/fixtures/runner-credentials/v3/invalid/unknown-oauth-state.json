@@ -4,9 +4,8 @@
   "updatedAt": "2026-11-12T01:00:00Z",
   "providers": [
     {
-      "provider": "codex",
-      "state": "needs_attention"
+      "provider": "github",
+      "state": "awaiting_consent"
     }
-  ],
-  "logins": []
+  ]
 }

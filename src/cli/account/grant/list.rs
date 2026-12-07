@@ -2,7 +2,7 @@ use clap::Args;
 
 use super::super::super::integration_token::{self, Tokens};
 use crate::exit_code::ExitCode;
-use useful_api::{IntegrationTokenOwner, MemberGrantKind};
+use useful_api::IntegrationTokenOwner;
 use useful_human_auth::Deployment;
 
 use super::{Options, accounts, every_grant, output, projection, sign_in, unrevoked};
@@ -27,9 +27,7 @@ impl Command {
     pub(super) fn run(self, deployment: &Deployment) -> anyhow::Result<ExitCode> {
         let json = self.options.json;
         let read = super::with_api(deployment, &self.options, |api| {
-            let mut grants: Vec<_> = every_grant(api)?.into_iter().filter(unrevoked).collect();
-            // Cloud lists OAuth grants first; the order is kept whatever it sends.
-            grants.sort_by_key(|grant| grant.kind != MemberGrantKind::ProviderCredentialKindOAuth);
+            let grants: Vec<_> = every_grant(api)?.into_iter().filter(unrevoked).collect();
             // One read names both the providers and the token services served.
             let served = api.served_integrations()?;
             let tokens = match &served {

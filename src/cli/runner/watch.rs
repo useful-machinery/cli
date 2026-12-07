@@ -33,11 +33,10 @@ use useful_execution::{
 use useful_runner::{
     AgentLoginSetupResult, AgentLoginState, AssignmentAnswer, AssignmentDetail, AssignmentLog,
     AssignmentLogSource, AssignmentLogStream, AssignmentPhase, AssignmentQuery, AssignmentRun,
-    AssignmentStep, CodexLoginReadiness, ConnectionState, ControlError, LiveStepState, OpenWord,
-    Operation, Overview, OverviewAnswer, OverviewAssignment, OverviewDisk, OverviewEvent,
-    OverviewProviderReadiness, OverviewRecentAssignment, OverviewRunElement, OverviewRunningStep,
-    OverviewWait, ProviderReadiness, RequestFailure, Response, RunResult, RunnerEventKind,
-    StepPathPart,
+    AssignmentStep, ConnectionState, ControlError, LiveStepState, OpenWord, Operation, Overview,
+    OverviewAnswer, OverviewAssignment, OverviewDisk, OverviewEvent, OverviewProviderReadiness,
+    OverviewRecentAssignment, OverviewRunElement, OverviewRunningStep, OverviewWait,
+    ProviderReadiness, RequestFailure, Response, RunResult, RunnerEventKind, StepPathPart,
 };
 
 use useful_support::RunnerCredentialState;
@@ -399,8 +398,7 @@ fn reload_outcome(answer: Result<Response, RequestFailure>) -> RunnerWatchOutcom
     }
 }
 
-/// How a credential setup was answered: each provider's readiness, and each check that
-/// gave no answer with its cause.
+/// How a credential setup was answered, with each OAuth provider's readiness.
 fn setup_outcome(answer: Result<Response, RequestFailure>) -> RunnerWatchOutcome {
     match answer {
         Ok(Response::AgentLoginsSynced(synced)) => {
@@ -409,21 +407,7 @@ fn setup_outcome(answer: Result<Response, RequestFailure>) -> RunnerWatchOutcome
                 .providers
                 .iter()
                 .map(|entry| login_fact(&known_login(entry)))
-                .chain(
-                    synced
-                        .readiness
-                        .logins
-                        .iter()
-                        .map(|entry| login_fact(&codex_login(entry))),
-                )
                 .collect::<Vec<_>>();
-            facts.extend(synced.unanswered_checks.iter().map(|check| {
-                format!(
-                    "{} check gave no answer ({})",
-                    check.provider.as_str(),
-                    check.cause.as_str()
-                )
-            }));
             if facts.is_empty() {
                 facts.push("Cloud holds no login for the runner".to_owned());
             }
@@ -529,14 +513,7 @@ fn view(overview: Overview) -> Option<RunnerWatchOverview> {
         current_credential_id,
         pending_credential_id,
         logins: agent_logins
-            .map(|logins| {
-                logins
-                    .providers
-                    .iter()
-                    .map(login)
-                    .chain(logins.logins.iter().map(codex_login))
-                    .collect()
-            })
+            .map(|logins| logins.providers.iter().map(login).collect())
             .unwrap_or_default(),
         counts: RunnerWatchCounts {
             preparing: counts.preparing,
@@ -591,7 +568,6 @@ fn login(entry: &OverviewProviderReadiness) -> RunnerWatchLogin {
             let ready = state == AgentLoginState::Ready.as_str();
             RunnerWatchLogin {
                 provider: provider.clone(),
-                credential_id: None,
                 ready,
                 state: state.clone(),
                 reason: None,
@@ -607,28 +583,25 @@ fn known_login(entry: &ProviderReadiness) -> RunnerWatchLogin {
         RunnerCredentialState::Ready | RunnerCredentialState::Unverified
     );
     let state = runner_state.as_str();
-    let reason = entry.failure_code().unwrap_or_else(|| entry.state.as_str());
+    let reason = entry.state.as_str();
     RunnerWatchLogin {
         provider: entry.provider.as_str().to_owned(),
-        credential_id: None,
         ready,
         state: state.to_owned(),
         reason: (!ready && reason != state).then(|| reason.to_owned()),
     }
 }
 
-fn codex_login(entry: &CodexLoginReadiness) -> RunnerWatchLogin {
-    let mut login = known_login(&entry.as_provider_readiness());
-    login.credential_id = Some(entry.credential_id.clone());
-    login
-}
-
 fn login_fact(login: &RunnerWatchLogin) -> String {
-    let label = login.label();
-    let RunnerWatchLogin { state, reason, .. } = login;
+    let RunnerWatchLogin {
+        provider,
+        state,
+        reason,
+        ..
+    } = login;
     match reason {
-        Some(reason) => format!("{label} {state} ({reason})"),
-        None => format!("{label} {state}"),
+        Some(reason) => format!("{provider} {state} ({reason})"),
+        None => format!("{provider} {state}"),
     }
 }
 
@@ -890,10 +863,7 @@ fn known_word(value: impl Serialize) -> String {
 mod tests {
     use super::*;
 
-    use useful_runner::{
-        AgentLoginCheckCause, AgentLoginProvider, AgentLoginReadiness, ProtocolFailure,
-        SyncedAgentLogins, UnansweredCheck,
-    };
+    use useful_runner::{AgentLoginReadiness, ProtocolFailure, SyncedAgentLogins};
 
     fn fixture_document() -> serde_json::Value {
         fixture_named("overview-response.json")
@@ -1257,29 +1227,12 @@ mod tests {
 
         assert_eq!(
             view.logins,
-            [
-                RunnerWatchLogin {
-                    provider: "codex".to_owned(),
-                    credential_id: None,
-                    ready: true,
-                    state: "unverified".to_owned(),
-                    reason: None,
-                },
-                RunnerWatchLogin {
-                    provider: "github".to_owned(),
-                    credential_id: None,
-                    ready: false,
-                    state: "not_delivered".to_owned(),
-                    reason: None,
-                },
-                RunnerWatchLogin {
-                    provider: "codex".to_owned(),
-                    credential_id: Some("agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
-                    ready: true,
-                    state: "unverified".to_owned(),
-                    reason: None,
-                },
-            ]
+            ["github", "gitlab"].map(|provider| RunnerWatchLogin {
+                provider: provider.to_owned(),
+                ready: false,
+                state: "not_delivered".to_owned(),
+                reason: None,
+            })
         );
 
         let document = fixture_document();
@@ -1385,7 +1338,6 @@ mod tests {
             view.logins.iter().find(|login| login.provider == "gemini"),
             Some(&RunnerWatchLogin {
                 provider: "gemini".to_owned(),
-                credential_id: None,
                 ready: false,
                 state: "paused".to_owned(),
                 reason: None,
@@ -1409,30 +1361,19 @@ mod tests {
 
         let readiness: AgentLoginReadiness = serde_json::from_value(serde_json::json!({
             "updatedAt": "2026-11-19T14:00:00Z",
-            "providers": [{"provider": "codex", "state": "install_failed"}],
-            "logins": []
+            "providers": [{"provider": "github", "state": "install_failed"}]
         }))
         .unwrap();
         let synced = setup_outcome(Ok(Response::AgentLoginsSynced(SyncedAgentLogins {
             readiness,
             credential_mode: None,
-            unanswered_checks: vec![UnansweredCheck {
-                provider: AgentLoginProvider::ClaudeCode,
-                cause: AgentLoginCheckCause::TimedOut,
-            }],
         })));
         assert!(matches!(synced, RunnerWatchOutcome::Done(_)));
         assert!(
             facts(&synced)
                 .iter()
-                .any(|fact| fact.contains("codex not_delivered (install_failed)"))
+                .any(|fact| fact.contains("github not_delivered (install_failed)"))
         );
-        assert!(
-            facts(&synced)
-                .iter()
-                .any(|fact| fact.contains("claude_code") && fact.contains("timed_out"))
-        );
-
         for (outcome, code) in [
             (
                 setup_outcome(Ok(Response::Error(ControlError::RunnerBusy))),

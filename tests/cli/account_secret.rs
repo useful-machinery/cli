@@ -260,7 +260,7 @@ fn connect_refuses_invalid_secret_input_and_sign_in_options() {
 
     // Signing in to each provider the member lacks selects no secret.
     let (server, _credentials, credential) = prepared(vec![
-        holding(&["github", "gitlab.com", "linear", "example"], true),
+        holding(&["github", "gitlab.com", "linear", "example"]),
         serving(),
     ]);
     let output = run(&server, &credential, &["connect", "--all", "--json"]);
@@ -349,7 +349,7 @@ fn connect_refuses_a_held_secret_naming_reconnect_which_stores_its_next_version(
     assert_eq!(replaced.status.code(), Some(0), "{transcript}");
     assert!(reports(&replaced, 2));
 
-    // The options of a sign-in are refused for a token once it is found, before it is read.
+    // The removed option is refused before any secret lookup.
     let (server, _credentials, credential) = prepared(vec![]);
     let unsuited = run_with_input(
         &server,
@@ -360,7 +360,8 @@ fn connect_refuses_a_held_secret_naming_reconnect_which_stores_its_next_version(
     );
     assert_eq!(unsuited.status.code(), Some(2));
     assert!(unsuited.stdout.is_empty());
-    assert_eq!(sent(server), [] as [&str; 0]);
+    assert!(stderr(&unsuited).contains("--device"));
+    assert!(sent(server).is_empty());
 }
 
 #[test]

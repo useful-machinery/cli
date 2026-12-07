@@ -1,18 +1,7 @@
-//! The readiness document, `.runner-agent-logins.json` beside the runner state
-//! (`runner-credentials-v3`): each provider's readiness and the record of what the runner
-//! installed. It holds no login material. A missing document means the runner has installed
-//! nothing. An entry for a provider this build does not know, which a newer `useful` may have
-//! written, is kept as it was read. Beside an install, a coding agent's entry records how the
-//! provider answered the login's last use. Each OAuth provider's entry records what the last
-//! assignment the runner admitted was issued, the run of that assignment and, once it has ended,
-//! when: never the token or the path of its file. One the runner has asked for no token of, the
-//! host's own provider's included, is written as `not_delivered`, which is how a document written
-//! before these entries lists all three. Whether a provider was selected, which an earlier
-//! `useful` wrote on its entry, is read and dropped: no provider is selected, and no entry this
-//! build writes, one it keeps as read included, carries it. Each entry may also record where the
-//! provider's credential comes from, `host` or `credential`, or for `github` `org_integration`: a coding
-//! agent's as each pass settles it, an OAuth provider's as the admission of its run did, and only
-//! beside that run.
+//! The private readiness document beside the runner state records sign-ins, declared host
+//! credentials and the last assignment's OAuth grant for each provider. It holds no credential
+//! material. Entries for providers this build does not know survive a rewrite, except for the
+//! retired `selected` flag, which the runner drops on every entry.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,10 +13,9 @@ use useful_execution::ClaudeCodeCloudProvider;
 
 use super::cloud::Issuer;
 use crate::control_protocol::{
-    AgentLoginProvider, AgentLoginReadiness, AgentLoginState, CodexLoginReadiness,
-    CredentialSource, DeclarationReadiness, DeclarationState, EarlierSelection, ProviderReadiness,
-    SignInReadiness, valid_codex_login_readiness, valid_declaration_readiness,
-    valid_sign_in_readiness,
+    AgentLoginProvider, AgentLoginReadiness, AgentLoginState, CredentialSource,
+    DeclarationReadiness, DeclarationState, EarlierSelection, ProviderReadiness, SignInReadiness,
+    valid_declaration_readiness, valid_sign_in_readiness,
 };
 use crate::enrollment::{parse_rfc3339, present, read_private_document, write_private_json};
 
@@ -59,10 +47,6 @@ pub(crate) fn readiness_path(runner_state_path: &Path) -> PathBuf {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReadinessDocument {
     pub(crate) updated_at: OffsetDateTime,
-    /// Overall state and source of the Codex provider.
-    pub(crate) codex: Option<LoginReadiness>,
-    /// One entry for each Codex credential the runner has encountered in its setup.
-    pub(crate) logins: Vec<LoginReadiness>,
     /// The entries the agent-login setup carries from one document to the
     /// next without reading them: those of providers this build does not
     /// know, as they were read, kept for the build that wrote them, then each
@@ -134,7 +118,6 @@ pub(crate) struct UnknownEntry(WireEntry);
 pub(crate) struct GrantReadiness {
     /// `github`, `gitlab` or `linear`.
     pub(crate) provider: AgentLoginProvider,
-    /// Any state but `foreign_login` and `stale_generation`.
     pub(crate) state: AgentLoginState,
     pub(crate) checked_at: Option<OffsetDateTime>,
     /// What the token was issued under, exactly when `delivered`.
@@ -173,7 +156,6 @@ impl GrantReadiness {
     fn valid(&self) -> bool {
         let github = self.provider == AgentLoginProvider::Github;
         self.provider.is_brokered()
-            && self.state.held_by_grant()
             && self.issued.is_some() == (self.state == AgentLoginState::Ready)
             && self.issued.as_ref().is_none_or(|issued| {
                 issued.generation >= 1
@@ -293,21 +275,6 @@ impl GrantReadiness {
     }
 }
 
-/// One installable provider's readiness.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LoginReadiness {
-    pub(crate) provider: AgentLoginProvider,
-    pub(crate) state: AgentLoginState,
-    pub(crate) checked_at: Option<OffsetDateTime>,
-    pub(crate) login: Option<RecordedLogin>,
-    /// How the provider answered the last use of the login installed, and
-    /// when; only ever beside an install.
-    pub(crate) last_use: Option<LastUse>,
-    /// Where the coding agent's login comes from, as the pass that wrote the
-    /// entry settled it.
-    pub(crate) source: Option<CredentialSource>,
-}
-
 /// How the provider answered an agent step that received the login's
 /// variable, as the control socket also reports it.
 pub(crate) use crate::control_protocol::AgentLoginUse as UseOutcome;
@@ -319,96 +286,6 @@ pub(crate) struct LastUse {
     pub(crate) outcome: UseOutcome,
     pub(crate) at: OffsetDateTime,
     pub(crate) resets_at: Option<OffsetDateTime>,
-}
-
-/// The agent login an entry concerns.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum RecordedLogin {
-    /// A login the runner installed and has not removed.
-    Installed(Installation),
-    /// A login Cloud named that the runner does not hold, by its ID.
-    Named(String),
-}
-
-/// What the runner installed for a provider: the record that vouches for the
-/// file at `installed_path` and only there.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Installation {
-    pub(crate) agent_login_id: String,
-    pub(crate) generation: u64,
-    pub(crate) installed_at: OffsetDateTime,
-    pub(crate) installed_path: PathBuf,
-}
-
-impl LoginReadiness {
-    pub(crate) fn id(&self) -> Option<&str> {
-        match self.login.as_ref()? {
-            RecordedLogin::Installed(install) => Some(&install.agent_login_id),
-            RecordedLogin::Named(id) => Some(id),
-        }
-    }
-
-    fn to_wire(&self) -> Option<CodexLoginReadiness> {
-        let installed = self.installation();
-        let last_use = installed.and(self.last_use);
-        Some(CodexLoginReadiness {
-            credential_id: self.id()?.to_owned(),
-            state: self.state,
-            generation: installed.map(|install| install.generation),
-            installed_at: installed
-                .map(|install| format_time(install.installed_at))
-                .transpose()
-                .ok()?,
-            last_use: last_use.map(|used| used.outcome),
-            last_use_at: last_use.map(|used| format_time(used.at)).transpose().ok()?,
-            resets_at: last_use
-                .filter(|used| used.outcome == UseOutcome::Exhausted)
-                .and_then(|used| used.resets_at)
-                .map(format_time)
-                .transpose()
-                .ok()?,
-        })
-    }
-
-    fn from_wire(
-        entry: CodexLoginReadiness,
-        directory: &super::directory::LoginDirectory,
-    ) -> Option<Self> {
-        let last_use = match (entry.last_use, entry.last_use_at.as_deref()) {
-            (None, None) => None,
-            (Some(outcome), Some(at)) => Some(LastUse {
-                outcome,
-                at: parse_rfc3339(at)?,
-                resets_at: entry.resets_at.as_deref().and_then(parse_rfc3339),
-            }),
-            _ => return None,
-        };
-        let login = match (entry.generation, entry.installed_at.as_deref()) {
-            (None, None) => RecordedLogin::Named(entry.credential_id),
-            (Some(generation), Some(at)) => RecordedLogin::Installed(Installation {
-                installed_path: super::codex::auth_path(directory, &entry.credential_id)?,
-                agent_login_id: entry.credential_id,
-                generation,
-                installed_at: parse_rfc3339(at)?,
-            }),
-            _ => return None,
-        };
-        Some(Self {
-            provider: AgentLoginProvider::Codex,
-            state: entry.state,
-            checked_at: None,
-            login: Some(login),
-            last_use,
-            source: None,
-        })
-    }
-
-    pub(crate) fn installation(&self) -> Option<&Installation> {
-        match &self.login {
-            Some(RecordedLogin::Installed(installation)) => Some(installation),
-            Some(RecordedLogin::Named(_)) | None => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -449,17 +326,6 @@ impl ReadinessError {
 }
 
 impl ReadinessDocument {
-    pub(crate) fn login_by_id(&self, id: &str) -> Option<&LoginReadiness> {
-        self.logins.iter().find(|login| login.id() == Some(id))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn login(&self, provider: AgentLoginProvider) -> Option<&LoginReadiness> {
-        (provider == AgentLoginProvider::Codex)
-            .then(|| self.logins.first().or(self.codex.as_ref()))
-            .flatten()
-    }
-
     /// The OAuth provider's entry, if the runner recorded
     /// one.
     pub(crate) fn grant(&self, provider: AgentLoginProvider) -> Option<&GrantReadiness> {
@@ -500,56 +366,9 @@ impl ReadinessDocument {
         };
         let wire =
             serde_json::from_slice::<WireDocument>(&bytes).map_err(|_| ReadinessError::Invalid)?;
-        Self::from_wire(wire, path)
+        Self::from_wire(wire)
             .map(Some)
             .ok_or(ReadinessError::Invalid)
-    }
-
-    /// Reads the Codex installation an earlier runner recorded. No other runtime
-    /// reader accepts the old document, and no other information is carried over:
-    /// the other providers' entries are dropped unread, since an earlier runner
-    /// wrote members in them that this build's entry does not have.
-    pub(super) fn legacy_codex(path: &Path) -> io::Result<Option<LoginReadiness>> {
-        let bytes = match read_private_document(path, READINESS_LIMIT).map_err(io::Error::from) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return Ok(None),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let Ok(mut document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return Ok(None);
-        };
-        if let Some(providers) = document
-            .get_mut("providers")
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            providers.retain(|entry| {
-                entry.get("provider").and_then(serde_json::Value::as_str)
-                    == Some(AgentLoginProvider::Codex.as_str())
-            });
-        }
-        let Ok(wire) = serde_json::from_value::<WireDocument>(document) else {
-            return Ok(None);
-        };
-        if wire.schema_version != 3
-            || wire.logins.is_some()
-            || !wire
-                .sign_ins
-                .as_deref()
-                .is_some_and(valid_sign_in_readiness)
-        {
-            return Ok(None);
-        }
-        Ok(parse_provider_entries(wire.providers, true)
-            .and_then(|(codex, _)| codex)
-            .filter(|entry| entry.installation().is_some()))
     }
 
     /// Replaces the document atomically as a private file beside the runner
@@ -575,29 +394,12 @@ impl ReadinessDocument {
                 .filter_map(WireEntry::reported)
                 .collect(),
             declarations: wire.declarations,
-            logins: wire.logins?,
             sign_ins: wire.sign_ins?,
         })
     }
 
     fn to_wire(&self) -> Option<WireDocument> {
-        let mut providers = Vec::with_capacity(self.unknown.len() + AgentLoginProvider::ALL.len());
-        if let Some(summary) = &self.codex {
-            providers.push(WireEntry {
-                state: EntryState::Login(summary.state),
-                checked_at: summary.checked_at.map(format_time).transpose().ok()?,
-                source: summary.source,
-                ..WireEntry::bare(AgentLoginProvider::Codex)
-            });
-        }
-        let logins: Vec<_> = self
-            .logins
-            .iter()
-            .map(LoginReadiness::to_wire)
-            .collect::<Option<_>>()?;
-        if !valid_codex_login_readiness(&logins) {
-            return None;
-        }
+        let mut providers = Vec::with_capacity(self.unknown.len() + brokered_providers().count());
         providers.extend(self.unknown.iter().filter_map(|kept| match kept {
             KeptEntry::Unknown(UnknownEntry(entry)) => Some(entry.clone()),
             KeptEntry::Grant(_) => None,
@@ -621,32 +423,20 @@ impl ReadinessDocument {
                 .map(HostDeclarationReadiness::to_wire)
                 .collect::<Option<_>>()?,
             sign_ins: Some(self.sign_ins.clone()),
-            logins: Some(logins),
         })
     }
 
-    fn from_wire(wire: WireDocument, path: &Path) -> Option<Self> {
+    fn from_wire(wire: WireDocument) -> Option<Self> {
         if wire.schema_version != 3 {
             return None;
         }
         let sign_ins = wire.sign_ins?;
-        let logins = wire.logins?;
-        if !valid_sign_in_readiness(&sign_ins)
-            || !valid_codex_login_readiness(&logins)
-            || !valid_declaration_readiness(&wire.declarations)
-        {
+        if !valid_sign_in_readiness(&sign_ins) || !valid_declaration_readiness(&wire.declarations) {
             return None;
         }
-        let directory = super::directory::LoginDirectory::beside(path);
-        let (codex, unknown) = parse_provider_entries(wire.providers, false)?;
         Some(Self {
             updated_at: parse_rfc3339(&wire.updated_at)?,
-            codex,
-            logins: logins
-                .into_iter()
-                .map(|entry| LoginReadiness::from_wire(entry, &directory))
-                .collect::<Option<_>>()?,
-            unknown,
+            unknown: parse_provider_entries(wire.providers)?,
             declarations: wire
                 .declarations
                 .into_iter()
@@ -657,11 +447,7 @@ impl ReadinessDocument {
     }
 }
 
-fn parse_provider_entries(
-    providers: Vec<WireEntry>,
-    legacy: bool,
-) -> Option<(Option<LoginReadiness>, Vec<KeptEntry>)> {
-    let mut codex = None;
+fn parse_provider_entries(providers: Vec<WireEntry>) -> Option<Vec<KeptEntry>> {
     let mut seen = std::collections::BTreeSet::new();
     let mut kept = Vec::new();
     let mut count_unknown = 0;
@@ -671,27 +457,7 @@ fn parse_provider_entries(
         }
         let provider = AgentLoginProvider::named(&entry.provider);
         match provider {
-            Some(AgentLoginProvider::Codex | AgentLoginProvider::ClaudeCode) => {
-                let EntryState::Login(state) = entry.state else {
-                    return None;
-                };
-                let recorded = recorded_from_wire(entry)?;
-                if !state.held_by_login()
-                    || (!legacy && (recorded.login.is_some() || recorded.last_use.is_some()))
-                {
-                    return None;
-                }
-                if provider == Some(AgentLoginProvider::Codex) {
-                    codex = Some(LoginReadiness {
-                        provider: AgentLoginProvider::Codex,
-                        state,
-                        checked_at: recorded.checked_at,
-                        login: recorded.login,
-                        last_use: recorded.last_use,
-                        source: recorded.source,
-                    });
-                }
-            }
+            Some(AgentLoginProvider::Codex | AgentLoginProvider::ClaudeCode) => return None,
             Some(provider) => {
                 kept.extend(GrantReadiness::from_wire(provider, entry)?.map(KeptEntry::Grant))
             }
@@ -699,17 +465,19 @@ fn parse_provider_entries(
                 if !wire_name(&entry.provider) || !wire_name(entry.state.as_str()) {
                     return None;
                 }
-                recorded_from_wire(entry.clone())?;
+                if !valid_unknown_entry(&entry) {
+                    return None;
+                }
                 kept.push(KeptEntry::Unknown(UnknownEntry(entry)));
                 count_unknown += 1;
             }
         }
     }
-    if count_unknown + AgentLoginProvider::ALL.len() > ENTRY_LIMIT {
+    if count_unknown + brokered_providers().count() > ENTRY_LIMIT {
         return None;
     }
     kept.sort_by_key(KeptEntry::position);
-    Some((codex, kept))
+    Some(kept)
 }
 
 /// Whether `name` is a provider or state name as the schema admits one
@@ -721,75 +489,46 @@ fn wire_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// What an installable entry records besides its provider and state.
-struct Recorded {
-    checked_at: Option<OffsetDateTime>,
-    login: Option<RecordedLogin>,
-    last_use: Option<LastUse>,
-    source: Option<CredentialSource>,
-}
-
-/// An installable entry's check time, the agent login it records, only
-/// beside an install its last use, and its source, `host` or `credential`.
-fn recorded_from_wire(entry: WireEntry) -> Option<Recorded> {
-    if entry
+/// Validates the fields an unknown provider's entry may preserve.
+fn valid_unknown_entry(entry: &WireEntry) -> bool {
+    let has_install = match (
+        entry.generation,
+        entry.installed_at.as_deref(),
+        entry.installed_path.as_deref(),
+    ) {
+        (None, None, None) => false,
+        (Some(generation), Some(at), Some(path))
+            if generation > 0
+                && entry.credential_id.is_some()
+                && parse_rfc3339(at).is_some()
+                && Path::new(path).is_absolute() =>
+        {
+            true
+        }
+        _ => return false,
+    };
+    entry
         .credential_id
         .as_deref()
-        .is_some_and(|id| !useful_support::valid_typed_id(id, "agl_"))
-        || entry.installation_id.is_some()
-        || entry.source == Some(CredentialSource::OrgIntegration)
-        || entry.expires_at.is_some()
-        || entry.run_id.is_some()
-        || entry.ended_at.is_some()
-    {
-        return None;
-    }
-    let login = match (
-        entry.credential_id,
-        entry.generation,
-        entry.installed_at,
-        entry.installed_path,
-    ) {
-        (None, None, None, None) => None,
-        (Some(agent_login_id), None, None, None) => Some(RecordedLogin::Named(agent_login_id)),
-        (Some(agent_login_id), Some(generation), Some(installed_at), Some(installed_path)) => {
-            let installed_path = PathBuf::from(installed_path);
-            if generation == 0 || !installed_path.is_absolute() {
-                return None;
-            }
-            Some(RecordedLogin::Installed(Installation {
-                agent_login_id,
-                generation,
-                installed_at: parse_rfc3339(&installed_at)?,
-                installed_path,
-            }))
-        }
-        _ => return None,
-    };
-    let checked_at = match entry.checked_at.as_deref() {
-        Some(checked_at) => Some(parse_rfc3339(checked_at)?),
-        None => None,
-    };
-    let resets_at = match (entry.last_use, entry.resets_at.as_deref()) {
-        (_, None) => None,
-        (Some(UseOutcome::Exhausted), Some(at)) => Some(parse_rfc3339(at)?),
-        _ => return None,
-    };
-    let last_use = match (entry.last_use, entry.last_use_at.as_deref(), &login) {
-        (None, None, _) => None,
-        (Some(outcome), Some(at), Some(RecordedLogin::Installed(_))) => Some(LastUse {
-            outcome,
-            at: parse_rfc3339(at)?,
-            resets_at,
-        }),
-        _ => return None,
-    };
-    Some(Recorded {
-        checked_at,
-        login,
-        last_use,
-        source: entry.source,
-    })
+        .is_none_or(|id| useful_support::valid_typed_id(id, "agl_"))
+        && entry.installation_id.is_none()
+        && entry.source != Some(CredentialSource::OrgIntegration)
+        && entry.expires_at.is_none()
+        && entry.run_id.is_none()
+        && entry.ended_at.is_none()
+        && entry
+            .checked_at
+            .as_deref()
+            .is_none_or(|at| parse_rfc3339(at).is_some())
+        && entry.last_use.is_some() == entry.last_use_at.is_some()
+        && (entry.last_use.is_none() || has_install)
+        && entry
+            .last_use_at
+            .as_deref()
+            .is_none_or(|at| parse_rfc3339(at).is_some())
+        && entry.resets_at.as_deref().is_none_or(|at| {
+            entry.last_use == Some(UseOutcome::Exhausted) && parse_rfc3339(at).is_some()
+        })
 }
 
 fn format_time(value: OffsetDateTime) -> Result<String, time::error::Format> {
@@ -806,8 +545,6 @@ struct WireDocument {
     declarations: Vec<DeclarationReadiness>,
     #[serde(default, deserialize_with = "present")]
     sign_ins: Option<Vec<SignInReadiness>>,
-    #[serde(default, deserialize_with = "present")]
-    logins: Option<Vec<CodexLoginReadiness>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -881,13 +618,9 @@ impl WireEntry {
             credential_id: self.credential_id,
             generation: self.generation,
             checked_at: self.checked_at,
-            installed_at: self.installed_at,
             installation_id: self.installation_id,
             expires_at: self.expires_at,
             earlier_selection: EarlierSelection,
-            last_use: self.last_use,
-            last_use_at: self.last_use_at,
-            resets_at: self.resets_at,
             run_id: self.run_id,
             ended_at: self.ended_at,
             source: self.source,
@@ -895,10 +628,7 @@ impl WireEntry {
     }
 }
 
-/// An entry's state: one this build knows, or one it does not, which only
-/// an unknown provider's entry may hold. Only an OAuth provider's entry holds
-/// `not_delivered` or `needs_attention`, and only an installable
-/// provider's `foreign_login` or `stale_generation`.
+/// An OAuth state this build knows or a word an unknown provider wrote.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 enum EntryState {

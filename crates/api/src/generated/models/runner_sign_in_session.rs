@@ -33,9 +33,12 @@ pub struct RunnerSignInSession {
     /// Present only with `failed`.
     #[serde(rename = "failureReason", skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<FailureReason>,
-    /// Present only with `awaiting_code` or `code_submitted`.
+    /// Present only with `awaiting_code`, `awaiting_approval` or `code_submitted`.
     #[serde(rename = "authorizationUrl", skip_serializing_if = "Option::is_none")]
     pub authorization_url: Option<String>,
+    /// The one-time code the member enters at the verification address. Present only with `awaiting_approval`.
+    #[serde(rename = "userCode", skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
     /// The runner's one-time X25519 public key, in standard padded base64. Present only with `awaiting_code` or `code_submitted`.
     #[serde(rename = "runnerPublicKey", skip_serializing_if = "Option::is_none")]
     pub runner_public_key: Option<String>,
@@ -69,6 +72,7 @@ impl RunnerSignInSession {
             state,
             failure_reason: None,
             authorization_url: None,
+            user_code: None,
             runner_public_key: None,
             sign_in_id: None,
             created_at,
@@ -82,6 +86,8 @@ pub enum State {
     Starting,
     #[serde(rename = "awaiting_code")]
     AwaitingCode,
+    #[serde(rename = "awaiting_approval")]
+    AwaitingApproval,
     #[serde(rename = "code_submitted")]
     CodeSubmitted,
     #[serde(rename = "completed")]

@@ -15,13 +15,13 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// ProviderCredential : A member's credential or an organization's OAuth credential; it never carries the credential's material. Additional fields depend on the credential kind.
+/// ProviderCredential : A member's or an organization's OAuth credential; it never carries the credential's material.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderCredential {
-    /// The credential's opaque, stable identifier, `pgr_` for an OAuth credential and `agl_` for a native credential.
+    /// The credential's opaque, stable identifier, prefixed `pgr_`.
     #[serde(rename = "id")]
     pub id: String,
-    /// `oauth` for a consent at a provider of the deployment's provider table, from which Cloud issues tokens; `native` for a coding agent's own login, which Cloud delivers whole.
+    /// `oauth` for a consent at a provider of the deployment's provider table, from which Cloud issues tokens.
     #[serde(rename = "kind")]
     pub kind: Kind,
     /// The provider the credential authorizes.
@@ -32,9 +32,6 @@ pub struct ProviderCredential {
     /// Present exactly when `state` is `needs_attention`.
     #[serde(rename = "reason", skip_serializing_if = "Option::is_none")]
     pub reason: Option<models::CredentialReason>,
-    /// For an exhausted native credential, the bound runner's reset time, when reported.
-    #[serde(rename = "resetsAt", skip_serializing_if = "Option::is_none")]
-    pub resets_at: Option<String>,
     #[serde(rename = "owner")]
     pub owner: models::CredentialOwner,
     #[serde(rename = "custody")]
@@ -71,43 +68,13 @@ pub struct ProviderCredential {
     /// For an OAuth credential, the provider-reported expiry of the current refresh material, when reported.
     #[serde(rename = "refreshExpiresAt", skip_serializing_if = "Option::is_none")]
     pub refresh_expires_at: Option<String>,
-    /// The runner a native credential is bound to, present while its binding is in force.
-    #[serde(rename = "runnerId", skip_serializing_if = "Option::is_none")]
-    pub runner_id: Option<String>,
-    /// The bound runner's last delivery, present with `runnerId` once Cloud has delivered the credential.
-    #[serde(rename = "delivery", skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<Box<models::CredentialDelivery>>,
-    /// The bound runner's last report, present with `runnerId` once the runner has reported.
-    #[serde(rename = "report", skip_serializing_if = "Option::is_none")]
-    pub report: Option<Box<models::CredentialReport>>,
-    /// The organization a native credential is bound to or that owns the provider of an OAuth credential.
+    /// The organization that owns the OAuth provider or the credential.
     #[serde(rename = "organizationId", skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
-    /// For a native credential, the member's label, omitted when none was given.
-    #[serde(rename = "label", skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    /// For a native credential, the schema version of the material's form.
-    #[serde(
-        rename = "recordSchemaVersion",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub record_schema_version: Option<i32>,
-    /// For a native credential, the version of the Useful Machinery key that sealed the material.
-    #[serde(rename = "keyVersion", skip_serializing_if = "Option::is_none")]
-    pub key_version: Option<i32>,
-    /// For a native credential, when the current generation's material was imported.
-    #[serde(rename = "importedAt", skip_serializing_if = "Option::is_none")]
-    pub imported_at: Option<String>,
-    /// For a native credential, when it was revoked or erased, omitted while it is active.
-    #[serde(rename = "revokedAt", skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<String>,
-    /// For a native credential, each runner's last ended binding, in the order they ended. The server always sends it for a native credential, empty when there is none.
-    #[serde(rename = "removals", skip_serializing_if = "Option::is_none")]
-    pub removals: Option<Vec<models::CredentialRunnerRemoval>>,
 }
 
 impl ProviderCredential {
-    /// A member's credential or an organization's OAuth credential; it never carries the credential's material. Additional fields depend on the credential kind.
+    /// A member's or an organization's OAuth credential; it never carries the credential's material.
     pub fn new(
         id: String,
         kind: Kind,
@@ -125,7 +92,6 @@ impl ProviderCredential {
             provider,
             state,
             reason: None,
-            resets_at: None,
             owner,
             custody,
             audience,
@@ -139,26 +105,15 @@ impl ProviderCredential {
             last_used_at: None,
             access_expires_at: None,
             refresh_expires_at: None,
-            runner_id: None,
-            delivery: None,
-            report: None,
             organization_id: None,
-            label: None,
-            record_schema_version: None,
-            key_version: None,
-            imported_at: None,
-            revoked_at: None,
-            removals: None,
         }
     }
 }
-/// `oauth` for a consent at a provider of the deployment's provider table, from which Cloud issues tokens; `native` for a coding agent's own login, which Cloud delivers whole.
+/// `oauth` for a consent at a provider of the deployment's provider table, from which Cloud issues tokens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Kind {
     #[serde(rename = "oauth")]
     ProviderCredentialKindOAuth,
-    #[serde(rename = "native")]
-    ProviderCredentialKindNative,
 }
 
 impl Default for Kind {

@@ -1,15 +1,6 @@
-//! Agent-login setup for the serving runner: asking Cloud which agent logins
-//! the runner may hold, fetching one delivery at a time, keeping it in the
-//! runner's own agent-login directory, recording each provider's readiness,
-//! and offering what it keeps to each assignment it admits, once it has set
-//! them up for that admission, noting how the provider answered each use of
-//! what it offered, and checking a login it holds with its provider. Each
-//! admission also asks Cloud for the grant tokens of its own assignment and
-//! keeps them, in a directory of that assignment's own, until the assignment
-//! ends. With no credential mode set, the runner offers Cloud credentials
-//! first and falls back to the host where it holds none. The readiness
-//! document and admission reports use the source settled by
-//! `credential_source`.
+//! Runner credentials for serving and assignment execution: sign-ins, declared
+//! host credentials, and tokens and keys issued to individual assignments.
+//! The runner records the source it can offer and the readiness of what it holds.
 
 pub(crate) mod blocked;
 pub(crate) mod check;
@@ -31,15 +22,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use useful_execution::{
     CLAUDE_CODE_OAUTH_TOKEN_VARIABLE, CODEX_LOGIN_VARIABLE, ClaudeCodeCloudProvider,
     EnvironmentSnapshot, USEFUL_RUNNER_CREDENTIAL_MODE, USEFUL_RUNNER_MANAGED_WORKFLOW,
 };
 
-use crate::control_protocol::{
-    AgentLoginCheckCause, AgentLoginProvider, AgentLoginState, CredentialMode, CredentialSource,
-};
+use crate::control_protocol::{AgentLoginProvider, CredentialMode, CredentialSource};
 use crate::telemetry;
 use blocked::AdmittedMode;
 use directory::LoginDirectory;
@@ -159,82 +147,6 @@ fn login_file_present(path: &Path) -> bool {
     }
 }
 
-/// Why a delivery was not kept.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InstallRefusal {
-    /// The delivery is older than the generation the runner installed.
-    StaleGeneration,
-    /// The runner's directory or the file could not be written, or the
-    /// material is not a login of the provider's form.
-    InstallFailed(StepFailure),
-}
-
-impl InstallRefusal {
-    pub(crate) const fn state(self) -> AgentLoginState {
-        match self {
-            Self::StaleGeneration => AgentLoginState::StaleGeneration,
-            Self::InstallFailed(_) => AgentLoginState::InstallFailed,
-        }
-    }
-
-    /// The step that failed, for a refusal that is a failure.
-    pub(crate) const fn failure(self) -> Option<StepFailure> {
-        match self {
-            Self::StaleGeneration => None,
-            Self::InstallFailed(failure) => Some(failure),
-        }
-    }
-
-    /// The refusal of an install whose `stage` failed with `error`.
-    pub(crate) fn failed(stage: FailureStage, error: &io::Error) -> Self {
-        Self::InstallFailed(StepFailure {
-            stage,
-            cause: FailureCause::Io(error.kind()),
-        })
-    }
-}
-
-/// A step of agent-login setup for one provider that failed, as the
-/// `runner.agent_login_setup` record names it: closed values only, never
-/// a path, a message or material.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct StepFailure {
-    pub(crate) stage: FailureStage,
-    pub(crate) cause: FailureCause,
-}
-
-/// Where a provider's setup failed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FailureStage {
-    /// Asking Cloud for the runner's status.
-    Status,
-    /// Asking Cloud for a delivery, or keeping material that is not a login
-    /// of the provider's form.
-    Delivery,
-    /// Making the runner's directory or its Codex home.
-    Directory,
-    /// Writing a file in it.
-    Write,
-    /// Removing the provider's file from it.
-    Remove,
-    /// Checking the provider's installed login with its provider, which
-    /// gave no answer.
-    Check,
-}
-
-impl FailureStage {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Status => "status",
-            Self::Delivery => "delivery",
-            Self::Directory => "directory",
-            Self::Write => "write",
-            Self::Remove => "remove",
-            Self::Check => "check",
-        }
-    }
-}
-
 /// Why a step failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FailureCause {
@@ -244,11 +156,8 @@ pub(crate) enum FailureCause {
     HttpStatus(u16),
     /// Cloud gave no answer: the connection failed or timed out.
     Transport,
-    /// Cloud's answer, or the material it delivered, is not one the runner
-    /// may trust.
+    /// Cloud's answer is not one the runner may trust.
     InvalidResponse,
-    /// A check of the login gave no answer for this reason.
-    Check(AgentLoginCheckCause),
 }
 
 impl FailureCause {
@@ -260,7 +169,6 @@ impl FailureCause {
             Self::HttpStatus(_) => "http_status",
             Self::Transport => "transport",
             Self::InvalidResponse => "invalid_response",
-            Self::Check(cause) => cause.as_str(),
         }
     }
 }
@@ -451,12 +359,6 @@ pub(crate) fn offer_with_grant_tokens(
     }
 }
 
-/// A coding agent credential selected for one step.
-struct AddedLogin {
-    provider: AgentLoginProvider,
-    added: (OsString, OsString),
-}
-
 /// Each provider's source under the assignment's credential mode `mode`, in
 /// `AgentLoginProvider::ALL`'s order, leaving out those with none
 /// (`credential_source`).
@@ -511,46 +413,4 @@ fn recorded_readiness(directory: &LoginDirectory) -> Option<readiness::Readiness
     readiness::ReadinessDocument::load(&readiness::readiness_path(directory.path()))
         .ok()
         .flatten()
-}
-
-/// The agent-login side of the control protocol's provider: which of them
-/// this build of the runner can install, and in what form.
-impl AgentLoginProvider {
-    /// Every provider this build can install, in a stable order.
-    pub(crate) const INSTALLABLE: [Self; 1] = [Self::Codex];
-
-    /// The installable provider `name` names on the wire; `None` for a
-    /// provider this build does not install.
-    pub(crate) fn installable(name: &str) -> Option<Self> {
-        Self::named(name).filter(|provider| Self::INSTALLABLE.contains(provider))
-    }
-
-    /// The record schema versions of the provider's material this build can
-    /// install.
-    pub(crate) const fn record_schema_versions(self) -> &'static [u32] {
-        match self {
-            Self::Codex => &[1],
-            Self::ClaudeCode | Self::Github | Self::Gitlab | Self::Linear => &[],
-        }
-    }
-}
-
-/// The runner host's operating system as Cloud lists it for a provider.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum OperatingSystem {
-    Linux,
-    Macos,
-}
-
-impl OperatingSystem {
-    /// The operating system this build runs on; the runner is built only for
-    /// Linux and macOS.
-    pub(crate) const fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Macos
-        } else {
-            Self::Linux
-        }
-    }
 }

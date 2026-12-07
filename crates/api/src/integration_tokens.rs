@@ -645,20 +645,12 @@ mod tests {
             {"provider": "openai", "kind": "token", "displayName": "Open\u{1b}[31mAI"},
         ]});
         let bytes = answer.to_string().into_bytes();
-        let providers = vec![
-            ServedGrantProvider {
-                name: "github".to_owned(),
-                kind: MemberGrantKind::ProviderCredentialKindOAuth,
-                organization_id: None,
-                display_name: Some("GitHub".to_owned()),
-            },
-            ServedGrantProvider {
-                name: "codex".to_owned(),
-                kind: MemberGrantKind::ProviderCredentialKindNative,
-                organization_id: None,
-                display_name: Some("Codex".to_owned()),
-            },
-        ];
+        let providers = vec![ServedGrantProvider {
+            name: "github".to_owned(),
+            kind: MemberGrantKind::ProviderCredentialKindOAuth,
+            organization_id: None,
+            display_name: Some("GitHub".to_owned()),
+        }];
         let token_services = vec![
             token_service("anthropic", Some("Anthropic API key")),
             token_service("openai", None),
@@ -918,7 +910,7 @@ mod tests {
                 (403, "forbidden", F::Forbidden),
                 (409, "idempotency-conflict", F::IdempotencyConflict),
                 // Provider-only refusals are outside the token credential routes' contract.
-                (409, "credential-kind-mismatch", invalid.clone()),
+                (404, "credential-runner-not-found", invalid.clone()),
                 (404, "credential-exists", invalid.clone()),
             ] {
                 let status = StatusCode::from_u16(status).unwrap();

@@ -3,9 +3,8 @@ mod workflow;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use clap::{ArgGroup, Args};
-use zeroize::Zeroizing;
 
 use crate::cli::context::{self, InEffect, OrgArgs};
 use crate::cli::integration_token;
@@ -13,32 +12,24 @@ use crate::cli::workflow::doctor::roots::Roots;
 use crate::cli::{CommandFailure, HttpOptions, NoAuthenticationArgs};
 use crate::exit_code::ExitCode;
 use useful_api::{
-    AgentLoginReportState, IntegrationTokenOwner, MemberGrant, MemberGrantApi, MemberGrantFailure,
-    MemberGrantKind, MemberGrantProvider, MemberGrantState, RunnerSignInMethod,
-    ServedGrantProvider, ServedTokenService,
+    IntegrationTokenOwner, MemberGrantApi, MemberGrantFailure, MemberGrantKind,
+    MemberGrantProvider, MemberGrantState, RunnerSignInProvider, ServedGrantProvider,
+    ServedTokenService,
 };
 use useful_human_auth::Deployment;
 use useful_runner::{CredentialKind, DerivedCredentials};
 
-use super::super::super::secret_file::FileMode;
 use super::consent::{Consent, ConsentProvider, Ended, Options, write_refusal};
 use super::organization::Organization;
-use super::program::Stop;
 use super::projection::{self, Provider};
-use super::{
-    browser, codex_login, material, organization, output, replacement, replayed, runner_choice,
-    runner_supply, sign_in,
-};
+use super::{browser, organization, output, replacement, runner_choice, runner_supply, sign_in};
 
 pub(super) const ABOUT: &str = "Connect a service through the provider's own sign-in or with a token credential, or store a secret";
 
 // The help of the options `create` and `reconnect` share.
 pub(super) const CONNECT_CODEX: &str = "useful account credential connect codex --runner RUNNER";
 
-pub(super) const LOGIN_HELP: &str = "Run Codex's sign-in, as when no other source is named";
-pub(super) const DEVICE_HELP: &str =
-    "Sign in to Codex with a device code, which any browser can complete";
-pub(super) const FROM_FILE_HELP: &str = "Read a Codex auth.json, a token service's token or a secret value from an owned mode-0600 file, or - for standard input";
+pub(super) const FROM_FILE_HELP: &str = "Read a token service's token or a secret value from an owned mode-0600 file, or - for standard input";
 pub(super) const NO_WAIT_HELP: &str =
     "Return after starting a consent instead of waiting for the callback; OAuth providers only";
 
@@ -113,12 +104,6 @@ pub(super) struct Command {
     #[command(flatten)]
     org: OrgArgs,
 
-    #[arg(long, group = "source", help = LOGIN_HELP)]
-    login: bool,
-
-    #[arg(long, group = "source", help = DEVICE_HELP)]
-    device: bool,
-
     #[arg(
         long,
         value_name = "PATH",
@@ -143,6 +128,9 @@ pub(super) struct Command {
     )]
     sso: bool,
 
+    #[arg(long, group = "source", conflicts_with = "secret", help = sign_in::PASTE_HELP)]
+    paste: bool,
+
     #[command(flatten)]
     wait: super::super::super::WaitTimeoutArgs,
 
@@ -166,17 +154,16 @@ pub(in crate::cli) struct Flow<'a> {
     /// `USEFUL_ORG` named it; without one, the checkout or the member's only active membership
     /// names it.
     pub(in crate::cli) organization: Option<&'a str>,
-    /// Whether Codex signs in by device code even where this machine has a browser.
-    pub(in crate::cli) device: bool,
     /// Whether a consent returns once started instead of waiting for its callback.
     pub(in crate::cli) no_wait: bool,
     /// How long a consent is waited for, when not its default.
     pub(in crate::cli) timeout: Option<Duration>,
-    /// Where Claude Code signs in or where existing credentials can serve the workflow's agents.
+    /// Where the coding agent signs in or where existing credentials can serve the workflow's agents.
     /// The command resolves a runner name before starting a session.
     pub(in crate::cli) runner: Option<&'a str>,
-    pub(super) sign_in_method: RunnerSignInMethod,
+    pub(super) console: bool,
     pub(super) sso: bool,
+    pub(super) paste: bool,
 }
 
 /// A provider `useful account credential connect` has a built-in name for.
@@ -389,8 +376,12 @@ impl ProviderArg {
         }
     }
 
-    pub(super) const fn native(self) -> bool {
-        self.coding_agent().is_some()
+    const fn runner_sign_in(self) -> Option<RunnerSignInProvider> {
+        match self {
+            Self::ClaudeCode => Some(RunnerSignInProvider::ClaudeCode),
+            Self::Codex => Some(RunnerSignInProvider::Codex),
+            Self::Github | Self::GitlabCom | Self::Linear => None,
+        }
     }
 
     const fn coding_agent(self) -> Option<CredentialKind> {
@@ -430,41 +421,24 @@ enum OrgOption {
 enum SignIn {
     /// The consent of `github`, `gitlab.com` or `linear`.
     Consent(ConsentProvider<'static>),
-    /// A coding agent's login, imported for one organization.
-    Native(ProviderArg, Login),
-    /// Claude Code signs in on the named runner.
-    Runner,
-}
-
-/// The source of a Codex login.
-pub(super) enum Login {
-    /// A file or stream the member named, read before any network use.
-    Read(Zeroizing<Vec<u8>>),
-    /// `codex` with these arguments, run in a private home after settling where to store the login.
-    Codex(&'static [&'static str]),
+    /// The coding agent signs in on the named runner.
+    Runner(RunnerSignInProvider),
 }
 
 /// The providers one invocation handles, in [`order`]: the OAuth providers' consents, then
-/// the coding agents' imports. The selection passes over coding agents the deployment does
-/// not serve and, with `--workflow`, providers whose every held grant needs reconnecting.
+/// the coding agents' runner sign-ins. The selection passes over held sign-ins and,
+/// with `--workflow`, providers whose every held OAuth grant needs reconnecting.
 struct Selection {
     /// The providers wanted, in [`order`].
     order: Vec<Ordered>,
     /// The OAuth providers consented to, by name.
     consents: Vec<(String, Option<String>)>,
-    connect_codex: bool,
-    /// The coding agents passed over without a sign-in because the deployment does not serve
-    /// them.
-    unavailable: Vec<ProviderArg>,
     /// The providers whose every held grant needs reconnecting, in [`order`].
     reconnects: Vec<Reconnect>,
-    /// The coding agents the host of the runner [`Flow::runner`] names supplies, which get no
-    /// step.
-    host: Vec<ProviderArg>,
     /// The coding agents an API key or declaration serves on that runner, which get no step.
     served: Vec<ProviderArg>,
     runner: Option<String>,
-    holds_claude: bool,
+    held_sign_ins: Vec<RunnerSignInProvider>,
 }
 
 /// A provider every grant of which the member holds needs reconnecting, and those grants' IDs,
@@ -478,13 +452,10 @@ impl Selection {
     const NONE: Self = Self {
         order: Vec::new(),
         consents: Vec::new(),
-        connect_codex: false,
-        unavailable: Vec::new(),
         reconnects: Vec::new(),
-        host: Vec::new(),
         served: Vec::new(),
         runner: None,
-        holds_claude: false,
+        held_sign_ins: Vec::new(),
     };
 
     /// The step that signs in to or passes over `provider`, or none when it is held.
@@ -507,31 +478,21 @@ impl Selection {
                 .then_some(Step::Consent(consent));
         }
         let provider = built_in?;
-        if provider == ProviderArg::ClaudeCode {
-            if self.holds_claude || self.host.contains(&provider) || self.served.contains(&provider)
-            {
-                return None;
-            }
-            return Some(
-                self.runner
-                    .as_deref()
-                    .map_or(Step::RunnerRequired(provider), Step::RunnerSignIn),
-            );
+        let agent = provider.runner_sign_in()?;
+        if self.held_sign_ins.contains(&agent) || self.served.contains(&provider) {
+            return None;
         }
-        let Some(runner) = self.runner.as_deref() else {
-            return Some(Step::RunnerRequired(provider));
-        };
-        if self.unavailable.contains(&provider) {
-            return Some(Step::Unavailable(provider));
-        }
-        self.connect_codex.then_some(Step::Native(runner))
+        Some(
+            self.runner
+                .as_deref()
+                .map_or(Step::RunnerRequired(provider), |runner| {
+                    Step::RunnerSignIn(runner, agent)
+                }),
+        )
     }
 
     /// What the plan says the run does about `provider`.
     fn planned(&self, provider: ProviderArg) -> workflow::State {
-        if self.host.contains(&provider) {
-            return workflow::State::Host;
-        }
         if self.served.contains(&provider) {
             return workflow::State::Served;
         }
@@ -553,13 +514,10 @@ impl Selection {
 #[derive(Clone, Copy)]
 enum Step<'a> {
     Consent(ConsentProvider<'a>),
-    Native(&'a str),
-    /// A coding agent passed over because the deployment does not serve it.
-    Unavailable(ProviderArg),
     /// A coding agent needs a runner to sign in.
     RunnerRequired(ProviderArg),
-    /// Claude Code signs in on this runner.
-    RunnerSignIn(&'a str),
+    /// The coding agent signs in on this runner.
+    RunnerSignIn(&'a str, RunnerSignInProvider),
     /// A provider whose grants, these, need reconnecting, passed over.
     Kept(ProviderArg, &'a [String]),
 }
@@ -568,11 +526,8 @@ impl<'a> Step<'a> {
     const fn provider(self) -> &'a str {
         match self {
             Self::Consent(consent) => consent.name,
-            Self::RunnerSignIn(_) => "claude_code",
-            Self::Native(_) => "codex",
-            Self::RunnerRequired(provider)
-            | Self::Unavailable(provider)
-            | Self::Kept(provider, _) => provider.grant().as_str(),
+            Self::RunnerSignIn(_, agent) => Provider::CodingAgent(agent).name(),
+            Self::RunnerRequired(provider) | Self::Kept(provider, _) => provider.grant().as_str(),
         }
     }
 }
@@ -591,42 +546,6 @@ enum Outcome {
     Failed,
     /// A signal ended the command with this status.
     Stopped(ExitCode),
-}
-
-/// How an import ended, and the signal that stopped its sign-in when one did.
-pub(super) struct Imported {
-    pub(super) ended: Ended,
-    stopped: Option<Stop>,
-}
-
-/// Where an import stores a coding agent's login.
-#[derive(Clone, Copy)]
-pub(super) enum Store<'a> {
-    /// As a new grant bound to one runner.
-    New(&'a str),
-    /// As the next generation of the member's grant.
-    Next(&'a MemberGrant),
-}
-
-impl Store<'_> {
-    /// The command line that imports a Codex `auth.json` where this stores a login, which a
-    /// Codex sign-in that failed names in place of running it again: `create` refuses a held
-    /// grant, so one `reconnect` started names `reconnect`.
-    fn codex_import(self) -> String {
-        match self {
-            Self::New(runner) => {
-                format!(
-                    "useful account credential connect codex --runner {runner} --from-file PATH"
-                )
-            }
-            Self::Next(grant) => {
-                format!(
-                    "useful account credential reconnect {} --from-file PATH",
-                    grant.id
-                )
-            }
-        }
-    }
 }
 
 impl Outcome {
@@ -723,38 +642,10 @@ fn summary_code(outcomes: impl Iterator<Item = Outcome> + Clone) -> ExitCode {
     }
 }
 
-/// Whether the host of the runner `runner_id` supplies the coding agent `provider` itself: an
-/// unrevoked grant of it among `grants` is bound to that runner and the
-/// runner last reported `foreign_login`, its host's own sign-in, which it uses in place of the
-/// grant. Cloud serves a runner's report there alone, so nothing else is read for it.
-fn supplied_on(grants: &[MemberGrant], provider: ProviderArg, runner_id: &str) -> bool {
-    grants
-        .iter()
-        .filter(|grant| replacement::holds(grant, provider.grant().as_str(), None))
-        .filter(|grant| grant.runner_id.as_deref() == Some(runner_id))
-        .any(|grant| {
-            projection::grant_binding(grant)
-                .and_then(|runner| runner.report)
-                .is_some_and(|report| {
-                    report.state == AgentLoginReportState::CredentialReportStateForeignLogin
-                })
-        })
-}
-
-/// Whether the host of the runner `runner_id` supplies the coding agent `kind` names itself, as
-/// [`supplied_on`] reads it, for `useful workflow doctor --runner`.
-pub(in crate::cli) fn host_supplies(
-    grants: &[MemberGrant],
-    kind: CredentialKind,
-    runner_id: &str,
-) -> bool {
-    supplied_on(grants, ProviderArg::of_kind(kind), runner_id)
-}
-
 impl Command {
     /// With `PROVIDER`, checks which options suit it before anything is run, read or sent, then
     /// makes its grant: by the provider's consent, for a provider outside the five once the
-    /// deployment is found to serve it, or by importing a coding agent's login. With `--all`,
+    /// deployment is found to serve it, or by signing in on a runner. With `--all`,
     /// makes a grant of each provider the member lacks, and with `--workflow` of each the
     /// workflows call for. For a provider outside the five, the served entry determines whether
     /// the command uses `--org` or `USEFUL_ORG` to select an organization.
@@ -772,20 +663,19 @@ impl Command {
         };
         let claude = matches!(provider, ProviderName::BuiltIn(ProviderArg::ClaudeCode));
         let codex = matches!(provider, ProviderName::BuiltIn(ProviderArg::Codex));
-        if !claude
-            && let Some(option) = first_given([
-                (self.runner.is_some() && !codex, "--runner"),
-                (self.console, "--console"),
-                (self.sso, "--sso"),
-            ])
-        {
+        if let Some(option) = first_given([
+            (self.runner.is_some() && !claude && !codex, "--runner"),
+            (self.console && !claude, "--console"),
+            (self.sso && !claude, "--sso"),
+            (self.paste && !codex, "--paste"),
+        ]) {
             return Err(unsuited(
                 option,
                 match provider {
                     ProviderName::BuiltIn(provider) => provider.grant().as_str(),
                     ProviderName::Other(name) => name,
                 },
-                "Use --runner for Codex and Claude Code, and --console or --sso for Claude Code.",
+                "Use --runner for Codex and Claude Code, --paste for Codex, and --console or --sso for Claude Code.",
             ));
         }
         if codex && self.runner.is_none() {
@@ -803,40 +693,35 @@ impl Command {
                 self.connect_github(deployment, consent)
             }
             SignIn::Consent(consent) => self.flow(None).consent_unheld(deployment, consent),
-            SignIn::Runner => self.connect_claude_code(deployment),
-            SignIn::Native(provider, login) => {
-                let named = self.org.named_in_process()?;
-                let flow = self.flow(named.as_ref());
-                let signs_in = !matches!(login, Login::Read(_));
-                let runner = match flow.settle(deployment, provider, signs_in)? {
-                    Ok(runner) => runner,
-                    Err(refused) => return Ok(refused),
-                };
-                flow.import(deployment, login, Store::New(&runner))
-                    .map(|imported| imported.ended.code)
-            }
+            SignIn::Runner(provider) => self.connect_on_runner(deployment, provider),
         }
     }
 
-    fn connect_claude_code(&self, deployment: &Deployment) -> super::super::super::CommandResult {
+    fn connect_on_runner(
+        &self,
+        deployment: &Deployment,
+        provider: RunnerSignInProvider,
+    ) -> super::super::super::CommandResult {
+        let connect = match provider {
+            RunnerSignInProvider::ClaudeCode => sign_in::CONNECT,
+            RunnerSignInProvider::Codex => CONNECT_CODEX,
+        };
         if let Some(option) = first_given([
             (self.no_wait, "--no-wait"),
             (self.wait.timeout.is_some(), "--timeout"),
             (self.from_file.is_some(), "--from-file"),
-            (self.login, "--login"),
-            (self.device, "--device"),
         ]) {
-            return Err(unsuited(option, "claude_code", sign_in::CONNECT));
+            return Err(unsuited(option, &provider.to_string(), connect));
         }
         let named = self.org.named_in_process()?;
         let flow = self.flow(named.as_ref());
         let runner = flow.runner.ok_or_else(|| {
             CommandFailure::with_exit_code(
-                anyhow!("claude_code requires --runner\n\n  {}", sign_in::CONNECT),
+                anyhow!("{provider} requires --runner\n\n  {connect}"),
                 ExitCode::UsageError,
             )
         })?;
-        sign_in::connect(deployment, &flow, runner, flow.sign_in_method, flow.sso)
+        sign_in::connect(deployment, &flow, runner, provider)
     }
 
     /// What the flow reads of this invocation's options, with the organization `named` by
@@ -846,54 +731,24 @@ impl Command {
             json: self.options.json,
             allow_insecure_http: self.options.http.allow_insecure_http,
             organization: named.map(|named| named.organization.as_str()),
-            device: self.device,
             no_wait: self.no_wait,
             timeout: self.wait.timeout,
             runner: self.runner.as_deref(),
-            sign_in_method: sign_in::method(self.console),
+            console: self.console,
             sso: self.sso,
+            paste: self.paste,
         }
     }
 
-    /// The sign-in the provider and options name; a file or stream is read here, so that an
-    /// insecurely held or malformed one is refused with exit 2 before any network use, as is an
-    /// option that does not suit the provider: a source of another provider, or for a coding
-    /// agent, `--no-wait` or `--timeout`.
+    /// The sign-in the provider names, after checking the OAuth consent options.
     fn sign_in(&self, provider: ProviderArg) -> Result<SignIn, CommandFailure> {
         let name = provider.grant().as_str();
-        let unsuited = |option: &str, remedy: &str| unsuited(option, name, remedy);
-        if provider == ProviderArg::Codex
-            && let Some(option) = first_given([
-                (self.no_wait, "--no-wait"),
-                (self.wait.timeout.is_some(), "--timeout"),
-            ])
-        {
-            return Err(unsuited(
-                option,
-                &format!(
-                    "A {name} credential is made by the coding agent's own sign-in, which has no \
-                     consent to wait for:\n  {CONNECT_CODEX}"
-                ),
-            ));
-        }
         let consent = match provider {
             ProviderArg::Github => ConsentProvider::GITHUB,
             ProviderArg::GitlabCom => ConsentProvider::GITLAB_COM,
             ProviderArg::Linear => ConsentProvider::LINEAR,
-            ProviderArg::Codex => {
-                return Ok(SignIn::Native(
-                    ProviderArg::Codex,
-                    match &self.from_file {
-                        Some(path) => Login::Read(
-                            material::read_codex_login(path, FileMode::Private).map_err(
-                                |error| CommandFailure::with_exit_code(error, ExitCode::UsageError),
-                            )?,
-                        ),
-                        None => self.flow(None).codex_sign_in(),
-                    },
-                ));
-            }
-            ProviderArg::ClaudeCode => return Ok(SignIn::Runner),
+            ProviderArg::Codex => return Ok(SignIn::Runner(RunnerSignInProvider::Codex)),
+            ProviderArg::ClaudeCode => return Ok(SignIn::Runner(RunnerSignInProvider::ClaudeCode)),
         };
         let org = if provider == ProviderArg::Github {
             OrgOption::Unsettled
@@ -938,13 +793,11 @@ impl Command {
     }
 
     /// Refuses with exit 2 an option an OAuth provider's consent, `name`'s, does not take: a
-    /// source of a coding agent's login, and `--org` where `org` refuses it.
+    /// a token file, and `--org` where `org` refuses it.
     fn refuse_unsuited_to_consent(&self, name: &str, org: OrgOption) -> Result<(), CommandFailure> {
         let organization_provider = org == OrgOption::Taken;
         match first_given([
             (self.org.given() && org == OrgOption::Refused, "--org"),
-            (self.login, "--login"),
-            (self.device, "--device"),
             (self.from_file.is_some(), "--from-file"),
         ]) {
             Some(option) => Err(unsuited(
@@ -1055,8 +908,6 @@ impl Command {
         name: &str,
     ) -> super::super::super::CommandResult {
         if let Some(option) = first_given([
-            (self.login, "--login"),
-            (self.device, "--device"),
             (self.no_wait, "--no-wait"),
             (self.wait.timeout.is_some(), "--timeout"),
             (self.org.given(), "--org"),
@@ -1110,8 +961,6 @@ impl Command {
     ) -> super::super::super::CommandResult {
         let name = service.name.as_str();
         if let Some(option) = first_given([
-            (self.login, "--login"),
-            (self.device, "--device"),
             (self.no_wait, "--no-wait"),
             (self.wait.timeout.is_some(), "--timeout"),
             (self.org.given(), "--org"),
@@ -1218,19 +1067,9 @@ impl Command {
 }
 
 impl Flow<'_> {
-    /// Codex's own sign-in: by device code with `--device` or where this machine has no
-    /// browser, and otherwise in this machine's browser.
-    pub(super) fn codex_sign_in(&self) -> Login {
-        if self.device || !browser::available(|name| std::env::var_os(name)) {
-            Login::Codex(codex_login::DEVICE)
-        } else {
-            Login::Codex(codex_login::BROWSER)
-        }
-    }
-
     /// Selects the missing providers inferred from the workflow files, passing over providers
     /// whose every held grant needs reconnecting and, with [`Flow::runner`], each coding agent
-    /// a host sign-in serves on that runner, or an API key or declaration where the workflows
+    /// with a sign-in on that runner or an API key or declaration where the workflows
     /// declare the agent. A tree that calls for no provider is not taken to Cloud.
     /// Once the grants are read, the plan is printed and the selection runs as for `--all`,
     /// with a summary naming the command of `scope` to run again. Returns its status.
@@ -1296,12 +1135,12 @@ impl Flow<'_> {
         wanted: Wanted<'_>,
         reconnect: bool,
     ) -> Result<Result<Selection, ExitCode>, CommandFailure> {
-        let natives: Vec<_> = order(&[])
+        let agents: Vec<_> = order(&[])
             .iter()
             .filter(|provider| wanted.wants(provider))
             .filter_map(Ordered::built_in)
-            .filter(|provider| provider.native())
             .filter(|_| self.runner.is_some())
+            .filter_map(|provider| Some((provider, provider.runner_sign_in()?)))
             .collect();
         let api_url = deployment.fingerprint().api_url();
         let refused = |failure: MemberGrantFailure| {
@@ -1309,109 +1148,52 @@ impl Flow<'_> {
                 .map(Err)
                 .map_err(CommandFailure::from)
         };
-        let claude = ProviderArg::ClaudeCode;
         let workflow_github = wanted.replaces_github();
         let read = self.with_api(deployment, |api| {
             let grants = super::every_grant(api)?;
-            let runner_sign_in = match self.runner {
-                Some(runner) if natives.contains(&claude) => sign_in::every_sign_in(api)?
+            let sign_ins = match self.runner {
+                Some(runner) if !agents.is_empty() => sign_in::every_sign_in(api)?
                     .into_iter()
-                    .find(|sign_in| sign_in.runner_id == runner && sign_in.ended_at.is_none()),
-                _ => None,
+                    .filter(|sign_in| sign_in.runner_id == runner && sign_in.ended_at.is_none())
+                    .collect(),
+                _ => Vec::new(),
             };
             let served = if matches!(wanted, Wanted::Every) || workflow_github {
-                Some(api.served_providers()?)
+                api.served_providers()?.unwrap_or_default()
             } else {
-                None
+                Vec::new()
             };
-            Ok((grants, runner_sign_in, served))
+            Ok((grants, sign_ins, served))
         })?;
-        let (grants, runner_sign_in, served) = match read {
+        let (grants, sign_ins, served) = match read {
             Ok(read) => read,
             Err(failure) => return refused(failure),
         };
-        let (host, natives): (Vec<_>, Vec<_>) = natives.into_iter().partition(|provider| {
-            (*provider != claude || runner_sign_in.is_none())
-                && self
-                    .runner
-                    .is_some_and(|runner| supplied_on(&grants, *provider, runner))
-        });
-        // Claude Code needs an organization lookup only to check the supply a workflow declares.
-        // The sign-in itself belongs to the runner and is independent of the native import API.
-        let natives: Vec<_> = natives
-            .into_iter()
-            .filter(|provider| {
-                *provider != claude || (runner_sign_in.is_none() && wanted.declares(claude))
-            })
-            .collect();
+        let mut keyed = Vec::new();
+        let mut held_sign_ins = Vec::new();
+        let mut reconnects = Vec::new();
+        for (provider, agent) in agents {
+            match sign_ins.iter().find(|sign_in| sign_in.provider == agent) {
+                Some(sign_in) => {
+                    held_sign_ins.push(agent);
+                    if sign_in.state == MemberGrantState::CredentialStateNeedsAttention {
+                        reconnects.push(Reconnect {
+                            provider,
+                            grants: vec![sign_in.id.clone()],
+                        });
+                    }
+                }
+                None if wanted.declares(provider) => keyed.push(provider),
+                None => {}
+            }
+        }
         let held_by_name = |name: &str, organization_id: Option<&str>| {
             grants
                 .iter()
                 .filter(|grant| replacement::holds(grant, name, organization_id))
                 .collect::<Vec<_>>()
         };
-        let held_of = |provider: ProviderArg, organization_id: Option<&str>| match provider {
-            ProviderArg::ClaudeCode => Vec::new(),
-            ProviderArg::Codex => held_by_name(provider.grant().as_str(), None)
-                .into_iter()
-                .filter(|grant| {
-                    self.runner
-                        .is_some_and(|runner| grant.runner_id.as_deref() == Some(runner))
-                })
-                .collect(),
-            _ => held_by_name(provider.grant().as_str(), organization_id),
-        };
-        let held = |provider: ProviderArg, organization_id: Option<&str>| {
-            !held_of(provider, organization_id).is_empty()
-        };
-        let reconnects = |provider: ProviderArg, organization_id: Option<&str>| {
-            reconnect && {
-                let held = held_of(provider, organization_id);
-                !held.is_empty()
-                    && held
-                        .iter()
-                        .all(|grant| replacement::needs_reconnecting(grant))
-            }
-        };
-        let served = match served {
-            Some(served) => served,
-            None if natives
-                .iter()
-                .copied()
-                .filter(|provider| *provider != claude)
-                .any(|provider| {
-                    self.organization.is_some()
-                        || !held(provider, None)
-                        || reconnects(provider, None)
-                }) =>
-            {
-                match self.with_api(deployment, MemberGrantApi::served_providers)? {
-                    Ok(served) => served,
-                    Err(failure) => return refused(failure),
-                }
-            }
-            None => None,
-        };
-        let serves = |provider: &ProviderArg| {
-            *provider == claude
-                || served.as_ref().is_none_or(|served| {
-                    served
-                        .iter()
-                        .any(|served| served.name == provider.grant().as_str())
-                })
-        };
-        let (natives, unserved): (Vec<_>, Vec<_>) = natives.iter().copied().partition(serves);
-        let served = served.as_deref().unwrap_or_default();
-        let lacked: Vec<_> = natives
-            .iter()
-            .copied()
-            .filter(|provider| !held(*provider, None))
-            .collect();
-        let keyed: Vec<_> = lacked
-            .iter()
-            .copied()
-            .filter(|provider| wanted.declares(*provider))
-            .collect();
+        let served = served.as_slice();
         let may_replace_github = workflow_github && serves_organization_github(served);
         let organization = if !keyed.is_empty() || may_replace_github {
             match self.resolve_organization(deployment)? {
@@ -1445,7 +1227,7 @@ impl Flow<'_> {
             }
             .transport_policy();
             let reference = organization.slug.as_deref().unwrap_or(&organization.id);
-            let include_declarations = keyed.contains(&claude);
+            let include_declarations = keyed.contains(&ProviderArg::ClaudeCode);
             let supply =
                 match runner_supply::read(deployment, policy, reference, include_declarations)? {
                     Ok(supply) => supply,
@@ -1458,12 +1240,6 @@ impl Flow<'_> {
                 matches!(provision, Some(runner_supply::Provision::Usable(_)))
             }));
         }
-        let connect_codex =
-            lacked.contains(&ProviderArg::Codex) && !runner_served.contains(&ProviderArg::Codex);
-        let unavailable = unserved
-            .into_iter()
-            .filter(|provider| !held(*provider, None))
-            .collect();
         let consents = ordered
             .iter()
             .filter_map(Ordered::consent)
@@ -1475,42 +1251,28 @@ impl Flow<'_> {
                 )
             })
             .collect();
-        let mut selected: Vec<_> = ordered
-            .iter()
-            .filter_map(|entry| {
+        if reconnect {
+            reconnects.extend(ordered.iter().filter_map(|entry| {
                 let provider = entry.built_in()?;
-                let organization_id = match entry.consent() {
-                    Some(consent) => consent.organization_id,
-                    None if natives.contains(&provider) => None,
-                    None => return None,
-                };
-                reconnects(provider, organization_id).then(|| Reconnect {
+                let consent = entry.consent()?;
+                let held = held_by_name(consent.name, consent.organization_id);
+                (!held.is_empty()
+                    && held
+                        .iter()
+                        .all(|grant| replacement::needs_reconnecting(grant)))
+                .then(|| Reconnect {
                     provider,
-                    grants: held_of(provider, organization_id)
-                        .into_iter()
-                        .map(|grant| grant.id.clone())
-                        .collect(),
+                    grants: held.into_iter().map(|grant| grant.id.clone()).collect(),
                 })
-            })
-            .collect();
-        if let Some(sign_in) = &runner_sign_in
-            && sign_in.state == MemberGrantState::CredentialStateNeedsAttention
-        {
-            selected.push(Reconnect {
-                provider: claude,
-                grants: vec![sign_in.id.clone()],
-            });
+            }));
         }
         Ok(Ok(Selection {
             order: ordered,
             consents,
-            connect_codex,
-            unavailable,
-            reconnects: selected,
-            host,
+            reconnects,
             served: runner_served,
             runner: self.runner.map(str::to_owned),
-            holds_claude: runner_sign_in.is_some(),
+            held_sign_ins,
         }))
     }
 
@@ -1519,9 +1281,8 @@ impl Flow<'_> {
     /// and one whose grants need reconnecting is passed over as `needs_attention`, the summary
     /// naming `useful account credential reconnect` with each of those grants' IDs. A sign-in that
     /// fails does not stop the ones after it.
-    /// A signal stops the command whether `useful` received it or it ended the Codex sign-in.
-    /// A coding agent the deployment does not serve, or one no organization was resolved for,
-    /// is reported and passed over. The exit status follows [`summary_code`].
+    /// A signal stops the command and cancels an outstanding runner sign-in.
+    /// The exit status follows [`summary_code`].
     fn run_selection(
         &self,
         deployment: &Deployment,
@@ -1546,28 +1307,16 @@ impl Flow<'_> {
                 Step::Consent(consent) => {
                     Outcome::of(&self.consent(deployment, consent)?, !self.no_wait)
                 }
-                Step::Native(runner) => self.sign_in_native(deployment, runner)?,
-                Step::Unavailable(_) => {
-                    let api_url = deployment.fingerprint().api_url();
-                    output::write_import_refusal(
-                        api_url,
-                        &output::report(api_url, &MemberGrantFailure::ProviderUnavailable),
-                        self.json,
-                    )?;
-                    Outcome::Unavailable
-                }
                 Step::RunnerRequired(_) => Outcome::RunnerRequired,
-                Step::RunnerSignIn(runner) => match sign_in::run(
-                    deployment,
-                    self,
-                    runner.to_owned(),
-                    self.sign_in_method,
-                    self.sso,
-                )? {
-                    ExitCode::Success => Outcome::Created,
-                    code @ (ExitCode::Interrupted | ExitCode::Terminated) => Outcome::Stopped(code),
-                    _ => Outcome::Failed,
-                },
+                Step::RunnerSignIn(runner, agent) => {
+                    match sign_in::run(deployment, self, runner.to_owned(), agent)? {
+                        ExitCode::Success => Outcome::Created,
+                        code @ (ExitCode::Interrupted | ExitCode::Terminated) => {
+                            Outcome::Stopped(code)
+                        }
+                        _ => Outcome::Failed,
+                    }
+                }
                 Step::Kept(_, grants) => {
                     reconnect.extend(grants.iter().map(String::as_str));
                     Outcome::NeedsAttention
@@ -1594,19 +1343,6 @@ impl Flow<'_> {
         Ok(code)
     }
 
-    /// Attempts to connect Codex on the runner selected for a workflow.
-    fn sign_in_native(
-        &self,
-        deployment: &Deployment,
-        runner: &str,
-    ) -> Result<Outcome, CommandFailure> {
-        let imported = self.import(deployment, self.codex_sign_in(), Store::New(runner))?;
-        Ok(match imported.stopped {
-            Some(stop) => Outcome::Stopped(stop.exit_code()),
-            None => Outcome::of(&imported.ended, true),
-        })
-    }
-
     /// Runs the consent once the member's grants of the provider are read in the member's
     /// session and none is held: `create` never replaces one, and refuses, naming `useful
     /// account credential reconnect` for each.
@@ -1616,12 +1352,7 @@ impl Flow<'_> {
         consent: ConsentProvider<'_>,
     ) -> super::super::super::CommandResult {
         let read = self.with_api(deployment, |api| {
-            replacement::held(
-                api,
-                consent.name,
-                MemberGrantKind::ProviderCredentialKindOAuth,
-                consent.organization_id,
-            )
+            replacement::held(api, consent.name, consent.organization_id)
         })?;
         let held = match read {
             Ok(held) => held,
@@ -1685,126 +1416,6 @@ impl Flow<'_> {
         .run_to_end(deployment)
     }
 
-    /// Imports a coding agent's login where `store` says: as a new grant for an organization,
-    /// or as the next generation of the member's grant. The session, and the organization or
-    /// the grant, are settled before this is called, so a refusal leaves no provider session
-    /// behind. A sign-in a signal ended is reported as one that failed, with the signal's stop
-    /// besides.
-    pub(super) fn import(
-        &self,
-        deployment: &Deployment,
-        login: Login,
-        store: Store<'_>,
-    ) -> Result<Imported, CommandFailure> {
-        let api_url = deployment.fingerprint().api_url();
-        let json = self.json;
-        let ended = |code| Imported {
-            ended: Ended {
-                code,
-                unavailable: false,
-                grant: None,
-            },
-            stopped: None,
-        };
-        let signed_in = match login {
-            Login::Read(material) => Ok(material),
-            Login::Codex(arguments) => codex_login::sign_in(arguments, material::read_codex_login)?
-                .map_err(|failure| (failure.report(&store.codex_import()), failure.stop())),
-        };
-        let material = match signed_in {
-            Ok(material) => material,
-            Err((report, stopped)) => {
-                return Ok(Imported {
-                    stopped,
-                    ..ended(output::write_import_refusal(api_url, &report, json)?)
-                });
-            }
-        };
-        let key = useful_support::generate_idempotency_key()
-            .context("generate credential request key")?;
-        let stored = self.with_api(deployment, |api| {
-            replayed(|| match store {
-                Store::Next(grant) => api.replace(&grant.id, &material, &key),
-                Store::New(runner) => api.import(
-                    runner,
-                    MemberGrantProvider::GrantProviderCodex,
-                    &material,
-                    &key,
-                ),
-            })
-        })?;
-        let replaced = matches!(store, Store::Next(_));
-        match stored {
-            Ok(grant) => Ok(ended(output::write_imported(
-                api_url, &grant, replaced, json,
-            )?)),
-            Err(failure) => Ok(Imported {
-                ended: Ended {
-                    code: output::write_import_refusal(
-                        api_url,
-                        &output::report(api_url, &failure),
-                        json,
-                    )?,
-                    unavailable: matches!(failure, MemberGrantFailure::ProviderUnavailable),
-                    grant: None,
-                },
-                stopped: None,
-            }),
-        }
-    }
-
-    /// Resolves the runner and refuses a held login there before starting Codex.
-    /// A deployment that does not serve Codex is refused before the sign-in.
-    fn settle(
-        &self,
-        deployment: &Deployment,
-        provider: ProviderArg,
-        signs_in: bool,
-    ) -> Result<Result<String, ExitCode>, CommandFailure> {
-        let provider = provider.grant();
-        let name = provider.as_str();
-        let api_url = deployment.fingerprint().api_url();
-        let refused = |failure: MemberGrantFailure| {
-            output::write_import_refusal(api_url, &output::report(api_url, &failure), self.json)
-                .map(Err)
-                .map_err(CommandFailure::from)
-        };
-        if signs_in
-            && let Err(failure) = self.with_api(deployment, |api| Self::check_served(api, name))?
-        {
-            return refused(failure);
-        }
-        let runner = self.runner.context("choose --runner RUNNER")?;
-        let policy = HttpOptions {
-            allow_insecure_http: self.allow_insecure_http,
-        }
-        .transport_policy();
-        let runner = match runner_choice::resolve(
-            deployment,
-            self.json,
-            output::Family::Events,
-            runner,
-            || match self.organization {
-                Some(org) => runner_choice::in_organization(deployment, policy, org),
-                None => runner_choice::in_active_organizations(deployment, policy),
-            },
-            |id| format!("useful account credential connect codex --runner {id}"),
-        )? {
-            Ok(runner) => runner.id,
-            Err(code) => return Ok(Err(code)),
-        };
-        let held = self.with_api(deployment, |api| {
-            replacement::held_on_runner(api, name, &runner)
-        })?;
-        match held {
-            Ok(held) => {
-                replacement::refuse_held(name, &held)?;
-                Ok(Ok(runner))
-            }
-            Err(failure) => refused(failure),
-        }
-    }
-
     /// The organization in effect a scoped grant is for: the one
     /// [`Flow::organization`] names, or else the one the checkout or the member's only active
     /// membership names, or else the member's active organizations, none or several.
@@ -1819,19 +1430,6 @@ impl Flow<'_> {
             },
             self.organization,
         )
-    }
-
-    /// Refuses as unavailable a coding agent, by its wire name `name`, that the providers the
-    /// deployment serves do not name, before its sign-in runs; a deployment that predates
-    /// that read is taken to serve it.
-    pub(super) fn check_served(api: &MemberGrantApi, name: &str) -> Result<(), MemberGrantFailure> {
-        if api
-            .served_providers()?
-            .is_some_and(|served| !served.iter().any(|served| served.name == name))
-        {
-            return Err(MemberGrantFailure::ProviderUnavailable);
-        }
-        Ok(())
     }
 
     /// Runs `f` against the grants resource with the signed-in human session, refreshing a

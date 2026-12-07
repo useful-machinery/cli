@@ -5,9 +5,7 @@ use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::PathBuf;
 
 use super::assignment::{complete_records, wait_for_logged_record};
-use super::runner_agent_login::{
-    READY_CODEX, SYNC, SYNC_REQUEST, ScriptedControlSocket, synced_response,
-};
+use super::runner_agent_login::{SYNC, SYNC_REQUEST, SYNCED_IN_NO_MODE, ScriptedControlSocket};
 use super::runner_enrollment::{
     ACTIVATION_ID, ConnectionWitness, JOIN_KEY_ID, ServeProcess, StandardInput,
     activation_artifact, connection_bearer, enrollment_body, first_connection, future_expiry,
@@ -950,7 +948,7 @@ fn reading_commands() -> [(&'static [&'static str], &'static [u8], Vec<u8>); 2] 
             STATUS_REQUEST,
             CONNECTED_STATUS.to_vec(),
         ),
-        (&SYNC, SYNC_REQUEST, synced_response(READY_CODEX)),
+        (&SYNC, SYNC_REQUEST, SYNCED_IN_NO_MODE.to_vec()),
     ]
 }
 
@@ -1205,16 +1203,22 @@ fn doctor_agent_logins_reads_the_readiness_beside_the_state_the_homes_configurat
     fs::create_dir(&state_directory).unwrap();
     fs::set_permissions(&state_directory, Permissions::from_mode(0o700)).unwrap();
     home.write_development_config(&state_directory.join("state.json"));
-    record_codex_readiness(&state_directory, "delivered");
+    record_runner_readiness(
+        &state_directory,
+        &[serde_json::json!({"provider": "github", "state": "revoked"})],
+    );
     // A document at the default layout's place the check must not read.
-    record_codex_readiness(&home.runner(), "install_failed");
+    record_runner_readiness(
+        &home.runner(),
+        &[serde_json::json!({"provider": "github", "state": "install_failed"})],
+    );
 
     let output = home.run(&DOCTOR_AGENT_LOGINS);
 
     assert!(output.status.success(), "{output:?}");
     let check = only_check(&output);
     assert_eq!(check["code"], "ok");
-    assert_eq!(check["details"]["codex"], "delivered");
+    assert_eq!(check["details"]["github"], "revoked");
     assert_eq!(check["details"]["github_runner_state"], "not_delivered");
     assert_eq!(
         names(&home.runner()),

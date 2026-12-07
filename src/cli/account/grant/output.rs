@@ -6,15 +6,12 @@ use serde::Serialize;
 
 use super::super::super::ApiFailureReport;
 use super::super::super::integration_token::Tokens;
-use super::binding::{
-    ExchangeView, RunnerRemovalView, runner_removals, write_revoked_runners, write_session_note,
-};
-use super::projection::{GrantRunner, MemberStatus, Provider, grant_binding, project_sign_in};
+use super::projection::{MemberStatus, Provider, project_sign_in};
 use super::runner_choice::Runner;
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
     CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
-    GrantUse, MemberGrant, MemberGrantFailure, MemberGrantKind, RunnerFailure, RunnerSignIn,
+    GrantUse, MemberGrant, MemberGrantFailure, RunnerFailure, RunnerSignIn, RunnerSignInProvider,
     RunnerSignInRefusal,
 };
 
@@ -26,8 +23,7 @@ pub(super) struct Accounts {
     pub(super) organizations: BTreeMap<String, String>,
 }
 
-/// Whose account a grant acts as: an OAuth grant's linked identity, or the organization a
-/// native grant was imported for, which is all Cloud knows of a coding agent's account.
+/// The linked identity the member's OAuth grant acts as.
 #[derive(Serialize)]
 struct AccountView<'a> {
     kind: &'static str,
@@ -38,24 +34,11 @@ struct AccountView<'a> {
 
 impl<'a> AccountView<'a> {
     fn new(grant: &'a MemberGrant, accounts: &'a Accounts) -> Self {
-        let (kind, id, names) = match grant.kind {
-            MemberGrantKind::ProviderCredentialKindOAuth => (
-                "identity",
-                grant.identity_id.as_deref(),
-                &accounts.identities,
-            ),
-            MemberGrantKind::ProviderCredentialKindNative => (
-                "organization",
-                grant.organization_id.as_deref(),
-                &accounts.organizations,
-            ),
-        };
-        // The client checks that a grant carries the account its kind names.
-        let id = id.unwrap_or_default();
+        let id = grant.identity_id.as_deref().unwrap_or_default();
         Self {
-            kind,
+            kind: "identity",
             id,
-            name: names.get(id).map(String::as_str),
+            name: accounts.identities.get(id).map(String::as_str),
         }
     }
 
@@ -81,12 +64,8 @@ pub(in crate::cli) struct GrantView<'a> {
     account: Option<AccountView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     organization_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    runner_id: Option<&'a str>,
     #[serde(skip)]
     organization_name: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    label: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connected_by: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,22 +77,17 @@ pub(in crate::cli) struct GrantView<'a> {
     state: CredentialState,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<CredentialReason>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resets_at: Option<&'a str>,
     custody: CredentialCustody,
     audience: CredentialAudience,
     generation: i64,
     created_at: &'a str,
-    #[serde(flatten)]
-    exchange: Option<ExchangeView<'a>>,
     #[serde(flatten)]
     status: Option<MemberStatus>,
     #[serde(flatten)]
     detail: Option<DetailView<'a>>,
 }
 
-/// What `useful account credential show` adds for each kind: an OAuth grant's scopes, last use,
-/// expiries and the tokens issued from it; a native grant's record, import and removals.
+/// OAuth grant details added by `show`: scopes, last use, expiries and token uses.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DetailView<'a> {
@@ -127,16 +101,6 @@ struct DetailView<'a> {
     access_expires_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_expires_at: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    record_schema_version: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key_version: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    imported_at: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revoked_at: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    removals: Option<Vec<RunnerRemovalView<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     uses: Option<Vec<UseView<'a>>>,
 }
@@ -175,19 +139,11 @@ impl<'a> UseView<'a> {
 impl<'a> DetailView<'a> {
     fn new(grant: &'a MemberGrant) -> Self {
         Self {
-            stored_oauth: grant.kind == MemberGrantKind::ProviderCredentialKindOAuth
-                && grant.custody == CredentialCustody::CredentialCustodyStored,
+            stored_oauth: grant.custody == CredentialCustody::CredentialCustodyStored,
             scopes: grant.scopes.as_deref(),
             last_used_at: grant.last_used_at.as_deref(),
             access_expires_at: grant.access_expires_at.as_deref(),
             refresh_expires_at: grant.refresh_expires_at.as_deref(),
-            record_schema_version: grant.record_schema_version,
-            key_version: grant.key_version,
-            imported_at: grant.imported_at.as_deref(),
-            revoked_at: grant.revoked_at.as_deref(),
-            removals: (grant.kind == MemberGrantKind::ProviderCredentialKindNative)
-                .then(|| grant.removals.as_deref().map(runner_removals))
-                .flatten(),
             uses: None,
         }
     }
@@ -209,8 +165,6 @@ impl<'a> DetailView<'a> {
             ("last used", self.last_used_at),
             ("access expires", self.access_expires_at),
             ("refresh expires", self.refresh_expires_at),
-            ("imported", self.imported_at),
-            ("revoked", self.revoked_at),
         ] {
             if let Some(value) = value {
                 writeln!(output, "{key}: {value}")?;
@@ -226,7 +180,6 @@ impl<'a> GrantView<'a> {
         let organization_name = grant
             .organization_id
             .as_deref()
-            .filter(|_| grant.kind == MemberGrantKind::ProviderCredentialKindOAuth)
             .map(|id| accounts.organizations.get(id).map_or(id, String::as_str));
         Self::project(
             grant,
@@ -261,38 +214,26 @@ impl<'a> GrantView<'a> {
         connected_by_name: Option<&'a str>,
         detail: bool,
     ) -> Self {
-        let binding = grant_binding(grant);
-        let organization_id = match grant.kind {
-            MemberGrantKind::ProviderCredentialKindOAuth => grant.organization_id.as_deref(),
-            MemberGrantKind::ProviderCredentialKindNative => None,
-        };
         Self {
             id: &grant.id,
             provider: grant.provider.as_str(),
             kind: grant.kind.as_str(),
             owner: grant.owner,
             account,
-            organization_id,
-            runner_id: grant.runner_id.as_deref(),
+            organization_id: grant.organization_id.as_deref(),
             organization_name,
-            label: grant.label.as_deref(),
             connected_by: grant.connected_by.as_deref(),
             connected_by_name,
             connected_at: grant.connected_at.as_deref(),
             subject: grant.subject.as_deref(),
             state: grant.state,
             reason: grant.reason,
-            resets_at: grant
-                .resets_at
-                .as_deref()
-                .or_else(|| binding.as_ref().and_then(GrantRunner::resets_at)),
             custody: grant.custody,
             audience: grant.audience,
             generation: grant.generation,
             created_at: &grant.created_at,
             status: (grant.state != CredentialState::CredentialStateRevoked)
-                .then(|| MemberStatus::for_grant(grant, binding.as_ref())),
-            exchange: binding.as_ref().map(ExchangeView::credential),
+                .then(|| MemberStatus::for_grant(grant)),
             detail: detail.then(|| DetailView::new(grant)),
         }
     }
@@ -307,19 +248,8 @@ impl<'a> GrantView<'a> {
         if let Some(name) = self.organization_name {
             writeln!(output, "organization: {name}")?;
         }
-        if let Some(runner) = self.runner_id {
-            writeln!(output, "runner: {runner}")?;
-            if let Some(exchange) = &self.exchange {
-                exchange.write_human(output, "  ", self.detail.is_some())?;
-            }
-            if let Some(status) = &self.status {
-                status.write_human(output, "  ")?;
-            }
-        } else if let Some(status) = &self.status {
+        if let Some(status) = &self.status {
             status.write_human(output, "")?;
-        }
-        if let Some(label) = self.label {
-            writeln!(output, "label: {label}")?;
         }
         writeln!(output, "state: {}", self.state)?;
         if let Some(reason) = self.reason {
@@ -344,17 +274,6 @@ impl<'a> GrantView<'a> {
         }
         if let Some(detail) = &self.detail {
             detail.write_human(output)?;
-        }
-        let removals = self
-            .detail
-            .as_ref()
-            .and_then(|detail| detail.removals.as_deref())
-            .unwrap_or_default();
-        if !removals.is_empty() {
-            writeln!(output, "removals: {}", removals.len())?;
-            for removal in removals {
-                removal.write_human(output)?;
-            }
         }
         match self
             .detail
@@ -432,12 +351,11 @@ pub(super) fn write_list(
     let runner_sign_ins: Vec<_> = sign_ins.iter().map(SignInView::new).collect();
     let not_connected: Vec<_> = providers
         .iter()
-        .filter(|provider| {
-            if provider.name() == "claude_code" {
-                runner_sign_ins.is_empty()
-            } else {
-                !grants.iter().any(|grant| provider.has_grant(grant))
+        .filter(|provider| match provider {
+            Provider::CodingAgent(agent) => {
+                !sign_ins.iter().any(|sign_in| sign_in.provider == *agent)
             }
+            Provider::Grant(..) => !grants.iter().any(|grant| provider.has_grant(grant)),
         })
         .map(|provider| {
             let organization_id = provider.organization_id();
@@ -552,6 +470,7 @@ pub(super) fn write_sign_in(
 
 pub(super) fn write_ambiguous_sign_ins(
     deployment: &str,
+    agent: RunnerSignInProvider,
     sign_ins: &[RunnerSignIn],
     family: Family,
     json: bool,
@@ -567,7 +486,7 @@ pub(super) fn write_ambiguous_sign_ins(
             .collect();
         let result = serde_json::json!({
             "schemaVersion": 1, "deployment": deployment, "outcome": "credential_ambiguous",
-            "provider": "claude_code", "runnerSignIns": sign_ins,
+            "provider": agent, "runnerSignIns": sign_ins,
         });
         match family {
             Family::Document => write_json(&result)?,
@@ -575,7 +494,7 @@ pub(super) fn write_ambiguous_sign_ins(
         }
     } else {
         let mut stderr = io::stderr().lock();
-        writeln!(stderr, "error: claude_code names several sign-ins:")?;
+        writeln!(stderr, "error: {agent} names several sign-ins:")?;
         for record in sign_ins {
             writeln!(
                 stderr,
@@ -593,18 +512,31 @@ pub(super) fn write_ambiguous_sign_ins(
 
 pub(super) fn write_missing_sign_in(
     deployment: &str,
+    agent: Option<RunnerSignInProvider>,
     runner: Option<&str>,
     family: Family,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
-    let chosen = runner.map(|name| format!(" on {name}")).unwrap_or_default();
-    let runner = runner.unwrap_or("RUNNER");
+    let (diagnostic, remedy) = match agent {
+        Some(agent) => {
+            let chosen = runner.map(|name| format!(" on {name}")).unwrap_or_default();
+            let runner = runner.unwrap_or("RUNNER");
+            (
+                format!("error: you have no matching {agent} sign-in{chosen}"),
+                format!(
+                    "Start a sign-in:\n  useful account credential connect {agent} --runner {runner}"
+                ),
+            )
+        }
+        None => (
+            "error: you have no matching runner sign-in".to_owned(),
+            "List your sign-ins:\n  useful account credential list".to_owned(),
+        ),
+    };
     let report = ApiFailureReport::new(
         "credential_not_found",
-        format!("error: you have no matching Claude Code sign-in{chosen}"),
-        format!(
-            "Start a sign-in:\n  useful account credential connect claude_code --runner {runner}"
-        ),
+        diagnostic,
+        remedy,
         OutcomeClass::GeneralFailure,
     );
     family.write(deployment, &report, json)
@@ -869,24 +801,13 @@ struct RevokeResult<'a> {
     grant_id: &'a str,
     provider: &'a str,
     kind: &'static str,
-    // A native grant's, absent when the read after the revocation failed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    removals: Option<Vec<RunnerRemovalView<'a>>>,
 }
 
-/// Reports a revocation. For a native grant, `after` is the grant read after it,
-/// `Some(None)` when that read failed, which leaves the revocation done. The result lists
-/// each runner's removal state and stop.
 pub(in crate::cli) fn write_revoke(
     deployment: &str,
     grant: &MemberGrant,
-    after: Option<Option<&MemberGrant>>,
     json: bool,
 ) -> anyhow::Result<ExitCode> {
-    let removals = after
-        .flatten()
-        .and_then(|after| after.removals.as_deref())
-        .map(runner_removals);
     if json {
         write_json(&RevokeResult {
             schema_version: 1,
@@ -895,7 +816,6 @@ pub(in crate::cli) fn write_revoke(
             grant_id: &grant.id,
             provider: grant.provider.as_str(),
             kind: grant.kind.as_str(),
-            removals,
         })?;
         return Ok(ExitCode::Success);
     }
@@ -905,18 +825,6 @@ pub(in crate::cli) fn write_revoke(
     writeln!(stdout, "provider: {}", grant.provider.as_str())?;
     writeln!(stdout, "kind: {}", grant.kind.as_str())?;
     writeln!(stdout, "deployment: {deployment}")?;
-    if let Some(after) = after {
-        match removals.as_deref() {
-            Some(removals) if !removals.is_empty() => write_revoked_runners(&mut stdout, removals)?,
-            None if after.is_none() => writeln!(
-                stdout,
-                "\nTo see which runners have confirmed removing it:\n  useful account credential show {}",
-                grant.id
-            )?,
-            _ => {}
-        }
-        write_session_note(&mut stdout)?;
-    }
     stdout.flush()?;
     Ok(ExitCode::Success)
 }
@@ -952,30 +860,15 @@ pub(in crate::cli) fn report(deployment: &str, failure: &MemberGrantFailure) -> 
             "error: organization not found among your active memberships",
             "List your organizations:\n  useful org list",
         ),
-        MemberGrantFailure::MaterialInvalid => refused(
-            "material_invalid",
-            "error: the deployment did not accept the login",
-            "Import a Codex auth.json unchanged.",
-        ),
         MemberGrantFailure::LimitReached => refused(
             "limit_reached",
-            "error: you hold the most credentials of coding agents this organization allows",
+            "error: you hold the most runner sign-ins this organization allows",
             "Revoke one you no longer use:\n  useful account credential disconnect CREDENTIAL --yes",
         ),
         MemberGrantFailure::RunnerNotFound => refused(
             "runner_not_found",
             "error: runner not found in an organization this credential can serve",
             "List the organization's runners and use a runner ID:\n  useful runner list --org ORG",
-        ),
-        MemberGrantFailure::RunnerHoldsLogin => refused(
-            "runner_holds_login",
-            "error: you already hold a Codex login on that runner",
-            "Find it with `useful account credential list` and sign in again:\n  useful account credential reconnect CREDENTIAL",
-        ),
-        MemberGrantFailure::RunnerStepsNotIsolated => refused(
-            "runner_steps_not_isolated",
-            "error: the runner does not isolate steps and is outside your personal pool",
-            "Use a runner in your personal pool, or check step isolation on the runner's host:\n  useful runner doctor --check execution.step-isolation",
         ),
         MemberGrantFailure::IntegrationTokenInvalid => refused(
             "credential_invalid",
@@ -1125,84 +1018,6 @@ pub(in crate::cli) fn failure(
     report(deployment, failure).write(deployment, json)
 }
 
-/// The one event `useful account credential connect` and `reconnect` print for a coding agent's login:
-/// the grant it imported or replaced, or the refusal that stored nothing.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ImportEvent<'a> {
-    schema_version: u8,
-    event: &'static str,
-    deployment: &'a str,
-    outcome: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "credential")]
-    grant: Option<GrantView<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    category: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retry_after: Option<u64>,
-}
-
-impl<'a> ImportEvent<'a> {
-    const fn new(deployment: &'a str, outcome: &'static str) -> Self {
-        Self {
-            schema_version: 1,
-            event: "import_result",
-            deployment,
-            outcome,
-            grant: None,
-            category: None,
-            retry_after: None,
-        }
-    }
-}
-
-/// Writes the native grant `useful account credential connect` imported, or the one `useful
-/// account credential reconnect` stored the next generation of, `replaced`.
-pub(super) fn write_imported(
-    deployment: &str,
-    grant: &MemberGrant,
-    replaced: bool,
-    json: bool,
-) -> anyhow::Result<ExitCode> {
-    let accounts = Accounts::default();
-    let view = GrantView::new(grant, &accounts, false);
-    let outcome = if replaced { "replaced" } else { "imported" };
-    if json {
-        write_json_line(&ImportEvent {
-            grant: Some(view),
-            ..ImportEvent::new(deployment, outcome)
-        })?;
-        return Ok(ExitCode::Success);
-    }
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "✓ Credential {outcome}.")?;
-    view.write_human(&mut stdout)?;
-    writeln!(stdout, "deployment: {deployment}")?;
-    stdout.flush()?;
-    Ok(ExitCode::Success)
-}
-
-/// Reports a refusal that stored no coding agent's login: as the command's one JSON event, or
-/// on standard error with its remedy.
-pub(super) fn write_import_refusal(
-    deployment: &str,
-    report: &ApiFailureReport,
-    json: bool,
-) -> anyhow::Result<ExitCode> {
-    if json {
-        write_json_line(&ImportEvent {
-            category: report.category,
-            retry_after: report.retry_after,
-            ..ImportEvent::new(deployment, report.outcome)
-        })?;
-    } else {
-        let mut stderr = io::stderr().lock();
-        writeln!(stderr, "{}\n\n{}", report.summary, report.remedy)?;
-    }
-    Ok(report.class.exit_code())
-}
-
 /// The outcome of a provider `useful account credential connect --workflow` passes over because
 /// every grant the member holds of it needs reconnecting.
 pub(super) const NEEDS_ATTENTION: &str = "needs_attention";
@@ -1292,16 +1107,6 @@ impl Scope {
             Self::Every => "useful account credential connect --all",
             Self::Workflows => "useful account credential connect --workflow FILE",
         }
-    }
-}
-
-/// What the member can do to connect a coding agent after a failed attempt.
-fn native_remedy(provider: &str) -> Option<&'static str> {
-    match provider {
-        "codex" => Some(
-            "When codex is not on your PATH, install Codex so that it is, or import an auth.json:\n  useful account credential connect codex --runner RUNNER --from-file PATH",
-        ),
-        _ => None,
     }
 }
 
@@ -1397,9 +1202,6 @@ pub(super) fn write_create_summary(
         for grant in reconnect_grants {
             writeln!(stdout, "  useful account credential reconnect {grant}")?;
         }
-    }
-    for remedy in failed.iter().filter_map(|provider| native_remedy(provider)) {
-        writeln!(stdout, "\n{remedy}")?;
     }
     match outcome {
         "failed" if !failed.is_empty() => writeln!(

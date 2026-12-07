@@ -1,4 +1,4 @@
-//! A member's Claude Code sign-ins and short-lived sign-in sessions on runners.
+//! A member's coding agent sign-ins and short-lived sign-in sessions on runners.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{Method, StatusCode};
 use useful_support::valid_typed_id;
@@ -20,8 +20,20 @@ pub use models::runner_sign_in_session::{
     FailureReason as RunnerSignInSessionFailureReason, State as RunnerSignInSessionState,
 };
 pub use models::{
-    RunnerSignIn, RunnerSignInList, RunnerSignInMethod, RunnerSignInReport, RunnerSignInSession,
+    RunnerSignIn, RunnerSignInList, RunnerSignInMethod, RunnerSignInProvider, RunnerSignInReport,
+    RunnerSignInSession,
 };
+
+impl models::credential_removal::State {
+    /// The removal state's wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CredentialRemovalStateNotDelivered => "not_delivered",
+            Self::CredentialRemovalStatePending => "pending",
+            Self::CredentialRemovalStateConfirmed => "confirmed",
+        }
+    }
+}
 
 /// A refusal specific to the member's runner sign-in sessions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,18 +84,19 @@ fn problems() -> impl Iterator<Item = &'static ProblemRow<MemberGrantFailure>> {
 }
 
 impl MemberGrantApi {
-    /// Starts a Claude Code sign-in or reads the same session on replay.
+    /// Starts a coding agent sign-in or reads the same session on replay.
     pub fn create_runner_sign_in_session(
         &self,
         runner: &str,
-        method: Option<RunnerSignInMethod>,
+        provider: RunnerSignInProvider,
+        method: RunnerSignInMethod,
         sso: Option<bool>,
         key: &str,
     ) -> Result<RunnerSignInSession, MemberGrantFailure> {
         let body = serialize_body(&models::CreateRunnerSignInSessionRequest {
             runner_id: runner.to_owned(),
-            provider: models::RunnerSignInProvider::ClaudeCode,
-            method,
+            provider,
+            method: Some(method),
             sso,
         })?;
         let session: RunnerSignInSession = self.post(
@@ -94,7 +107,8 @@ impl MemberGrantApi {
             problems(),
         )?;
         if session.runner_id != runner
-            || session.method != method.unwrap_or_default()
+            || session.provider != provider
+            || session.method != method
             || session.sso != sso.unwrap_or_default()
             || !valid_session(&session)
         {
@@ -134,6 +148,7 @@ impl MemberGrantApi {
             session.state,
             RunnerSignInSessionState::Starting
                 | RunnerSignInSessionState::AwaitingCode
+                | RunnerSignInSessionState::AwaitingApproval
                 | RunnerSignInSessionState::CodeSubmitted
         ) {
             return Err(invalid());
@@ -213,11 +228,22 @@ fn named_session(
 }
 
 fn valid_session(session: &RunnerSignInSession) -> bool {
+    use RunnerSignInMethod as Method;
+    use RunnerSignInProvider as Provider;
     use RunnerSignInSessionState as State;
 
     let has_code_exchange = matches!(session.state, State::AwaitingCode | State::CodeSubmitted);
+    let awaits_approval = session.state == State::AwaitingApproval;
     valid_typed_id(&session.id, "rss_")
         && valid_typed_id(&session.runner_id, "rnr_")
+        && match session.provider {
+            Provider::ClaudeCode => matches!(session.method, Method::Claudeai | Method::Console),
+            Provider::Codex => {
+                !session.sso && matches!(session.method, Method::DeviceCode | Method::Browser)
+            }
+        }
+        && (!awaits_approval || session.method == Method::DeviceCode)
+        && (!has_code_exchange || session.method != Method::DeviceCode)
         && !session.created_at.is_empty()
         && !session.expires_at.is_empty()
         && (session.state == State::Failed) == session.failure_reason.is_some()
@@ -226,13 +252,17 @@ fn valid_session(session: &RunnerSignInSession) -> bool {
             .sign_in_id
             .as_deref()
             .is_none_or(|id| valid_typed_id(id, "rsi_"))
-        && has_code_exchange == session.authorization_url.is_some()
+        && (has_code_exchange || awaits_approval) == session.authorization_url.is_some()
         && has_code_exchange == session.runner_public_key.is_some()
+        && awaits_approval == session.user_code.is_some()
         && session.authorization_url.as_deref().is_none_or(|address| {
             address.chars().count() <= 2048 && valid_authorization_url(address)
         })
         && session.runner_public_key.as_deref().is_none_or(|key| {
             key.len() == 44 && STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 32)
+        })
+        && session.user_code.as_deref().is_none_or(|code| {
+            (1..=64).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_graphic())
         })
 }
 
@@ -363,9 +393,19 @@ mod tests {
 
     #[test]
     fn a_session_with_inconsistent_fields_is_an_invalid_response() {
-        let (result, _) = exchange("201 Created", &awaiting_session(), |api| {
-            api.create_runner_sign_in_session(RUNNER, None, None, KEY)
-        });
+        let create = |body: &Value| {
+            exchange("201 Created", body, |api| {
+                api.create_runner_sign_in_session(
+                    RUNNER,
+                    RunnerSignInProvider::ClaudeCode,
+                    RunnerSignInMethod::Claudeai,
+                    None,
+                    KEY,
+                )
+            })
+            .0
+        };
+        let result = create(&awaiting_session());
         assert_eq!(result.unwrap().runner_id, RUNNER);
         for (field, value) in [
             ("id", json!(SIGN_IN)),
@@ -375,6 +415,8 @@ mod tests {
                 json!("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"),
             ),
             ("state", json!("expired")),
+            ("method", json!("console")),
+            ("sso", json!(true)),
             (
                 "authorizationUrl",
                 json!("https://claude.ai@example.test/oauth/authorize"),
@@ -382,11 +424,45 @@ mod tests {
         ] {
             let mut session = awaiting_session();
             session[field] = value;
-            let (result, _) = exchange("201 Created", &session, |api| {
-                api.create_runner_sign_in_session(RUNNER, None, None, KEY)
-            });
+            let result = create(&session);
             assert_eq!(result.unwrap_err(), invalid(), "{field}");
         }
+    }
+
+    #[test]
+    fn approval_requires_the_device_address_and_code_without_a_runner_key() {
+        let mut approval = awaiting_session();
+        approval["provider"] = json!("codex");
+        approval["method"] = json!("device_code");
+        approval["state"] = json!("awaiting_approval");
+        approval["authorizationUrl"] = json!("https://auth.openai.com/codex/device");
+        approval["userCode"] = json!("ABCD-E5FG");
+        let runner_key = approval
+            .as_object_mut()
+            .unwrap()
+            .remove("runnerPublicKey")
+            .unwrap();
+        let get = |body: &Value| {
+            exchange("200 OK", body, |api| {
+                api.get_runner_sign_in_session(SESSION)
+            })
+            .0
+        };
+        assert_eq!(
+            get(&approval).unwrap().state,
+            RunnerSignInSessionState::AwaitingApproval
+        );
+
+        let mut with_key = approval.clone();
+        with_key["runnerPublicKey"] = runner_key;
+        assert_eq!(get(&with_key).unwrap_err(), invalid());
+        let mut without_code = approval.clone();
+        without_code.as_object_mut().unwrap().remove("userCode");
+        assert_eq!(get(&without_code).unwrap_err(), invalid());
+        let mut starting = approval;
+        starting["state"] = json!("starting");
+        starting.as_object_mut().unwrap().remove("authorizationUrl");
+        assert_eq!(get(&starting).unwrap_err(), invalid());
     }
 
     #[test]

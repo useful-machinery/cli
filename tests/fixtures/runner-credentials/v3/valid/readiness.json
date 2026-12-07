@@ -4,11 +4,6 @@
   "updatedAt": "2026-11-12T01:00:00Z",
   "providers": [
     {
-      "provider": "codex",
-      "state": "delivered",
-      "checkedAt": "2026-11-12T01:00:00Z"
-    },
-    {
       "provider": "gemini",
       "state": "awaiting_consent",
       "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abe"
@@ -24,16 +19,6 @@
     {
       "provider": "linear",
       "state": "not_delivered"
-    }
-  ],
-  "logins": [
-    {
-      "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
-      "generation": 3,
-      "installedAt": "2026-11-12T00:55:00Z",
-      "lastUse": "refused",
-      "lastUseAt": "2026-11-12T00:58:00Z",
-      "state": "delivered"
     }
   ]
 }

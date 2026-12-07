@@ -8,7 +8,7 @@ use useful_api::{IntegrationTokenOwner, MemberGrantKind};
 use useful_human_auth::Deployment;
 
 use super::confirmation::{
-    self, Confirmation, Kind, NATIVE_REVOKE, SECRET_REVOKE, Stated, Statement, TOKEN_REVOKE,
+    self, Confirmation, Kind, SECRET_REVOKE, Stated, Statement, TOKEN_REVOKE,
 };
 use super::{
     CredentialSelection, GRANT_HELP, GrantArg, Options, RUNNER_HELP, Subject, act_on, output,
@@ -38,8 +38,7 @@ pub(in crate::cli) struct Command {
     options: Options,
 }
 
-/// What revoking does: an OAuth grant is erased and revoked at the provider, a native grant's
-/// runners' runs are asked to stop, and a token is erased from Cloud alone.
+/// What revoking does for each credential.
 impl Stated for Command {
     const COMMAND: &'static str = "useful account credential disconnect";
     const STATEMENT: Statement = Statement(&[
@@ -49,10 +48,6 @@ impl Stated for Command {
                 "the credential is erased, and revoked at the provider where the provider offers it; \
                  no run can be issued a token from it again",
             ],
-        ),
-        (
-            Kind::Grant(MemberGrantKind::ProviderCredentialKindNative),
-            NATIVE_REVOKE,
         ),
         (
             Kind::RunnerSignIn,
@@ -86,33 +81,19 @@ impl Command {
             &selection,
             |subject| format!("Revoking {}:", subject.named()),
             |api, subject| match subject {
-                Subject::Grant(grant) => {
-                    replayed(|| api.revoke(&grant.id, &key))?;
-                    // A revoked native grant is still read back. The read only reports each
-                    // runner's removal and stop; its failure leaves the revocation done. An
-                    // OAuth grant's runners kept no copy.
-                    Ok(
-                        (grant.kind == MemberGrantKind::ProviderCredentialKindNative)
-                            .then(|| api.get(&grant.id).ok()),
-                    )
-                }
+                Subject::Grant(grant) => replayed(|| api.revoke(&grant.id, &key)),
                 // No run is issued the token again; nothing is read after.
-                Subject::Token(token) => {
-                    replayed(|| {
-                        api.revoke_integration_token(
-                            IntegrationTokenOwner::Member,
-                            token.kind(),
-                            &token.id,
-                            &key,
-                        )
-                    })?;
-                    Ok(None)
-                }
+                Subject::Token(token) => replayed(|| {
+                    api.revoke_integration_token(
+                        IntegrationTokenOwner::Member,
+                        token.kind(),
+                        &token.id,
+                        &key,
+                    )
+                }),
             },
-            |api_url, subject, after, json| match subject {
-                Subject::Grant(grant) => {
-                    output::write_revoke(api_url, grant, after.as_ref().map(Option::as_ref), json)
-                }
+            |api_url, subject, (), json| match subject {
+                Subject::Grant(grant) => output::write_revoke(api_url, grant, json),
                 Subject::Token(token) => {
                     integration_token::write_revoked(api_url, token, None, json)
                 }

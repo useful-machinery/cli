@@ -2451,6 +2451,35 @@ fn run_show_names_the_member_and_runner_for_a_claude_code_sign_in() {
     );
 }
 
+// SC-SIGNIN-19
+#[test]
+fn run_show_names_the_member_and_runner_for_a_codex_sign_in() {
+    for (reason, action) in [
+        ("missing", "connect"),
+        ("expired", "reconnect"),
+        ("refused", "reconnect"),
+    ] {
+        let mut body = waiting_for_repair(run_body(), serde_json::json!(["build"]));
+        let wait = &mut body["workflowProgress"]["wait"];
+        wait["kind"] = serde_json::json!("credential");
+        wait["credential"] = serde_json::json!({
+            "provider": "codex", "secret": null, "reason": reason, "repairers": ["member"], "resetsAt": null,
+            "member": {"principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abc", "displayName": "Bob"},
+            "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
+        });
+
+        let report = run_show_plain(body);
+        let progress = report.split_once("progress: attempt").unwrap().1;
+        assert!(progress.contains("Bob"), "{report}");
+        assert!(
+            progress.contains(&format!(
+                "useful account credential {action} codex --runner build-1"
+            )),
+            "{report}"
+        );
+    }
+}
+
 #[test]
 fn run_show_names_the_released_state_and_wait() {
     let report = run_show_plain(released_wait());

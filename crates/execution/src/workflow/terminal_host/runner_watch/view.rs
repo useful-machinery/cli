@@ -78,25 +78,15 @@ pub struct RunnerWatchConnection {
     pub next_attempt_in: Option<Duration>,
 }
 
-/// A provider summary or a member's agent login.
+/// A provider's credential readiness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunnerWatchLogin {
     pub provider: String,
-    pub credential_id: Option<String>,
     pub ready: bool,
     /// The credential state on the runner, or the state word of an unfamiliar entry.
     pub state: String,
     /// Why a login that is not ready is not, as a code or state word.
     pub reason: Option<String>,
-}
-
-impl RunnerWatchLogin {
-    pub fn label(&self) -> String {
-        match &self.credential_id {
-            Some(id) => format!("{} {id}", self.provider),
-            None => self.provider.clone(),
-        }
-    }
 }
 
 /// The assignments the runner holds, by phase.

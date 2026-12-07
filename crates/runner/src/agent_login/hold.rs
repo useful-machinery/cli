@@ -1,8 +1,8 @@
-//! The native login generations leased to steps in assignments on this runner.
+//! The sign-in generations leased to steps in assignments on this runner.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 
@@ -20,32 +20,13 @@ pub(super) struct LoginHold {
 
 #[derive(Default)]
 pub(super) struct LoginHoldState {
-    pub(super) entries: BTreeMap<String, LoginHold>,
     sign_in_entries: BTreeMap<String, LoginHold>,
     deferred_sign_ins: BTreeSet<String>,
     sign_in_uses: BTreeMap<String, (u64, LastUse)>,
-    deferred: BTreeSet<String>,
     closed: bool,
 }
 
 impl LoginHoldState {
-    pub(super) fn holds_login(&self, id: &str) -> bool {
-        self.entries.values().any(|hold| hold.agent_login_id == id)
-    }
-
-    pub(super) fn login_changed(&mut self, id: &str) {
-        self.deferred.remove(id);
-    }
-
-    pub(super) fn take_login(&mut self, lease_id: &str, hold: LoginHold) -> bool {
-        let id = &hold.agent_login_id;
-        if self.closed || (self.deferred.contains(id) && !self.holds_login(id)) {
-            return false;
-        }
-        self.entries.insert(lease_id.to_owned(), hold);
-        true
-    }
-
     pub(super) fn holds_sign_in(&self, id: &str) -> bool {
         self.sign_in_entries
             .values()
@@ -80,7 +61,6 @@ impl LoginHoldState {
 pub(super) struct LoginHolds {
     state: Mutex<LoginHoldState>,
     pass_requested: Notify,
-    recorded: Condvar,
 }
 
 impl LoginHolds {
@@ -88,21 +68,7 @@ impl LoginHolds {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Keeps the registry locked through a change and its readiness write.
-    /// If a step has this credential, remember to retry on its final release.
-    pub(super) fn change_login(&self, id: &str) -> Option<MutexGuard<'_, LoginHoldState>> {
-        let mut state = self.lock();
-        if state.closed {
-            return None;
-        }
-        if state.holds_login(id) {
-            state.deferred.insert(id.to_owned());
-            return None;
-        }
-        Some(state)
-    }
-
-    /// No directory is moved or removed while a step holds this sign-in.
+    /// Keeps the registry locked through a sign-in change.
     pub(super) fn change_sign_in(&self, id: &str) -> Option<MutexGuard<'_, LoginHoldState>> {
         let mut state = self.lock();
         if state.closed {
@@ -153,55 +119,13 @@ impl LoginHolds {
         self.pass_requested.notify_one();
     }
 
-    /// A pass can settle the releases it found ready at its start. Releases
-    /// during the pass still wake the schedule for another pass.
-    pub(super) fn deferred_pass(&self) -> DeferredPass<'_> {
-        let state = self.lock();
-        let ready = state
-            .deferred
-            .iter()
-            .filter(|id| !state.holds_login(id))
-            .cloned()
-            .collect();
-        DeferredPass { holds: self, ready }
-    }
-
-    /// Once the last step releases a deferred login, a later step waits
-    /// until the pass has settled that login before reading its generation.
-    pub(super) fn for_login(&self, id: &str) -> Option<MutexGuard<'_, LoginHoldState>> {
-        let state = self
-            .recorded
-            .wait_while(self.lock(), |state| {
-                !state.closed && state.deferred.contains(id) && !state.holds_login(id)
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        (!state.closed).then_some(state)
-    }
-
-    pub(super) fn released_login(&self, state: &LoginHoldState, id: &str) {
-        if state.deferred.contains(id) && !state.holds_login(id) {
-            self.request_pass();
-        }
-    }
-
     /// Release every lease from an ended assignment, or those from its last tree command group.
     pub(super) fn clear(&self, assignment_id: &str, command_epoch: Option<u64>) {
         let mut state = self.lock();
-        let mut released = BTreeSet::new();
         let keep = |hold: &LoginHold| {
             hold.assignment_id != assignment_id
                 || command_epoch.is_some_and(|epoch| hold.command_epoch != epoch)
         };
-        state.entries.retain(|_, hold| {
-            let keep = keep(hold);
-            if !keep {
-                released.insert(hold.agent_login_id.clone());
-            }
-            keep
-        });
-        for id in released {
-            self.released_login(&state, &id);
-        }
         let mut sign_ins = BTreeSet::new();
         state.sign_in_entries.retain(|_, hold| {
             let keep = keep(hold);
@@ -220,21 +144,5 @@ impl LoginHolds {
 
     pub(super) fn close(&self) {
         self.lock().closed = true;
-        self.recorded.notify_all();
-    }
-}
-
-pub(super) struct DeferredPass<'a> {
-    holds: &'a LoginHolds,
-    ready: Vec<String>,
-}
-
-impl Drop for DeferredPass<'_> {
-    fn drop(&mut self) {
-        let mut state = self.holds.lock();
-        for id in &self.ready {
-            state.deferred.remove(id);
-        }
-        self.holds.recorded.notify_all();
     }
 }

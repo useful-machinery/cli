@@ -130,26 +130,20 @@ pub(super) struct ControlContext {
 }
 
 /// Runs one agent-login setup for `caller` and publishes the readiness it
-/// recorded in live status. A sync returns its readiness and unanswered
-/// checks, or `runner_busy` if a step held a login that needed a change or
+/// recorded in live status. A sync returns its readiness or `runner_busy` if a step held a login that needed a change or
 /// setup has ended. A readiness write failure returns `state_update_failed`.
 pub(super) async fn set_up_agent_logins(
     setup: &Arc<AgentLoginSetup>,
     status: &LiveStatus,
     caller: SetupCaller,
 ) -> Result<SyncedAgentLogins, ControlError> {
-    let SetupAnswer {
-        outcome,
-        unanswered,
-        mode,
-    } = setup.set_up(caller).await;
+    let SetupAnswer { outcome, mode } = setup.set_up(caller).await;
     let cause = match caller {
         SetupCaller::Sync => AgentLoginSetupCause::Sync,
         SetupCaller::Schedule => AgentLoginSetupCause::Schedule,
     };
     publish_pass(cause, outcome, status).map(|readiness| SyncedAgentLogins {
         readiness,
-        unanswered_checks: unanswered,
         credential_mode: mode,
     })
 }
@@ -518,7 +512,7 @@ impl LiveStatus {
             pending_credential_id: state.pending_credential_id.clone(),
             assignment_counts,
             last_connection_failure: state.last_connection_failure,
-            agent_logins: state.agent_logins.clone(),
+            agent_logins: state.agent_logins.clone().map(Box::new),
             held_runs,
             credential_mode: self.credential_mode.mode(),
         }
@@ -1768,15 +1762,14 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    use crate::agent_login::directory::LoginDirectory;
     use crate::agent_login::readiness::READINESS_FILE;
     use crate::control_protocol::{
-        AgentLoginCheckCause, AgentLoginProvider, AgentLoginState, AssignmentAnswer,
-        AssignmentCounts, AssignmentPhase, CredentialMode, HeldRunState, KeptAnswer, LiveStepState,
-        MAXIMUM_KEPT_ENTRIES, OpenWord, OverviewAnswer, OverviewAssignment, OverviewCounts,
-        OverviewRunningStep, PruneAnswer, PruneScope, Response, RunnerEventKind, UnansweredCheck,
-        decode_assignment_response, decode_kept_response, decode_overview_response,
-        decode_prune_response, decode_response, encode_assignment_request,
+        AgentLoginProvider, AssignmentAnswer, AssignmentCounts, AssignmentPhase, CredentialMode,
+        HeldRunState, KeptAnswer, LiveStepState, MAXIMUM_KEPT_ENTRIES, OpenWord, OverviewAnswer,
+        OverviewAssignment, OverviewCounts, OverviewRunningStep, PruneAnswer, PruneScope, Response,
+        RunnerEventKind, decode_assignment_response, decode_kept_response,
+        decode_overview_response, decode_prune_response, decode_response,
+        encode_assignment_request,
     };
     use crate::credential::test_credential;
     use crate::service::KeptRunBounds;
@@ -1791,8 +1784,8 @@ mod tests {
     };
     use crate::service::test_support::tree_fixture::tree_offer;
     use crate::service::test_support::{
-        ConfigFixture, FAKE_AGENT_LOGIN_ID, FAKE_AGENT_LOGIN_SENTINEL, FakeAgentLoginCloud,
-        fake_agent_login_setup, fake_codex_authorized, fixture_run_view, step_execution_transition,
+        ConfigFixture, FakeAgentLoginCloud, fake_agent_login_setup, fixture_run_view,
+        step_execution_transition,
     };
     use crate::service::tree_run::RunActivity;
     use crate::service::workspace::RetentionReason;
@@ -1868,13 +1861,7 @@ mod tests {
     }
 
     /// Agent-login setup against `cloud` for a service whose home and state
-    /// directory are under `root`.
-    fn agent_login_setup(cloud: Arc<FakeAgentLoginCloud>, root: &Path) -> Arc<AgentLoginSetup> {
-        agent_login_setup_reading(cloud, root, Arc::default())
-    }
-
-    /// `agent_login_setup`, going by the credential mode `cell` holds, as
-    /// the setup of `useful runner serve` goes by the live status's.
+    /// directory are under `root`, using the credential mode in `cell`.
     fn agent_login_setup_reading(
         cloud: Arc<FakeAgentLoginCloud>,
         root: &Path,
@@ -1941,105 +1928,27 @@ mod tests {
             .collect()
     }
 
-    // The pass a sync made is logged as an `agent_logins_set_up` it caused, finished.
     #[tokio::test]
-    async fn sync_runs_a_pass_and_answers_its_readiness_without_a_path() {
+    async fn sync_during_an_assignment_defers_removal_of_a_held_sign_in() {
+        use crate::agent_login::sign_in::{FAKE_SIGN_IN_ID, fake_sign_in_program};
+
         let root = tempfile::tempdir().unwrap();
-        let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(2));
-        let context = welcomed(agent_login_setup(Arc::clone(&cloud), root.path()), None);
-
-        let before = exchange_in(context.clone(), STATUS_REQUEST).await;
-        let Response::Status(status) = decode_response(&before).unwrap() else {
-            panic!("status request did not return a snapshot");
-        };
-        assert_eq!(status.agent_logins, None);
-        assert!(!String::from_utf8(before).unwrap().contains("credentials"));
-
-        let response = exchange_in(context.clone(), SYNC_REQUEST).await;
-        let Response::AgentLoginsSynced(synced) = decode_response(&response).unwrap() else {
-            panic!("sync request did not return readiness");
-        };
-        // The setup checked the login it left `ready`, and the fake check,
-        // like a runner without the program, gave no answer.
-        assert_eq!(
-            synced.unanswered_checks,
-            [UnansweredCheck {
-                provider: AgentLoginProvider::Codex,
-                cause: AgentLoginCheckCause::ProgramUnavailable,
-            }]
+        let home = root.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let cloud = FakeAgentLoginCloud::new();
+        let (recorder, _capture) = test_recorder("rbt_01k0z6r1w8f4jy2m7q9v3x5abc");
+        let (claude, codex) = fake_sign_in_program(root.path());
+        let setup = Arc::new(AgentLoginSetup::new(
+            fake_agent_login_setup(Arc::clone(&cloud), &home, root.path(), recorder)
+                .with_sign_ins(Some(claude), Some(codex))
+                .unwrap(),
+            || time::OffsetDateTime::from_unix_timestamp(1_794_450_000).unwrap(),
+        ));
+        let installed =
+            setup.install_sign_in_for_provider(FAKE_SIGN_IN_ID, 1, AgentLoginProvider::Codex);
+        cloud.answer_sign_ins(
+            serde_json::json!([{"id": FAKE_SIGN_IN_ID, "provider": "codex", "generation": 1}]),
         );
-        let readiness = synced.readiness;
-        assert!(readiness.sign_ins.is_empty());
-        assert_eq!(cloud.status_requests(), 2);
-        assert_eq!(cloud.deliveries(), 1);
-        let login = readiness
-            .logins
-            .iter()
-            .find(|entry| entry.credential_id == FAKE_AGENT_LOGIN_ID)
-            .expect("the delivered Codex login");
-        assert_eq!(login.generation, Some(2));
-        let states = readiness
-            .providers
-            .iter()
-            .map(|entry| (entry.provider, entry.state, entry.generation))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            states,
-            [
-                (AgentLoginProvider::Codex, AgentLoginState::Ready, None),
-                (
-                    AgentLoginProvider::Github,
-                    AgentLoginState::NotDelivered,
-                    None
-                ),
-                (
-                    AgentLoginProvider::Gitlab,
-                    AgentLoginState::NotDelivered,
-                    None
-                ),
-                (
-                    AgentLoginProvider::Linear,
-                    AgentLoginState::NotDelivered,
-                    None
-                ),
-            ]
-        );
-        let directory = LoginDirectory::beside(&root.path().join("state/runner-state.json"));
-        assert!(
-            crate::agent_login::codex::auth_path(&directory, &login.credential_id)
-                .unwrap()
-                .is_file()
-        );
-
-        assert_eq!(
-            logged_setups(&context).await,
-            [(AgentLoginSetupCause::Sync, AgentLoginSetupResult::Finished)]
-        );
-
-        let after = exchange_in(context, STATUS_REQUEST).await;
-        let Response::Status(status) = decode_response(&after).unwrap() else {
-            panic!("status request did not return a snapshot");
-        };
-        assert_eq!(status.agent_logins.as_ref(), Some(&readiness));
-        // The live status carries no check's answer.
-        assert!(!String::from_utf8_lossy(&after).contains("unansweredChecks"));
-        for encoded in [response, after] {
-            let encoded = String::from_utf8(encoded).unwrap();
-            for forbidden in [
-                "installedPath",
-                root.path().to_str().unwrap(),
-                FAKE_AGENT_LOGIN_SENTINEL,
-            ] {
-                assert!(!encoded.contains(forbidden), "{forbidden}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn sync_during_an_assignment_answers_busy_only_for_a_held_login_change() {
-        let root = tempfile::tempdir().unwrap();
-        let cloud = FakeAgentLoginCloud::new(fake_codex_authorized(1));
-        let setup = agent_login_setup(Arc::clone(&cloud), root.path());
         let context = welcomed(Arc::clone(&setup), None);
         let offer = tree_assignment_offer();
         {
@@ -2047,53 +1956,51 @@ mod tests {
             install_running_fixture(&mut assignments, offer);
         }
 
+        setup.hold_codex_sign_in_for_test(FAKE_SIGN_IN_ID, 1);
         assert!(matches!(
             decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
             Response::AgentLoginsSynced(_)
         ));
-        assert_eq!(cloud.deliveries(), 1);
-
-        setup.hold_login_for_test(AgentLoginProvider::Codex, 1);
-        assert!(matches!(
-            decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
-            Response::AgentLoginsSynced(_)
-        ));
-
-        cloud.answer(fake_codex_authorized(2));
-        let requests = cloud.status_requests();
+        cloud.answer_sign_ins(serde_json::json!([]));
+        let busy = crate::service::with_bound(
+            Duration::from_secs(5),
+            exchange_in(context.clone(), SYNC_REQUEST),
+        )
+        .await
+        .expect("sync answers without waiting for the running step");
         assert_eq!(
-            decode_response(&exchange_in(context.clone(), SYNC_REQUEST).await).unwrap(),
+            decode_response(&busy).unwrap(),
             Response::Error(ControlError::RunnerBusy)
         );
-        assert_eq!(cloud.status_requests(), requests + 1);
-        assert_eq!(cloud.deliveries(), 1);
+        assert!(installed.join("auth.json").is_file());
         let Response::Status(status) =
-            decode_response(&exchange_in(context, STATUS_REQUEST).await).unwrap()
+            decode_response(&exchange_in(context.clone(), STATUS_REQUEST).await).unwrap()
         else {
             panic!("status request did not return a snapshot");
         };
-        let codex = status
+        let sign_ins = status
             .agent_logins
-            .expect("status shows what the sync recorded")
-            .logins
-            .into_iter()
-            .find(|entry| entry.credential_id == FAKE_AGENT_LOGIN_ID)
-            .expect("the held Codex login");
-        assert_eq!(
-            (codex.state, codex.generation),
-            (AgentLoginState::Ready, Some(1))
-        );
+            .expect("status shows what sync recorded")
+            .sign_ins;
+        assert_eq!(sign_ins[0].id, FAKE_SIGN_IN_ID);
+        assert_eq!(sign_ins[0].generation, 1);
+
+        setup.clear_test_sign_in_hold();
+        assert!(matches!(
+            decode_response(&exchange_in(context, SYNC_REQUEST).await).unwrap(),
+            Response::AgentLoginsSynced(_)
+        ));
+        assert!(!installed.exists());
     }
 
     // a sync waits for nothing and
     // asks Cloud nothing before the runner has learned its credential mode
     // from a welcome; after, its answer names the mode its setup went by, and
-    // in `host` that setup asks Cloud nothing although Cloud would authorize a
-    // login.
+    // in `host` that setup sends no declaration report.
     #[tokio::test]
     async fn a_sync_before_the_first_welcome_is_refused_and_one_after_answers_its_mode() {
         let roots = [(); 2].map(|()| tempfile::tempdir().unwrap());
-        let clouds = [(); 2].map(|()| FakeAgentLoginCloud::new(fake_codex_authorized(1)));
+        let clouds = [(); 2].map(|()| FakeAgentLoginCloud::new());
         let [none, host] = [0, 1].map(|index| {
             let mut context = context(None);
             context.agent_logins = Some(agent_login_setup_reading(
@@ -2108,20 +2015,21 @@ mod tests {
             decode_response(&exchange_in(none.clone(), SYNC_REQUEST).await).unwrap(),
             Response::Error(ControlError::NotYetConnected)
         );
-        assert_eq!(
-            (clouds[0].status_requests(), clouds[0].deliveries()),
-            (0, 0)
-        );
+        assert!(clouds[0].declaration_reports().is_empty());
         assert!(!roots[0].path().join("state").join(READINESS_FILE).exists());
 
         // Learned none: the answer is the base's, with no member for a mode.
         none.status.credential_mode().learn(None);
-        let response = exchange_in(none, SYNC_REQUEST).await;
+        let response = exchange_in(none.clone(), SYNC_REQUEST).await;
         let Response::AgentLoginsSynced(synced) = decode_response(&response).unwrap() else {
             panic!("sync request did not return readiness");
         };
         assert_eq!(synced.credential_mode, None);
-        assert_eq!(clouds[0].deliveries(), 1);
+        assert_eq!(
+            logged_setups(&none).await,
+            [(AgentLoginSetupCause::Sync, AgentLoginSetupResult::Finished)]
+        );
+        assert_eq!(clouds[0].declaration_reports().len(), 1);
         let value: serde_json::Value = serde_json::from_slice(&response).unwrap();
         let keys = value
             .as_object()
@@ -2129,15 +2037,7 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        assert_eq!(
-            keys,
-            [
-                "credentials",
-                "outcome",
-                "schemaVersion",
-                "unansweredChecks"
-            ]
-        );
+        assert_eq!(keys, ["credentials", "outcome", "schemaVersion"]);
 
         host.status
             .credential_mode()
@@ -2149,32 +2049,15 @@ mod tests {
         assert_eq!(synced.credential_mode, Some(CredentialMode::Host));
         let value: serde_json::Value = serde_json::from_slice(&response).unwrap();
         assert_eq!(value["credentialMode"], "host");
-        let coding_agents = synced
-            .readiness
-            .providers
-            .iter()
-            .filter(|entry| !entry.provider.is_brokered())
-            .map(|entry| (entry.provider, entry.state, entry.credential_id.as_deref()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            coding_agents,
-            [(
-                AgentLoginProvider::Codex,
-                AgentLoginState::ForeignLogin,
-                None
-            )]
+        assert!(
+            synced
+                .readiness
+                .providers
+                .iter()
+                .all(|entry| entry.provider.is_brokered())
         );
         assert!(synced.readiness.sign_ins.is_empty());
-        assert_eq!(
-            (clouds[1].status_requests(), clouds[1].deliveries()),
-            (0, 0)
-        );
-        let directory = LoginDirectory::beside(&roots[1].path().join("state/runner-state.json"));
-        assert!(
-            !crate::agent_login::codex::auth_path(&directory, FAKE_AGENT_LOGIN_ID)
-                .unwrap()
-                .exists()
-        );
+        assert!(clouds[1].declaration_reports().is_empty());
     }
 
     #[tokio::test]

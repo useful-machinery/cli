@@ -6,8 +6,6 @@ use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rustix::process::test_kill_process;
 use serde_json::{Value, json};
 
 use super::api_test_support::split_request;
@@ -22,12 +20,13 @@ use super::pi_installation::quote;
 use super::poll_until;
 use super::run;
 use super::run_records::{RunRecordStore, TreeFile};
-use super::runner_agent_login::{AGENT_LOGIN_ID, clear_service_credentials, private_json_answer};
-use super::runner_agent_login_setup::authorized;
+use super::runner_agent_login::{clear_service_credentials, private_json_answer};
 use super::runner_grant_tokens::{issued, wait_for_token};
 use super::runner_tree_handover::{continuation_offer, released_run};
 use super::runner_tree_wait::wait_for_wait;
-use super::sign_in::{CODE, GENERATION, SIGN_IN_ID, SignInCloud, SignInProgram};
+use super::sign_in::{
+    CODE, CodexDeviceProgram, DeviceOutcome, GENERATION, SIGN_IN_ID, SignInCloud, SignInProgram,
+};
 use super::workflow_run::fixture_path_with_host_tools;
 
 const ROOT: &str = "workflow.yaml";
@@ -82,9 +81,6 @@ struct Cloud(Arc<Mutex<CloudState>>);
 #[derive(Default)]
 struct CloudState {
     requests: BTreeMap<String, Vec<Value>>,
-    codex: Option<Codex>,
-    codex_login_answers: BTreeMap<String, Result<&'static str, &'static str>>,
-    extra_codex: BTreeMap<&'static str, u64>,
     sign_ins: Option<SignInCloud>,
     step_sign_ins: BTreeMap<String, StepSignIn>,
     run_actors: BTreeMap<String, bool>,
@@ -96,11 +92,6 @@ struct CloudState {
     providers: Vec<Value>,
     github: Option<GithubReply>,
     github_member: Option<GithubReply>,
-}
-
-enum Codex {
-    Authorized(u64),
-    Revoked,
 }
 
 #[derive(Clone, Copy)]
@@ -161,14 +152,6 @@ impl Cloud {
             .get(route)
             .cloned()
             .unwrap_or_default()
-    }
-
-    fn codex(&self, generation: u64) {
-        self.0.lock().unwrap().codex = Some(Codex::Authorized(generation));
-    }
-
-    fn revoke_codex(&self) {
-        self.0.lock().unwrap().codex = Some(Codex::Revoked);
     }
 
     fn declare_bedrock(&self) {
@@ -238,50 +221,8 @@ impl Cloud {
             .or_default()
             .push(body.clone());
         Some(match route {
-            LOGIN => match state
-                .codex_login_answers
-                .get(body["assignmentId"].as_str().unwrap())
-            {
-                Some(Ok(id)) => {
-                    ok(&json!({"schemaVersion": 1, "credentialId": id, "generation": 1}))
-                }
-                Some(Err(reason)) => credential_refusal(reason),
-                None => match state.codex {
-                    Some(Codex::Authorized(generation)) => ok(&json!({
-                        "schemaVersion": 1, "credentialId": AGENT_LOGIN_ID, "generation": generation
-                    })),
-                    _ => credential_refusal("not_connected"),
-                },
-            },
-            STATUS => {
-                let credentials: Vec<_> = state.codex.iter()
-                    .map(|codex| match *codex {
-                        Codex::Authorized(generation) => authorized("codex", AGENT_LOGIN_ID, generation),
-                        Codex::Revoked => json!({"provider": "codex", "credentialId": AGENT_LOGIN_ID, "state": "revoked"}),
-                    })
-                    .chain(state.extra_codex.iter().map(|(&id, &generation)| authorized("codex", id, generation)))
-                    .collect();
-                ok(&json!({"schemaVersion": 2, "credentials": credentials}))
-            }
-            DELIVERY => {
-                let provider = body["provider"].as_str().unwrap();
-                let id = body["credentialId"].as_str().unwrap();
-                let generation = match (provider, id, &state.codex) {
-                    ("codex", AGENT_LOGIN_ID, Some(Codex::Authorized(generation))) => *generation,
-                    ("codex", id, _) => state.extra_codex[id],
-                    _ => panic!("unexpected native delivery: {body}"),
-                };
-                let material = codex_material(generation);
-                assert_eq!(body["generation"], generation);
-                ok(&json!({
-                    "schemaVersion": 1,
-                    "provider": provider,
-                    "credentialId": id,
-                    "generation": generation,
-                    "recordSchemaVersion": 1,
-                    "material": STANDARD.encode(material),
-                }))
-            }
+            STATUS | DELIVERY => return None,
+            LOGIN => credential_refusal("not_connected"),
             OAUTH_PROVIDERS => ok(&json!({"schemaVersion": 1, "providers": state.oauth_providers})),
             SECRET => {
                 assert_eq!(body["schemaVersion"], 1, "{body}");
@@ -405,10 +346,13 @@ fn run_actor_answer(state: &CloudState, request: &Value) -> Option<RunnerHttpRep
 }
 
 fn step_sign_in_answer(state: &CloudState, request: &Value) -> RunnerHttpReply {
-    let mut expected: Value = serde_json::from_str(include_str!(
-        "../fixtures/runner-credential-sign-in/v1/request.json"
-    ))
-    .unwrap();
+    let fixture = match request["provider"].as_str() {
+        Some("codex") => {
+            include_str!("../fixtures/runner-credential-sign-in/v1/request-codex.json")
+        }
+        _ => include_str!("../fixtures/runner-credential-sign-in/v1/request.json"),
+    };
+    let mut expected: Value = serde_json::from_str(fixture).unwrap();
     expected["bootId"] = request["bootId"].clone();
     expected["assignmentId"] = request["assignmentId"].clone();
     assert_eq!(request, &expected);
@@ -498,10 +442,6 @@ fn grant() -> GithubReply {
         generation: 1,
         refresh_after_seconds: 600,
     }
-}
-
-fn codex_material(generation: u64) -> String {
-    json!({"auth_mode": "chatgpt", "tokens": {"access_token": format!("tree-codex-token-{generation}")}}).to_string()
 }
 
 fn credential_refusal(reason: &str) -> RunnerHttpReply {
@@ -721,61 +661,8 @@ async fn assert_synced(session: &AssignmentSession) -> Value {
     answer
 }
 
-fn auth_path(session: &AssignmentSession) -> PathBuf {
-    session
-        .state_directory()
-        .join(".runner-agent-login/codex-logins")
-        .join(AGENT_LOGIN_ID)
-        .join("auth.json")
-}
-
 fn make_gate(path: &Path) {
     nix::unistd::mkfifo(path, nix::sys::stat::Mode::S_IRWXU).unwrap();
-}
-
-#[tokio::test]
-async fn sync_is_busy_while_a_resumed_step_holds_the_login_it_would_replace() {
-    let witnesses = Witnesses::new();
-    let gate = witnesses.path("gate");
-    make_gate(&gate);
-    let records = approval_tree(&["CODEX_HOME"], true).await;
-    let offer = records.offer_without_source(ROOT);
-    let cloud = Cloud::default();
-    let mut session = connect(&records, &cloud, &witnesses, None, &[]).await;
-    session.start(&offer).await;
-    let wait = wait_for_approval(&mut session, &offer).await;
-
-    cloud.codex(1);
-    assert_synced(&session).await;
-    assert_eq!(
-        fs::read_to_string(auth_path(&session)).unwrap(),
-        codex_material(1)
-    );
-
-    approve(&mut session, &offer, &wait, 10).await;
-    // The shell, rather than a polled progress observation, witnesses the resumed command.
-    let pid_path = witnesses.path("pid");
-    let pid = tokio::task::spawn_blocking(move || wait_for_step_pid(&pid_path))
-        .await
-        .unwrap();
-    // The resumed step was given generation 1, which Cloud now replaces.
-    cloud.codex(2);
-    let before_sync = test_kill_process(pid);
-    let busy = sync(&session).await;
-    let after_sync = test_kill_process(pid);
-    let held = fs::read_to_string(auth_path(&session)).unwrap();
-    release_step_gate(&gate);
-
-    assert!(before_sync.is_ok(), "{before_sync:?}");
-    assert!(after_sync.is_ok(), "{after_sync:?}");
-    assert_eq!(busy.status.code(), Some(4), "{busy:?}");
-    assert!(busy.stdout.is_empty(), "{busy:?}");
-    assert!(
-        String::from_utf8_lossy(&busy.stderr).contains("runner_busy"),
-        "{busy:?}"
-    );
-    assert_eq!(held, codex_material(1));
-    finish_approval(&mut session, &offer).await;
 }
 
 async fn finish_approval(session: &mut AssignmentSession, offer: &Value) -> Value {
@@ -1316,57 +1203,118 @@ const CLAUDE_VARIABLES: &[&str] = &[
     "ANTHROPIC_FOUNDRY_API_KEY",
 ];
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn runner_step_view_hides_another_actors_codex_home() {
-    const BEN: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abd";
+async fn codex_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
+    // SC-SIGNIN-16
+    let sign_ins = SignInCloud::session("codex", "device_code");
     let cloud = Cloud::default();
-    {
-        let mut state = cloud.0.lock().unwrap();
-        state.codex = Some(Codex::Authorized(1));
-        state.extra_codex.insert(BEN, 1);
-    }
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
+
+    cloud.coding_agent_key("openai", "org", ORG_AGENT_KEY, 2);
     let witnesses = Witnesses::new();
-    let mut workflow = observer(
-        "TREE_CREDENTIAL_BEFORE",
-        &["TREE_CREDENTIAL_AFTER", "CODEX_HOME"],
-        false,
-    );
-    workflow["name"] = "observeCodexIsolation".into();
-    workflow["requires"] = json!({"integrations": {"codex": {"as": "member"}}});
+    let program = CodexDeviceProgram::new(DeviceOutcome::SignedIn);
+    fs::copy(
+        program.path_directory().join("codex"),
+        witnesses.path("codex"),
+    )
+    .unwrap();
+
+    let mut workflow = observer("TREE_CREDENTIAL_BEFORE", &["CODEX_HOME"], false);
+    workflow["name"] = "observeCodexSignIn".into();
+    workflow["requires"] = json!({"integrations": {"codex": {"as": "any"}}});
     workflow["steps"]["observe"]["command"]["argv"][2] = json!(
-        r#"
-        set -eu
-        IFS= read -r ada < "$TREE_CREDENTIAL_AFTER"
-        test -f "$CODEX_HOME/auth.json"
-        test ! -e "$ada/auth.json"
-        printf '%s' "$CODEX_HOME" > "$TREE_CREDENTIAL_BEFORE"
-    "#
+        r#"env > "$TREE_CREDENTIAL_BEFORE"
+           cat "$CODEX_HOME/auth.json" > "$TREE_CREDENTIAL_AFTER""#
     );
-    let recorded = records(&[(ROOT, workflow)]).await;
+    workflow["environmentPassthrough"]
+        .as_array_mut()
+        .unwrap()
+        .push("TREE_CREDENTIAL_AFTER".into());
+    let any = records(&[(ROOT, workflow.clone())]).await;
+    workflow["requires"]["integrations"]["codex"]["as"] = "member".into();
+    let member = records(&[(ROOT, workflow)]).await;
     let mode = Some("cloud");
-    let mut session = connect(&recorded, &cloud, &witnesses, mode, &[]).await;
-    let root = session
-        .state_directory()
-        .join(".runner-agent-login/codex-logins");
-    let ada = root.join(AGENT_LOGIN_ID);
-    let ben = root.join(BEN);
-    fs::write(witnesses.path("after"), format!("{}\n", ada.display())).unwrap();
-    let offer = offer_in_mode(recorded.numbered_offer_without_source(ROOT, 100), mode);
-    cloud.0.lock().unwrap().codex_login_answers.insert(
-        offer["payload"]["assignmentId"]
-            .as_str()
-            .unwrap()
-            .to_owned(),
-        Ok(BEN),
-    );
-    session.start_numbered(&offer, 101).await;
-    session.finish_tree(&offer, "succeeded").await;
-    assert!(ada.join("auth.json").is_file());
+    let routes = sign_in_tree_routes(&any, [&member]);
+    let mut session = connect_with_routes(routes, &cloud, &witnesses, mode, &[]).await;
+    complete_codex_sign_in(&session, &sign_ins, &program).await;
+    let sign_in = codex_sign_in_directory(&session);
+    assert!(sign_in.join("auth.json").is_file());
+
+    let ada = offer_in_mode(any.numbered_offer_without_source(ROOT, 100), mode);
+    cloud.step_sign_in(&ada, StepSignIn::Ada(GENERATION));
+    session.start_numbered(&ada, 101).await;
+    session.finish_tree(&ada, "succeeded").await;
     assert_eq!(
-        fs::read_to_string(witnesses.path("before")).unwrap(),
-        ben.to_str().unwrap()
+        environment(&witnesses.path("before"))["CODEX_HOME"],
+        sign_in.to_str().unwrap()
     );
+
+    let bob = offer_in_mode(any.numbered_offer_without_source(ROOT, 200), mode);
+    session.start_numbered(&bob, 201).await;
+    session.finish_tree(&bob, "succeeded").await;
+    let bob_environment = fs::read_to_string(witnesses.path("before")).unwrap();
+    assert!(!bob_environment.contains(sign_in.to_str().unwrap()));
+    let bob_auth: Value =
+        serde_json::from_slice(&fs::read(witnesses.path("after")).unwrap()).unwrap();
+    assert_eq!(
+        bob_auth,
+        json!({"OPENAI_API_KEY": coding_agent_key_material("openai", 2)})
+    );
+
+    let bob_member = offer_in_mode(member.numbered_offer_without_source(ROOT, 300), mode);
+    session.start_numbered(&bob_member, 301).await;
+    let wait = wait_for_wait(&mut session, &bob_member, "credential").await;
+    assert_eq!(
+        wait["credential"],
+        json!({"provider": "codex", "reason": "missing", "repairers": ["member"]})
+    );
+    session.cancel_forcibly(&bob_member, 310).await;
+
+    let no_member = offer_in_mode(member.numbered_offer_without_source(ROOT, 400), mode);
+    cloud.step_sign_in(&no_member, StepSignIn::NoMember);
+    session.start_numbered(&no_member, 401).await;
+    let terminal = session
+        .until("the assignment's failure or credential wait", |frame| {
+            frame["payload"]["assignmentId"] == no_member["payload"]["assignmentId"]
+                && (frame["type"] == "execution_finished"
+                    || (frame["type"] == "tree_progress"
+                        && frame["payload"]["wait"]["kind"] == "credential"))
+        })
+        .await;
+    assert_eq!(terminal["type"], "execution_finished", "{terminal}");
+    assert_eq!(
+        terminal["payload"]["outcome"]["primaryIssue"]["detail"]["code"],
+        "credential_unavailable"
+    );
+    assert_eq!(
+        terminal["payload"]["diagnostic"],
+        json!({"credentialProvider": "codex", "credentialCause": "no_member"})
+    );
+    assert!(cloud.requests(LOGIN).is_empty());
+}
+
+async fn complete_codex_sign_in(
+    session: &AssignmentSession,
+    cloud: &SignInCloud,
+    program: &CodexDeviceProgram,
+) {
+    assert_synced(session).await;
+    program.approve();
+    let cloud = cloud.clone();
+    tokio::task::spawn_blocking(move || {
+        cloud.wait_for_matching("signIns", |report| {
+            report["state"] == "signed_in" && report["generation"] == GENERATION
+        });
+    })
+    .await
+    .unwrap();
+}
+
+fn codex_sign_in_directory(session: &AssignmentSession) -> PathBuf {
+    session
+        .state_directory()
+        .join(".runner-agent-login/sign-ins")
+        .join(SIGN_IN_ID)
 }
 
 #[cfg(target_os = "linux")]
@@ -2616,99 +2564,6 @@ async fn an_unanswered_step_keeps_its_held_token() {
     }
 }
 
-#[tokio::test]
-async fn codex_steps_resolve_the_members_login_or_the_service_home_without_redelivery() {
-    let mut root = approval_root(&[], true);
-    root["requires"]["integrations"] = json!({"codex": {}});
-    let any = observer("TREE_CREDENTIAL_BEFORE", &[], false);
-    let mut org = observer("TREE_CREDENTIAL_AFTER", &[], true);
-    org["requires"]["integrations"] = json!({"codex": {"as": "org"}});
-    let records = records(&[(ROOT, root), (BEFORE, any), (AFTER, org)]).await;
-
-    for mode in [None, Some("cloud")] {
-        let cloud = Cloud::default();
-        let witnesses = Witnesses::new();
-        let gate = witnesses.path("gate");
-        make_gate(&gate);
-        let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
-        let mut session = connect(
-            &records,
-            &cloud,
-            &witnesses,
-            mode,
-            &[("CODEX_HOME", "/host/codex")],
-        )
-        .await;
-        session
-            .offer_and_prepare(&offer, time::Duration::minutes(15))
-            .await;
-        session.expect(&offer, "assignment_accepted").await;
-        cloud.codex(1);
-        assert_synced(&session).await;
-        let auth = auth_path(&session);
-        let runner_home = auth.parent().unwrap();
-        let status_requests = cloud.requests(STATUS);
-        let deliveries = cloud.requests(DELIVERY);
-        assert_eq!(deliveries.len(), 1);
-
-        session.authorize_start(&offer, 2).await;
-        let wait = wait_for_approval(&mut session, &offer).await;
-        approve(&mut session, &offer, &wait, 10).await;
-        assert_eq!(
-            environment(&witnesses.path("before"))["CODEX_HOME"],
-            runner_home.to_str().unwrap()
-        );
-        if mode == Some("cloud") {
-            // Cloud mode strips the service's home and the organization holds no key, so
-            // the step that requires the organization's side waits before it starts.
-            let waiting = wait_for_wait(&mut session, &offer, "credential").await;
-            assert_eq!(
-                waiting["credential"],
-                json!({"provider": "codex", "reason": "missing", "repairers": ["org"]}),
-                "{waiting}"
-            );
-            assert!(!witnesses.path("after").exists());
-            assert_eq!(fs::read_to_string(auth).unwrap(), codex_material(1));
-            assert_eq!(cloud.requests(DELIVERY), deliveries);
-            continue;
-        }
-        wait_for_credential_step(&witnesses).await;
-        let after = environment(&witnesses.path("after"));
-        assert_eq!(after["CODEX_HOME"], "/host/codex");
-        assert_eq!(fs::read_to_string(auth).unwrap(), codex_material(1));
-        assert_eq!(cloud.requests(STATUS), status_requests);
-        assert_eq!(cloud.requests(DELIVERY), deliveries);
-        // Only the org side asks for the organization's key; the sign-in serves `any`.
-        assert!(cloud.requests(ACCESS_TOKEN).is_empty());
-        let tokens = cloud.requests(SECRET);
-        assert!(!tokens.is_empty());
-        for token in &tokens {
-            assert_eq!(
-                (&token["provider"], &token["side"]),
-                (&json!("openai"), &json!("org")),
-                "{token}"
-            );
-        }
-
-        let report = wait_for_picks(&cloud, &offer, 2).await;
-        assert_eq!(
-            report["picks"],
-            json!([
-                {
-                    "workflowPath": AFTER, "kind": "integration", "integration": "codex", "replacedIntegration": null, "requirement": "org",
-                    "ordinal": 0, "step": null, "source": "host", "reason": null,
-                },
-                {
-                    "workflowPath": BEFORE, "kind": "integration", "integration": "codex", "replacedIntegration": null, "requirement": "any",
-                    "ordinal": 0, "step": null, "source": "credential", "credentialId": AGENT_LOGIN_ID, "reason": null,
-                }
-            ])
-        );
-        release_step_gate(&gate);
-        finish_approval(&mut session, &offer).await;
-    }
-}
-
 fn installation(generation: u64, refresh_after_seconds: u64) -> GithubReply {
     GithubReply::Issued {
         issuer: INSTALLATION_ID,
@@ -3061,60 +2916,10 @@ async fn an_unanswered_required_token_holds_the_cloud_step_until_cloud_answers()
 }
 
 #[tokio::test]
-async fn resumed_steps_receive_the_login_replaced_by_sync_and_wait_once_it_is_removed() {
-    let records = approval_tree(&["CODEX_HOME"], false).await;
-    for replacement in [Some(2), None] {
-        let cloud = Cloud::default();
-        cloud.codex(1);
-        let witnesses = Witnesses::new();
-        let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
-        let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
-        session.start(&offer).await;
-        let wait = wait_for_approval(&mut session, &offer).await;
-
-        let auth = auth_path(&session);
-        let kept_home = auth.parent().unwrap().to_str().unwrap();
-        assert_eq!(
-            environment(&witnesses.path("before"))["CODEX_HOME"],
-            kept_home
-        );
-        assert_eq!(fs::read_to_string(&auth).unwrap(), codex_material(1));
-
-        if let Some(generation) = replacement {
-            cloud.codex(generation);
-        } else {
-            cloud.revoke_codex();
-        }
-        let answer = assert_synced(&session).await;
-        if let Some(generation) = replacement {
-            assert_eq!(
-                fs::read_to_string(&auth).as_deref().ok(),
-                Some(codex_material(generation).as_str()),
-                "{answer}"
-            );
-        } else {
-            assert!(!auth.exists());
-        }
-
-        approve(&mut session, &offer, &wait, 10).await;
-        if replacement.is_none() {
-            // With the login removed nothing meets the forwarded name in Cloud mode, so
-            // the resumed step waits before it starts.
-            let waiting = wait_for_wait(&mut session, &offer, "credential").await;
-            assert_eq!(waiting["credential"]["provider"], "codex", "{waiting}");
-            assert_eq!(waiting["credential"]["reason"], "missing", "{waiting}");
-            assert!(!witnesses.path("after").exists());
-            continue;
-        }
-        finish_approval(&mut session, &offer).await;
-        let after = environment(&witnesses.path("after"));
-        assert_eq!(after["CODEX_HOME"], kept_home);
-    }
-}
-
-#[tokio::test]
-async fn a_resumed_host_step_receives_no_login_installed_while_it_waited() {
+async fn a_resumed_host_step_receives_no_held_sign_in() {
+    let sign_ins = SignInCloud::session("codex", "device_code");
     let cloud = Cloud::default();
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
     let records = approval_tree(&["CODEX_HOME"], false).await;
     let witnesses = Witnesses::new();
     let offer = offer_in_mode(records.offer_without_source(ROOT), Some("host"));
@@ -3122,17 +2927,25 @@ async fn a_resumed_host_step_receives_no_login_installed_while_it_waited() {
         records.numbered_offer_without_source(ROOT, 100),
         Some("cloud"),
     );
+    let program = CodexDeviceProgram::new(DeviceOutcome::SignedIn);
+    fs::copy(
+        program.path_directory().join("codex"),
+        witnesses.path("codex"),
+    )
+    .unwrap();
     let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    complete_codex_sign_in(&session, &sign_ins, &program).await;
     session.start(&offer).await;
     let wait = wait_for_approval(&mut session, &offer).await;
     assert!(!environment(&witnesses.path("before")).contains_key("CODEX_HOME"));
 
-    cloud.codex(1);
+    cloud.step_sign_in(&cloud_offer, StepSignIn::Ada(GENERATION));
     session.start_numbered(&cloud_offer, 101).await;
     let cloud_wait = wait_for_approval(&mut session, &cloud_offer).await;
+    let home = codex_sign_in_directory(&session);
     assert_eq!(
-        fs::read_to_string(auth_path(&session)).unwrap(),
-        codex_material(1)
+        environment(&witnesses.path("before"))["CODEX_HOME"],
+        home.to_str().unwrap()
     );
 
     approve(&mut session, &offer, &wait, 10).await;
@@ -3141,6 +2954,10 @@ async fn a_resumed_host_step_receives_no_login_installed_while_it_waited() {
 
     approve(&mut session, &cloud_offer, &cloud_wait, 105).await;
     finish_approval(&mut session, &cloud_offer).await;
+    assert_eq!(
+        environment(&witnesses.path("after"))["CODEX_HOME"],
+        home.to_str().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -3199,11 +3016,11 @@ async fn a_resumed_step_reads_the_refreshed_token_and_its_file() {
 }
 
 #[tokio::test]
-async fn a_second_offer_replaces_or_removes_the_login_beside_a_waiting_run() {
+async fn a_second_offer_leaves_the_waiting_runs_token_in_place() {
     let records = approval_tree(GITHUB_NAMES, false).await;
     for next_mode in [None, Some("host")] {
         let cloud = Cloud::with_github(grant());
-        cloud.codex(1);
+
         let witnesses = Witnesses::new();
         let first = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
         let second = offer_in_mode(records.numbered_offer_without_source(ROOT, 100), next_mode);
@@ -3211,17 +3028,11 @@ async fn a_second_offer_replaces_or_removes_the_login_beside_a_waiting_run() {
         session.start(&first).await;
         let first_wait = wait_for_approval(&mut session, &first).await;
         let first_token = environment(&witnesses.path("before"))["GH_TOKEN_FILE"].clone();
-        let auth = auth_path(&session);
-        assert_eq!(fs::read_to_string(&auth).unwrap(), codex_material(1));
 
-        cloud.codex(2);
         session.start_numbered(&second, 101).await;
         let second_wait = wait_for_approval(&mut session, &second).await;
         if next_mode == Some("host") {
-            assert!(!auth.exists());
             assert!(!environment(&witnesses.path("before")).contains_key("GH_TOKEN_FILE"));
-        } else {
-            assert_eq!(fs::read_to_string(&auth).unwrap(), codex_material(2));
         }
         assert_eq!(fs::read_to_string(&first_token).unwrap(), github_token(1));
 

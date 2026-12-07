@@ -105,7 +105,10 @@ fn serving_ephemerally_preserves_the_hosts_enrolled_identity() {
     fs::create_dir(&codex).unwrap();
     let auth = codex.join("auth.json");
     write_private_json(&auth, &serde_json::json!({"host": "credential-fixture"}));
-    record_codex_readiness(directory, "delivered");
+    record_runner_readiness(
+        directory,
+        &[serde_json::json!({"provider": "github", "state": "revoked"})],
+    );
     let readiness = directory.join(".runner-agent-logins.json");
     let login_files = [&auth, &readiness];
     let login_bytes = login_files.map(|path| fs::read(path).unwrap());

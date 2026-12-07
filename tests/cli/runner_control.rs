@@ -32,7 +32,7 @@ const SYNC_REQUEST: &[u8] =
     include_bytes!("../fixtures/runner-control/v1/valid/sync-credentials-request.json");
 const RELOAD_REQUEST: &[u8] =
     include_bytes!("../fixtures/runner-control/v1/valid/reload-credential-request.json");
-const CREDENTIAL_STATUS: &[u8] = b"/v1/runner/credentials/status";
+const SIGN_INS: &[u8] = b"/v1/runner/credentials/sign-ins";
 
 fn read_document(path: &str) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
@@ -144,13 +144,16 @@ fn serves_the_invalid_request_corpus_and_rejects_the_retired_sync_operation() {
     );
 }
 
-fn fake_credentials_status() -> Vec<u8> {
-    source_response("200 OK", json!({"schemaVersion": 2, "credentials": []}))
+fn empty_sign_ins() -> Vec<u8> {
+    source_response(
+        "200 OK",
+        json!({"schemaVersion": 1, "signIns": [], "sessions": []}),
+    )
 }
 
 fn valid_request_routes(request: &[u8]) -> RunnerHttpReply {
     match request.split(|byte| *byte == b' ').nth(1).unwrap() {
-        CREDENTIAL_STATUS => fake_credentials_status(),
+        SIGN_INS => empty_sign_ins(),
         b"/v1/runner/registration/drain" => source_response("204 No Content", Value::Null),
         _ => source_response("404 Not Found", Value::Null),
     }
@@ -298,7 +301,7 @@ fn idle_status_before_welcome_is_bounded_and_keeps_enrolled_state_private() {
     assert!(
         !requests
             .iter()
-            .any(|request| request.split(' ').nth(1).map(str::as_bytes) == Some(CREDENTIAL_STATUS)),
+            .any(|request| request.split(' ').nth(1).map(str::as_bytes) == Some(SIGN_INS)),
         "{requests:?}"
     );
 }
@@ -450,14 +453,14 @@ fn assert_sync_refused(config: &str, error: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_a_working_single_workflow_syncs_beside_its_step_and_shows_stopping_after_sigterm() {
     let fixture = AssignmentFixture::new(true, Source::Available);
-    let status_requests = Arc::new(AtomicUsize::new(0));
-    let requests = Arc::clone(&status_requests);
+    let sign_in_requests = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&sign_in_requests);
     let mut session = fixture
         .connect_answering(
             move |route, _| {
-                if route == CREDENTIAL_STATUS {
+                if route == SIGN_INS {
                     requests.fetch_add(1, Ordering::SeqCst);
-                    Some(RunnerHttpReply::Immediate(fake_credentials_status()))
+                    Some(RunnerHttpReply::Immediate(empty_sign_ins()))
                 } else {
                     None
                 }
@@ -473,7 +476,7 @@ async fn reads_a_working_single_workflow_syncs_beside_its_step_and_shows_stoppin
             status
                 .as_ref()
                 .is_ok_and(|status| status["status"]["credentials"].is_object())
-                && status_requests.load(Ordering::SeqCst) != 0
+                && sign_in_requests.load(Ordering::SeqCst) != 0
         },
     )
     .unwrap();
@@ -497,7 +500,7 @@ async fn reads_a_working_single_workflow_syncs_beside_its_step_and_shows_stoppin
     assert_eq!(detail["run"]["state"], "running");
 
     // The working step was given no login, so a sync asks Cloud again beside it.
-    let before = status_requests.load(Ordering::SeqCst);
+    let before = sign_in_requests.load(Ordering::SeqCst);
     let synced = run(&[
         "runner",
         "sync",
@@ -508,7 +511,7 @@ async fn reads_a_working_single_workflow_syncs_beside_its_step_and_shows_stoppin
     assert_eq!(synced.status.code(), Some(0), "{synced:?}");
     let answer: Value = serde_json::from_slice(&synced.stdout).unwrap();
     assert_eq!(answer["outcome"], "synced", "{answer}");
-    assert!(status_requests.load(Ordering::SeqCst) > before);
+    assert!(sign_in_requests.load(Ordering::SeqCst) > before);
 
     session.flush_observations().await;
     session.signal_stop();

@@ -1,19 +1,8 @@
-//! Running a provider's own program for a sign-in or a consent: finding it on `PATH` only and
-//! waiting for it while a signal that would stop `useful` is passed to it instead.
+//! Finding a provider program on the executable search path.
 
 use std::ffi::OsStr;
-use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::ExitStatus;
-
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
-use tokio::signal::unix::{SignalKind, signal};
-
-use crate::exit_code::ExitCode;
-
 /// Resolves `program` on `path` only: the first executable regular file of that name in an
 /// absolute `PATH` directory.
 pub(super) fn find(path: Option<&OsStr>, program: &str) -> Option<PathBuf> {
@@ -25,101 +14,6 @@ pub(super) fn find(path: Option<&OsStr>, program: &str) -> Option<PathBuf> {
                 metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
             })
         })
-}
-
-/// How a program `useful` waited for ended.
-pub(super) enum End {
-    Success,
-    Exited(ExitStatus),
-    /// A signal that would have stopped `useful` arrived and was passed to the program; the first
-    /// one says how.
-    Interrupted(Stop),
-}
-
-/// A signal that asked for a sign-in to stop, which stops several sign-ins with its
-/// status: an interrupt, or a request to terminate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::cli) enum Stop {
-    Interrupt,
-    Terminate,
-}
-
-impl Stop {
-    /// The stop a signal `useful` passed to the program asked for: SIGINT interrupts, and SIGTERM,
-    /// SIGHUP and SIGQUIT terminate.
-    const fn passed(signal: Signal) -> Self {
-        match signal {
-            Signal::SIGINT => Self::Interrupt,
-            _ => Self::Terminate,
-        }
-    }
-
-    /// The stop a program's status shows when SIGINT, SIGTERM or SIGHUP ended it, as a
-    /// member's interrupt on a terminal the program alone owns does; SIGHUP terminates.
-    pub(super) fn ended(status: ExitStatus) -> Option<Self> {
-        match Signal::try_from(status.signal()?).ok()? {
-            Signal::SIGINT => Some(Self::Interrupt),
-            Signal::SIGTERM | Signal::SIGHUP => Some(Self::Terminate),
-            _ => None,
-        }
-    }
-
-    pub(super) const fn exit_code(self) -> ExitCode {
-        match self {
-            Self::Interrupt => ExitCode::Interrupted,
-            Self::Terminate => ExitCode::Terminated,
-        }
-    }
-}
-
-/// The four signals that would stop `useful`, observed from before the program starts until it
-/// ends. Observing needs the Tokio runtime the wait runs on.
-pub(super) struct Signals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
-    quit: tokio::signal::unix::Signal,
-}
-
-impl Signals {
-    pub(super) fn observe() -> io::Result<Self> {
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-            hangup: signal(SignalKind::hangup())?,
-            quit: signal(SignalKind::quit())?,
-        })
-    }
-
-    /// Waits for `child` to end, passing it each observed signal instead of letting the signal
-    /// stop `useful`, so that what `useful` made for the program is still removed. Once a signal has
-    /// been passed, the end is [`End::Interrupted`] whatever the program's status.
-    pub(super) async fn wait(mut self, child: &mut tokio::process::Child) -> io::Result<End> {
-        let mut interrupted = None;
-        loop {
-            let forward = tokio::select! {
-                status = child.wait() => {
-                    let status = status?;
-                    return Ok(if let Some(stop) = interrupted {
-                        End::Interrupted(stop)
-                    } else if status.success() {
-                        End::Success
-                    } else {
-                        End::Exited(status)
-                    });
-                }
-                _ = self.interrupt.recv() => Signal::SIGINT,
-                _ = self.terminate.recv() => Signal::SIGTERM,
-                _ = self.hangup.recv() => Signal::SIGHUP,
-                _ = self.quit.recv() => Signal::SIGQUIT,
-            };
-            interrupted.get_or_insert(Stop::passed(forward));
-            if let Some(id) = child.id().and_then(|id| i32::try_from(id).ok()) {
-                // The child may already have exited; its status follows.
-                let _ = kill(Pid::from_raw(id), forward);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

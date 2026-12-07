@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -7,6 +9,7 @@ use ring::{aead, agreement, hkdf, rand};
 use serde_json::{Value, json};
 
 use super::claude_code_installation::{COMPLETE_HELP, ClaudeCodeFixture};
+use super::codex_installation::CodexFixture;
 use super::gateway::RunnerHttpReply;
 use super::pi_installation::quote;
 use super::runner_agent_login::private_json_answer;
@@ -20,6 +23,8 @@ pub(super) const CODE: &str = "provider-fixture-code-kept-out-of-cloud";
 pub(super) const MALFORMED_CODE: &str = "provider-fixture-malformed-code";
 pub(super) const GENERATION: u64 = 3;
 pub(super) const LOGIN_EXPIRES_AT: &str = "2099-11-01T05:20:00Z";
+pub(super) const DEVICE_ADDRESS: &str = "https://auth.openai.com/codex/device";
+pub(super) const DEVICE_CODE: &str = "ABCD-E5FG";
 
 pub(super) struct SignInProgram {
     fixture: ClaudeCodeFixture,
@@ -134,14 +139,220 @@ esac
     }
 }
 
+pub(super) enum DeviceOutcome {
+    SignedIn,
+    NoPrompt,
+    SignedOut,
+    Refused,
+}
+
+pub(super) struct CodexDeviceProgram {
+    _installation: CodexFixture,
+    directory: tempfile::TempDir,
+}
+
+impl CodexDeviceProgram {
+    pub(super) fn new(outcome: DeviceOutcome) -> Self {
+        let installation =
+            CodexFixture::with_execution_and_capability_hook("0.173.0", "exit 97", None);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (before_prompt, after_approval) = match outcome {
+            DeviceOutcome::SignedIn => (":", r#"printf '{}\n' > "$CODEX_HOME/auth.json""#),
+            DeviceOutcome::NoPrompt => ("exit 1", ":"),
+            DeviceOutcome::SignedOut => (":", "exit 0"),
+            DeviceOutcome::Refused => (":", "exit 1"),
+        };
+        // Wrap the installation fixture's probes with the sign-in commands.
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+    'login --device-auth')
+        {before_prompt}
+        staging=$(CDPATH= cd -P -- "$CODEX_HOME" && pwd -P) || exit 1
+        test -f "$CODEX_HOME/config.toml" || exit 1
+        printf '%s\n' "$staging" "${{OPENAI_API_KEY+set}}" "$CODEX_HOME" > {environment}
+        printf '\nWelcome to Codex [v\033[90m0.173.0\033[0m]\n'
+        printf "\033[90mOpenAI's command-line coding agent\033[0m\n"
+        printf '\nFollow these steps to sign in with ChatGPT using device code authorization:\n'
+        printf '\n1. Open this link in your browser and sign in to your account\n   \033[94m%s\033[0m\n' {address}
+        printf '\n2. Enter this one-time code \033[90m(expires in 15 minutes)\033[0m\n   \033[94m%s\033[0m\n' {code}
+        printf '\n\033[90mContinue only if you started this login in Codex. If a website or another person gave you this code, cancel.\033[0m\n\n'
+        while [ ! -f {approved} ]; do
+            PATH={system_path} sleep 0.02
+        done
+        {after_approval}
+        ;;
+    'login status') test -f "$CODEX_HOME/auth.json" ;;
+    *) exec {codex} "$@" ;;
+esac
+"#,
+            environment = quote(path.join("environment").to_str().unwrap()),
+            approved = quote(path.join("approved").to_str().unwrap()),
+            address = quote(DEVICE_ADDRESS),
+            code = quote(DEVICE_CODE),
+            system_path = quote(&std::env::var("PATH").unwrap_or_default()),
+            codex = quote(
+                installation
+                    .path_directory()
+                    .join("codex")
+                    .to_str()
+                    .unwrap()
+            ),
+        );
+        let executable = path.join("codex");
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            _installation: installation,
+            directory,
+        }
+    }
+
+    pub(super) fn path_directory(&self) -> &Path {
+        self.directory.path()
+    }
+
+    pub(super) fn environment(&self) -> (PathBuf, String, String) {
+        let environment = fs::read_to_string(self.directory.path().join("environment")).unwrap();
+        let mut lines = environment.lines();
+        (
+            lines.next().unwrap().into(),
+            lines.next().unwrap().to_owned(),
+            lines.next().unwrap().to_owned(),
+        )
+    }
+
+    pub(super) fn approve(&self) {
+        fs::write(self.directory.path().join("approved"), b"").unwrap();
+    }
+}
+
+pub(super) struct CodexBrowserProgram {
+    _device: CodexDeviceProgram,
+    directory: tempfile::TempDir,
+}
+
+impl CodexBrowserProgram {
+    pub(super) fn new() -> Self {
+        let device = CodexDeviceProgram::new(DeviceOutcome::SignedIn);
+        let directory = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$*" = 'login' ]; then
+    test -f "$CODEX_HOME/config.toml" || exit 1
+    PATH={system_path} exec python3 -c {server} {observations}
+fi
+exec {codex} "$@"
+"#,
+            system_path = quote(&std::env::var("PATH").unwrap()),
+            server = quote(BROWSER_SERVER),
+            observations = quote(directory.path().to_str().unwrap()),
+            codex = quote(device.path_directory().join("codex").to_str().unwrap()),
+        );
+        let executable = directory.path().join("codex");
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            _device: device,
+            directory,
+        }
+    }
+
+    pub(super) fn path_directory(&self) -> &Path {
+        self.directory.path()
+    }
+
+    pub(super) fn request(&self, id: &str) -> Option<String> {
+        self.request_record(&format!("request-{id}"))
+    }
+
+    pub(super) fn completion_request(&self, id: &str) -> Option<String> {
+        self.request_record(&format!("completion-request-{id}"))
+    }
+
+    fn request_record(&self, name: &str) -> Option<String> {
+        match fs::read_to_string(self.directory.path().join(name)) {
+            Ok(request) => Some(request),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    pub(super) fn approve_locally(&self, id: &str) {
+        fs::write(self.directory.path().join(format!("approved-{id}")), b"").unwrap();
+    }
+
+    pub(super) fn set_redirect(&self, id: &str, location: &str) {
+        fs::write(
+            self.directory.path().join(format!("redirect-{id}")),
+            location,
+        )
+        .unwrap();
+    }
+}
+
+const BROWSER_SERVER: &str = r#"
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit, parse_qs
+
+session_id = Path.cwd().name.removeprefix(".staging-")
+observations = Path(sys.argv[1])
+approved = observations / ("approved-" + session_id)
+auth = Path(os.environ["CODEX_HOME"], "auth.json")
+
+class Callback(BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urlsplit(self.path)
+        if parsed.path == "/success":
+            (observations / ("completion-request-" + session_id)).write_text(self.requestline)
+            if not parsed.query and auth.exists():
+                approved.touch()
+                self.send_response(200)
+            else:
+                self.send_response(400)
+            self.end_headers()
+            return
+        (observations / ("request-" + session_id)).write_text(self.requestline)
+        code = parse_qs(parsed.query).get("code", [None])[0]
+        if code == "refused":
+            self.send_response(400)
+        elif code == "approved-local":
+            auth.write_text("{}")
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/success?id_token=fixture-token")
+        else:
+            self.send_response(302)
+            redirect = observations / ("redirect-" + session_id)
+            self.send_header("Location", redirect.read_text() if redirect.exists() else "/never-follow")
+            if code == "approved":
+                approved.touch()
+        self.end_headers()
+
+with HTTPServer(("127.0.0.1", 0), Callback) as server:
+    server.timeout = 0.02
+    redirect = f"http://localhost:{server.server_port}/auth/callback"
+    query = urlencode(dict(redirect_uri=redirect, state="fixture-state"))
+    print(f"\033[94mhttps://auth.openai.com/oauth/authorize?{query}\033[0m",
+          file=sys.stderr, flush=True)
+    while not approved.exists():
+        server.handle_request()
+auth.write_text("{}")
+"#;
+
 #[derive(Clone)]
 pub(super) struct SignInCloud {
     inner: Arc<Mutex<CloudState>>,
 }
 
 struct CloudState {
-    session: Option<Value>,
+    sessions: BTreeMap<&'static str, Value>,
     session_id: &'static str,
+    provider: &'static str,
+    method: &'static str,
     generation: u64,
     held: Vec<Value>,
     requests: Vec<Value>,
@@ -156,10 +367,19 @@ pub(super) enum Outage {
 
 impl SignInCloud {
     pub(super) fn starting() -> Self {
+        Self::session("claude_code", "console")
+    }
+
+    pub(super) fn session(provider: &'static str, method: &'static str) -> Self {
         Self {
             inner: Arc::new(Mutex::new(CloudState {
-                session: Some(starting_session(SESSION_ID)),
+                sessions: BTreeMap::from([(
+                    SESSION_ID,
+                    starting_session(SESSION_ID, SIGN_IN_ID, provider, method),
+                )]),
                 session_id: SESSION_ID,
+                provider,
+                method,
                 generation: GENERATION,
                 held: Vec::new(),
                 requests: Vec::new(),
@@ -191,22 +411,35 @@ impl SignInCloud {
             });
         }
         for report in request["sessions"].as_array().unwrap() {
-            assert_eq!(report["id"], cloud.session_id);
+            let id = report["id"].as_str().unwrap();
             match report["state"].as_str().unwrap() {
-                "awaiting_code" => {
-                    if let Some(session) = &mut cloud.session
+                state @ ("awaiting_code" | "awaiting_approval") => {
+                    if let Some(session) = cloud.sessions.get_mut(id)
                         && session["state"] == "starting"
                     {
-                        session["state"] = json!("awaiting_code");
+                        session["state"] = json!(state);
                     }
                 }
                 "completed" => {
-                    cloud.session = None;
-                    cloud.held = vec![json!({
-                        "id": SIGN_IN_ID, "provider": "claude_code", "generation": cloud.generation,
-                    })];
+                    let session = cloud.sessions.remove(id).unwrap();
+                    assert!(
+                        matches!(
+                            session["state"].as_str(),
+                            Some("code_submitted" | "awaiting_approval")
+                        ) || (session["method"] == "browser"
+                            && session["state"] == "awaiting_code"),
+                        "completion reached Cloud before the prompt: {id}"
+                    );
+                    let sign_in_id = &session["signInId"];
+                    let generation = cloud.generation;
+                    cloud.held.retain(|entry| entry["id"] != *sign_in_id);
+                    cloud.held.push(json!({
+                        "id": sign_in_id, "provider": session["provider"], "generation": generation,
+                    }));
                 }
-                "failed" => cloud.session = None,
+                "failed" => {
+                    cloud.sessions.remove(id);
+                }
                 state => panic!("unexpected session report {state}"),
             }
         }
@@ -214,17 +447,21 @@ impl SignInCloud {
         let response = json!({
             "schemaVersion": 1,
             "signIns": cloud.held,
-            "sessions": cloud.session.iter().collect::<Vec<_>>(),
+            "sessions": cloud.sessions.values().collect::<Vec<_>>(),
         });
         Some(private_json_answer(&response).into())
     }
 
     pub(super) fn submit(&self, code: &str) {
         let session_id = self.inner.lock().unwrap().session_id;
+        self.submit_to(session_id, AUTHORIZATION_URL, code);
+    }
+
+    pub(super) fn submit_to(&self, session_id: &str, authorization_url: &str, code: &str) {
         let report = self.wait_for_matching("sessions", |report| {
             report["state"] == "awaiting_code" && report["id"] == session_id
         });
-        assert_eq!(report["authorizationUrl"], AUTHORIZATION_URL);
+        assert_eq!(report["authorizationUrl"], authorization_url);
         let key: [u8; 32] = STANDARD
             .decode(report["runnerPublicKey"].as_str().unwrap())
             .unwrap()
@@ -232,13 +469,23 @@ impl SignInCloud {
             .unwrap();
         let sealed = seal_code(&key, session_id, code.as_bytes());
         let mut cloud = self.inner.lock().unwrap();
-        let session = cloud.session.as_mut().unwrap();
+        let session = cloud.sessions.get_mut(session_id).unwrap();
         session["state"] = json!("code_submitted");
         session["sealedCode"] = json!(STANDARD.encode(sealed));
     }
 
     pub(super) fn drop_session(&self) {
-        self.inner.lock().unwrap().session = None;
+        let mut cloud = self.inner.lock().unwrap();
+        let session_id = cloud.session_id;
+        cloud.sessions.remove(session_id);
+    }
+
+    pub(super) fn add_codex_session(&self, id: &'static str, sign_in_id: &str, method: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(id, starting_session(id, sign_in_id, "codex", method));
     }
 
     pub(super) fn disconnect_sign_in(&self) {
@@ -253,7 +500,8 @@ impl SignInCloud {
         let mut cloud = self.inner.lock().unwrap();
         cloud.session_id = RENEWAL_ID;
         cloud.generation += 1;
-        cloud.session = Some(starting_session(RENEWAL_ID));
+        let session = starting_session(RENEWAL_ID, SIGN_IN_ID, cloud.provider, cloud.method);
+        cloud.sessions.insert(RENEWAL_ID, session);
     }
 
     pub(super) fn wait_for_report(&self, list: &str, state: &str) -> Value {
@@ -284,13 +532,13 @@ impl SignInCloud {
     }
 }
 
-fn starting_session(id: &str) -> Value {
+fn starting_session(id: &str, sign_in_id: &str, provider: &str, method: &str) -> Value {
     json!({
         "id": id,
-        "signInId": SIGN_IN_ID,
-        "provider": "claude_code",
-        "method": "console",
-        "sso": true,
+        "signInId": sign_in_id,
+        "provider": provider,
+        "method": method,
+        "sso": provider == "claude_code",
         "state": "starting",
     })
 }

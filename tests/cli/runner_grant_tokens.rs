@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -16,8 +15,7 @@ use super::assignment::{
     wire_time,
 };
 use super::gateway::RunnerHttpReply;
-use super::runner_agent_login::{AGENT_LOGIN_ID, clear_service_credentials};
-use super::runner_agent_login_setup::authorized;
+use super::runner_agent_login::clear_service_credentials;
 use super::runner_home::mode;
 use super::{monotonic_now, poll_until};
 
@@ -35,10 +33,7 @@ const OAUTH_PROVIDERS: &str = "/v1/runner/credentials/oauth-providers";
 const TOKEN_PROVIDERS: &str = "/v1/runner/credentials/token-providers";
 const CREDENTIAL_PROVIDERS: &str = "/v1/runner/credentials/providers";
 const CREDENTIAL_SOURCES: &str = "/v1/runner/credential-sources";
-const ASSIGNMENT_LOGIN: &str = "/v1/runner/credentials/login";
-const LOGIN_STATUS: &str = "/v1/runner/credentials/status";
 const SECRET: &str = "/v1/runner/credentials/secret";
-const LOGIN_DELIVERY: &str = "/v1/runner/credentials/delivery";
 const SOURCE: &str = "/v1/runner/source-credentials";
 
 #[derive(Clone, Debug)]
@@ -74,15 +69,6 @@ impl Requests {
             .filter(|request| request.route == route)
             .cloned()
             .collect()
-    }
-
-    fn login_request_count(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|request| matches!(request.route.as_str(), LOGIN_STATUS | LOGIN_DELIVERY))
-            .count()
     }
 
     async fn wait_for(&self, route: &'static str, count: usize) -> Vec<Request> {
@@ -358,16 +344,11 @@ async fn declared_integrations_offer_their_token_and_file_names() {
         })
         .cloned()
         .collect();
-    let observed: Vec<_> = CODEX_LOGIN_NAMES
+    let observed: Vec<_> = grants
         .iter()
-        .copied()
-        .chain(
-            grants
-                .iter()
-                .flat_map(|(_, names, _, _)| names.iter().copied()),
-        )
+        .flat_map(|(_, names, _, _)| names.iter().copied())
         .collect();
-    let mut read_files = String::from("cat \"$CODEX_HOME/auth.json\" > \"$1.codex\"\n");
+    let mut read_files = String::new();
     for (provider, names, _, _) in grants {
         let file_variable = names[1];
         writeln!(
@@ -378,18 +359,11 @@ async fn declared_integrations_offer_their_token_and_file_names() {
     }
 
     {
-        let integrations: Vec<_> = [("codex", "member")]
-            .into_iter()
-            .chain(
-                grants
-                    .iter()
-                    .map(|(provider, _, _, issuer)| (*provider, issued_side(issuer))),
-            )
+        let integrations: Vec<_> = grants
+            .iter()
+            .map(|(provider, _, _, issuer)| (*provider, issued_side(issuer)))
             .collect();
         let requests = Requests::default();
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let offered_login = Arc::new(Mutex::new(LoginOffer::Unsupported));
-        let cloud = offered_login.clone();
         let workflow = Workflow::with_script(
             &integrations,
             &[],
@@ -425,19 +399,14 @@ async fn declared_integrations_offer_their_token_and_file_names() {
                             600,
                         ))
                     }
-                    _ => native_logins(request, *cloud.lock().unwrap()),
+                    _ => None,
                 },
-                |runner| {
-                    runner.stderr(log.reopen().unwrap());
-                },
+                |_| {},
             )
             .await;
-        wait_for_startup_login_pass(log.path()).await;
-        *offered_login.lock().unwrap() = LoginOffer::Authorized(1);
         let offer = &workflow.fixture.offer;
         workflow.accept(&mut session).await;
 
-        let login = login_directory(&session);
         session.authorize_start(offer, 2).await;
         let ready = workflow.output.with_extension("ready");
         tokio::task::spawn_blocking(move || {
@@ -449,14 +418,7 @@ async fn declared_integrations_offer_their_token_and_file_names() {
         })
         .await
         .unwrap();
-        let mut expected = vec![
-            login
-                .join("codex-logins")
-                .join(AGENT_LOGIN_ID)
-                .to_str()
-                .unwrap()
-                .to_owned(),
-        ];
+        let mut expected = Vec::new();
         let directory = assignment_directory(&session, offer);
         let asked = requests.matching(ACCESS_TOKEN);
         for (provider, _, token, issuer) in grants {
@@ -484,10 +446,6 @@ async fn declared_integrations_offer_their_token_and_file_names() {
         assert_eq!(workflow.values(), expected);
         release_step_gate(&gate);
         session.finish(offer, "succeeded").await;
-        let auth: Value =
-            serde_json::from_slice(&fs::read(workflow.output.with_extension("codex")).unwrap())
-                .unwrap();
-        assert_eq!(auth, codex_material(1));
         for (provider, _, token, issuer) in grants {
             let copied = workflow.output.with_extension(provider);
             if integrations.contains(&(provider, issued_side(issuer))) {
@@ -638,14 +596,14 @@ async fn preparation_removes_unheld_tokens_and_refuses_other_providers_names() {
                     assert!(paths.iter().all(|path| !path.exists()), "{paths:?}");
                     None
                 }
-                _ => native_logins(request, LoginOffer::Unsupported),
+                _ => None,
             },
             |runner| {
                 runner.stderr(log.reopen().unwrap());
             },
         )
         .await;
-    wait_for_startup_login_pass(log.path()).await;
+    wait_for_startup_login_pass(&session).await;
     *leftovers.lock().unwrap() = Some(plant_unheld_tokens(&login_directory(&session)));
 
     workflow.run(&mut session).await;
@@ -688,7 +646,7 @@ async fn idle_startup_removes_unheld_tokens_and_ends_interrupted_entries_without
     let mut session = workflow
         .connect(
             &requests,
-            |request| native_logins(request, LoginOffer::Unsupported),
+            |_| None,
             |runner| {
                 let mut args = runner.get_args();
                 let config = args
@@ -713,7 +671,7 @@ async fn idle_startup_removes_unheld_tokens_and_ends_interrupted_entries_without
         )
         .await;
 
-    wait_for_startup_login_pass(log.path()).await;
+    wait_for_startup_login_pass(&session).await;
     for path in &abandoned {
         assert!(!path.exists(), "{}", path.display());
     }
@@ -1038,183 +996,19 @@ async fn a_refresh_failure_backs_off_and_removes_the_expired_file() {
     assert_eq!(workflow.values(), [GITHUB_TOKEN, file.to_str().unwrap()]);
 }
 
-const CODEX_LOGIN_NAMES: &[&str] = &["CODEX_HOME"];
-
-#[derive(Clone, Copy)]
-enum LoginOffer {
-    Unsupported,
-    Authorized(u64),
-    Revoked,
-}
-
-fn codex_material(generation: u64) -> Value {
-    json!({
-        "auth_mode": "chatgpt",
-        "tokens": {"access_token": format!("synthetic-workflow-codex-generation-{generation}")}
-    })
-}
-
-fn native_logins(request: Request, offer: LoginOffer) -> Option<RunnerHttpReply> {
-    match request.route.as_str() {
-        ASSIGNMENT_LOGIN => Some(match offer {
-            LoginOffer::Authorized(generation) => source_response(
-                "200 OK",
-                json!({"schemaVersion": 1, "credentialId": AGENT_LOGIN_ID, "generation": generation}),
-            ),
-            _ => source_response("409 Conflict", json!({"schemaVersion": 1, "reason": "not_connected"})),
-        }.into()),
-        LOGIN_STATUS => {
-            let credential = match offer {
-                LoginOffer::Unsupported => json!({
-                    "provider": "codex", "credentialId": AGENT_LOGIN_ID, "state": "unsupported_target"
-                }),
-                LoginOffer::Authorized(generation) => {
-                    authorized("codex", AGENT_LOGIN_ID, generation)
-                }
-                LoginOffer::Revoked => json!({
-                    "provider": "codex", "credentialId": AGENT_LOGIN_ID, "state": "revoked"
-                }),
-            };
-            Some(
-                source_response(
-                    "200 OK",
-                    json!({"schemaVersion": 2, "credentials": [credential]}),
-                )
-                .into(),
-            )
-        }
-        LOGIN_DELIVERY => {
-            let LoginOffer::Authorized(generation) = offer else {
-                panic!("delivery requested without authorization: {request:?}");
-            };
-            assert_eq!(request.body["provider"], "codex");
-            assert_eq!(request.body["generation"], generation);
-            let material = codex_material(generation).to_string();
-            Some(
-                source_response(
-                    "200 OK",
-                    json!({
-                        "schemaVersion": 1,
-                        "provider": "codex",
-                        "credentialId": AGENT_LOGIN_ID,
-                        "generation": generation,
-                        "recordSchemaVersion": 1,
-                        "material": base64::engine::general_purpose::STANDARD.encode(material),
-                    }),
-                )
-                .into(),
-            )
-        }
-        _ => None,
-    }
-}
-
 fn runner_events(log: &Path, name: &str) -> Vec<Value> {
     complete_records(&fs::read(log).unwrap())
         .filter(|record| record["event.name"] == name)
         .collect()
 }
 
-async fn wait_for_startup_login_pass(log: &Path) {
-    let log = log.to_owned();
+async fn wait_for_startup_login_pass(session: &AssignmentSession) {
+    let config = session.config_path().to_owned();
     tokio::task::spawn_blocking(move || {
-        poll_until(
-            "the startup login pass",
-            || runner_events(&log, "runner.agent_login_setup"),
-            |events| !events.is_empty(),
-        )
+        super::runner_agent_login_setup::wait_for_startup_setup(&config)
     })
     .await
     .unwrap();
-}
-
-fn distinct_offer(template: &Value, index: u64) -> Value {
-    let mut offer = template.clone();
-    offer["messageId"] = format!("cmsg_{index:026}").into();
-    for (member, prefix) in [
-        ("assignmentId", "asn"),
-        ("attemptId", "atm"),
-        ("effectId", "eff"),
-        ("runId", "run"),
-    ] {
-        offer["payload"][member] = format!("{prefix}_{index:026}").into();
-    }
-    offer
-}
-
-#[tokio::test]
-async fn each_step_requires_cloud_to_confirm_its_installed_login() {
-    let workflow = Workflow::with_script(
-        &[],
-        &[],
-        CODEX_LOGIN_NAMES,
-        Some(CODEX_LOGIN_NAMES),
-        CODEX_LOGIN_NAMES,
-        r#"if [ -n "${CODEX_HOME-}" ]; then cat "$CODEX_HOME/auth.json" > "$1.codex"; fi"#,
-    );
-    let requests = Requests::default();
-    let log = tempfile::NamedTempFile::new().unwrap();
-    // Startup records the available login without installing material or checking a harness.
-    let offered_login = Arc::new(Mutex::new(LoginOffer::Unsupported));
-    let cloud = offered_login.clone();
-    let mut session = workflow
-        .connect(
-            &requests,
-            move |request| native_logins(request, *cloud.lock().unwrap()),
-            |runner| {
-                runner.stderr(log.reopen().unwrap());
-            },
-        )
-        .await;
-    wait_for_startup_login_pass(log.path()).await;
-    *offered_login.lock().unwrap() = LoginOffer::Authorized(1);
-
-    let codex = login_directory(&session)
-        .join("codex-logins")
-        .join(AGENT_LOGIN_ID);
-    for (effect_number, current, next) in [
-        (10, Some(1), LoginOffer::Authorized(3)),
-        (20, Some(3), LoginOffer::Authorized(3)),
-        (30, Some(3), LoginOffer::Revoked),
-        (40, None, LoginOffer::Revoked),
-    ] {
-        let offer = distinct_offer(&workflow.fixture.offer, effect_number);
-        session
-            .prepare_numbered(&offer, time::Duration::minutes(15), effect_number + 1)
-            .await;
-        session.expect(&offer, "assignment_accepted").await;
-        assert_eq!(codex.join("auth.json").is_file(), current.is_some());
-        let prior = requests.login_request_count();
-        let lookups = requests.matching(ASSIGNMENT_LOGIN).len();
-        *offered_login.lock().unwrap() = next;
-        session.authorize_start(&offer, effect_number + 2).await;
-        session.finish(&offer, "succeeded").await;
-        session.wait_for_idle().await;
-        assert_eq!(requests.login_request_count(), prior);
-        assert_eq!(requests.matching(ASSIGNMENT_LOGIN).len(), lookups + 1);
-
-        let copied = workflow.output.with_extension("codex");
-        if let Some(current) = current.filter(
-            |current| matches!(next, LoginOffer::Authorized(generation) if generation == *current),
-        ) {
-            assert_eq!(workflow.values(), [codex.to_str().unwrap().to_owned()]);
-            let material: Value = serde_json::from_slice(&fs::read(&copied).unwrap()).unwrap();
-            assert_eq!(
-                material["tokens"]["access_token"],
-                codex_material(current)["tokens"]["access_token"]
-            );
-            fs::remove_file(copied).unwrap();
-        } else {
-            assert_eq!(workflow.values(), [UNSET]);
-            assert!(!copied.exists());
-        }
-    }
-    assert!(
-        requests
-            .matching(LOGIN_DELIVERY)
-            .iter()
-            .any(|request| request.body["generation"] == 3)
-    );
 }
 
 #[tokio::test]
@@ -1232,58 +1026,27 @@ async fn narrowed_steps_hide_logins_and_forwarded_logins_follow_the_offer_mode()
             workflow.fixture.offer["payload"]["credentialMode"] = mode.into();
         }
         let requests = Requests::default();
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let offered_login = Arc::new(Mutex::new(LoginOffer::Unsupported));
-        let cloud = offered_login.clone();
         let mut session = workflow
             .connect(
                 &requests,
-                move |request| native_logins(request, *cloud.lock().unwrap()),
+                |_| None,
                 |runner| {
-                    runner.stderr(log.reopen().unwrap());
                     runner.env("CLAUDE_CODE_OAUTH_TOKEN", "service-claude");
                     runner.env("CODEX_HOME", service_home.path());
                 },
             )
             .await;
-        wait_for_startup_login_pass(log.path()).await;
-        *offered_login.lock().unwrap() = LoginOffer::Authorized(1);
+        wait_for_startup_login_pass(&session).await;
         let offer = &workflow.fixture.offer;
         workflow.accept(&mut session).await;
-        let directory = login_directory(&session);
-        if mode.is_none() {
-            let delivered = requests.matching(LOGIN_DELIVERY);
-            assert!(
-                directory
-                    .join("codex-logins")
-                    .join(AGENT_LOGIN_ID)
-                    .join("auth.json")
-                    .is_file(),
-                "{delivered:?}"
-            );
-        }
         session.authorize_start(offer, 2).await;
         session.finish(offer, "succeeded").await;
         if narrowed {
             assert_eq!(workflow.values(), [UNSET, UNSET]);
-        } else if mode == Some("host") {
-            assert_eq!(
-                workflow.values(),
-                ["service-claude", service_home.path().to_str().unwrap()]
-            );
-            assert!(requests.matching(LOGIN_DELIVERY).is_empty());
         } else {
             assert_eq!(
                 workflow.values(),
-                [
-                    "service-claude".to_owned(),
-                    directory
-                        .join("codex-logins")
-                        .join(AGENT_LOGIN_ID)
-                        .to_str()
-                        .unwrap()
-                        .to_owned()
-                ]
+                ["service-claude", service_home.path().to_str().unwrap()]
             );
         }
     }

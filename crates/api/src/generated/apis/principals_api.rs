@@ -176,22 +176,6 @@ pub enum GetRunnerSignInSessionError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`import_provider_credential`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ImportProviderCredentialError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`issue_current_service_credential`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -364,22 +348,6 @@ pub enum RemoveCurrentPrincipalIdentityError {
     Status404(models::Problem),
     Status409(models::Problem),
     Status500(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
-/// struct for typed errors of method [`replace_provider_credential_material`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ReplaceProviderCredentialMaterialError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
     UnknownValue(serde_json::Value),
 }
 
@@ -795,7 +763,7 @@ pub fn create_provider_credential_session(
     }
 }
 
-/// An active human member opens a sign-in session on an active runner in an organization they belong to. The runner needs a live connection and a credential mode other than `host`. Its latest hello must declare step isolation unless the runner belongs to the signing member's own personal pool. If the runner fails these eligibility checks, Cloud returns 409 `credential-runner-unavailable`.  The member can have one open session for this runner and provider, and the runner can have at most four open sessions at once. The session expires ten minutes after creation.  Idempotency-Key is scoped to the acting OIDC identity and the runner, provider, method and SSO choice. Exact replay returns the same session in its current state.  Problem types: 404 `credential-runner-not-found`; 409 `credential-session-conflict`, `credential-runner-unavailable`, `quantity-limit-reached`.  The 409 `credential-runner-unavailable` response carries reason `runner-offline` when the runner has no live connection, `runner-host-credential-mode` when it uses `host` credential mode, or `runner-steps-not-isolated` when its latest hello does not declare step isolation and it is outside the member's personal pool.
+/// An active human member opens a sign-in session on an active runner in an organization they belong to. The runner needs a live connection and a credential mode other than `host`. Its latest hello must declare step isolation unless the runner belongs to the signing member's own personal pool. If the runner fails these eligibility checks, Cloud returns 409 `credential-runner-unavailable`.  The member can have one open session for this runner and provider, and the runner can have at most four open sessions at once. The session expires ten minutes after creation.  For `claude_code`, use `claudeai` (the default) or `console`, with optional SSO. For `codex`, use `device_code` (the default) or `browser`, with SSO disabled. A `device_code` session waits in `awaiting_approval` after the runner reports the verification address and one-time code. The member enters the code at that address, and the runner reports completion. There is no code submission to Cloud.  Idempotency-Key is scoped to the acting OIDC identity and the runner, provider, method and SSO choice. Exact replay returns the same session in its current state.  Problem types: 404 `credential-runner-not-found`; 409 `credential-session-conflict`, `credential-runner-unavailable`, `quantity-limit-reached`.  The 409 `credential-runner-unavailable` response carries reason `runner-offline` when the runner has no live connection, `runner-host-credential-mode` when it uses `host` credential mode, or `runner-steps-not-isolated` when its latest hello does not declare step isolation and it is outside the member's personal pool.
 pub fn create_runner_sign_in_session(
     configuration: &configuration::Configuration,
     idempotency_key: &str,
@@ -1070,7 +1038,7 @@ pub fn get_current_principal(
     }
 }
 
-/// Returns one of the active human's own credentials of either kind, chosen by its ID: a `pgr_` ID names an OAuth credential and an `agl_` ID a native credential. The credential carries what the list shows for it. A credential that is unknown or belongs to another member is not found, and no response carries credential material.  An OAuth credential whose provider is outside the requested `vocabulary` is not found.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Returns one of the active human's own OAuth credentials, chosen by its `pgr_` ID. The credential carries what the list shows for it. A credential that is unknown or belongs to another member is not found, and no response carries credential material.  An OAuth credential whose provider is outside the requested `vocabulary` is not found.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn get_provider_credential(
     configuration: &configuration::Configuration,
     credential_id: &str,
@@ -1316,70 +1284,6 @@ pub fn get_runner_sign_in_session(
     }
 }
 
-/// Stores a Codex sign-in as a native credential bound to a runner in an organization the active human is an active member of. It seals the login in Cloud custody and answers the credential at generation 1. The body names the runner by ID, the provider, the record schema version and the text of a Codex `auth.json` as base64 of at most 32 KiB decoded. Only `codex` is accepted as the provider. Material in any other form or of an unsupported version is `credential-material-invalid`. An unknown or deleted runner or one outside the member's organizations is `credential-runner-not-found`. A runner outside the member's personal pool whose latest hello did not declare step isolation is refused with `credential-runner-unavailable` and reason `runner-steps-not-isolated`. A member holds at most one native credential per runner; another import is `credential-runner-conflict`. A member holds at most 16 unrevoked native credentials in one organization. A provider the deployment lists no operating system for, or a deployment without native credential support, is `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing runnerId, provider, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original created response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 404 `credential-runner-not-found`; 409 `credential-runner-conflict`, `credential-runner-unavailable`, `quantity-limit-reached`; 503 `provider-unavailable`.
-pub fn import_provider_credential(
-    configuration: &configuration::Configuration,
-    idempotency_key: &str,
-    import_provider_credential_request: models::ImportProviderCredentialRequest,
-) -> Result<models::ProviderCredential, Error<ImportProviderCredentialError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_import_provider_credential_request = import_provider_credential_request;
-
-    let uri_str = format!(
-        "{}/v2/me/provider-credential-imports",
-        configuration.base_path
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_import_provider_credential_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredential`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredential`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<ImportProviderCredentialError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
 /// Issues a non-expiring Useful Machinery platform credential for the authenticated service. The request must have no body and must itself use a platform credential. The API key is returned only on the first completed request; replay returns the same metadata with apiKey omitted.  Problem types: 403 `platform-credential-required`; 409 `quantity-limit-reached`.
 pub fn issue_current_service_credential(
     configuration: &configuration::Configuration,
@@ -1500,7 +1404,7 @@ pub fn link_current_principal_identity(
     }
 }
 
-/// Returns the providers for which this deployment makes credentials, each with its kind and its display name: every `oauth` provider of the deployment's provider table for which it holds an OAuth application, in table order, then the OAuth providers of the member's active organizations that have an enabled row and a usable application, grouped by organization ID and ordered by row creation, then the `native` provider (Codex) where it lists a target, then, where the deployment is configured with the integration credential key, each `token` service of its table in table order. No other provider is named, and a deployment that serves none of the three kinds answers an empty list. The answer names no credential and carries no material. A client reads it before a coding agent's sign-in, so that a provider the deployment does not serve is passed over before any provider token is minted.  The list is not paged and has no fixed length: it names as many providers as the deployment serves, and a client passes over a provider or a kind it does not know.
+/// Returns the providers for which this deployment makes credentials, each with its kind and its display name: every `oauth` provider of the deployment's provider table for which it holds an OAuth application, in table order, then the OAuth providers of the member's active organizations that have an enabled row and a usable application, grouped by organization ID and ordered by row creation, then, where the deployment is configured with the integration credential key, each `token` service of its table in table order. No other provider is named, and a deployment that serves neither kind answers an empty list. The answer names no credential and carries no material.  The list is not paged and has no fixed length: it names as many providers as the deployment serves, and a client passes over a provider or a kind it does not know.
 pub fn list_credential_providers(
     configuration: &configuration::Configuration,
 ) -> Result<models::CredentialProviderList, Error<ListCredentialProvidersError>> {
@@ -1879,7 +1783,7 @@ pub fn list_current_service_credentials(
     }
 }
 
-/// Returns one page of the uses of one of the active human's own credentials, newest first, each with the run, assignment, organization, provider and time of issue; a use never carries the issued token. A native credential (`agl_`), from which no token is issued, answers an empty page. A credential that is unknown or belongs to another member is not found. The cursor is opaque and may be used only with this operation and credential.  The uses of an OAuth credential whose provider is outside the requested `vocabulary` are not found, as the credential is not.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Returns one page of the uses of one of the active human's own credentials, newest first, each with the run, assignment, organization, provider and time of issue; a use never carries the issued token. A credential that is unknown or belongs to another member is not found. The cursor is opaque and may be used only with this operation and credential.  The uses of an OAuth credential whose provider is outside the requested `vocabulary` are not found, as the credential is not.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn list_provider_credential_uses(
     configuration: &configuration::Configuration,
     credential_id: &str,
@@ -1953,7 +1857,7 @@ pub fn list_provider_credential_uses(
     }
 }
 
-/// Returns one page of the active human's own credentials of the requested `kind`: `oauth` credentials (a provider of the deployment's provider table), `native` credentials (Claude Code and Codex), or `all`, which lists the OAuth credentials first and then the native credentials. Each kind is listed oldest first by creation time and opaque credential ID. Each credential states its kind, provider, state, generation and creation time. An OAuth credential adds its identity, scopes, last successful use and provider-reported expiries. A native credential adds its organization, label, record schema and key versions, import time, bound runner with its delivery and report, and runner removals. Another member's credentials are never listed, and no response carries credential material.  A request without `kind` is answered as `oauth`; that form is deprecated, and a client names the kind it reads. The cursor is opaque and may be used only with this operation and the `kind` that issued it; a cursor issued for another kind is refused.  A deployment may serve only one kind. `all` then lists the kind it serves, and a cursor positioned in the other kind continues from the next credential the deployment serves. A request for `oauth` or `native` where the deployment does not serve that kind, or for `all` where it serves neither, is refused as unavailable.  An OAuth credential whose provider is outside the requested `vocabulary` is left out, and a page is as full as under any vocabulary. The cursor is independent of `vocabulary`: one issued under one vocabulary continues under another.  Problem types: 503 `provider-unavailable`.
+/// Returns one page of the active human's own OAuth credentials, oldest first by creation time and opaque credential ID. Both `oauth` and `all` list these credentials. Each credential states its kind, provider, state, generation, creation time, identity, scopes, last successful use and provider-reported expiries. Another member's credentials are never listed, and no response carries credential material.  A request without `kind` is answered as `oauth`; that form is deprecated, and a client names the kind it reads. The cursor is opaque and may be used only with this operation and the `kind` that issued it; a cursor issued for another kind is refused. On a deployment without an OAuth grant service, `all` returns an empty `items` array with no `nextCursor`, and `oauth` requests receive 503 `provider-unavailable`.  An OAuth credential whose provider is outside the requested `vocabulary` is left out, and a page is as full as under any vocabulary. The cursor is independent of `vocabulary`: one issued under one vocabulary continues under another.  Problem types: 503 `provider-unavailable`.
 pub fn list_provider_credentials(
     configuration: &configuration::Configuration,
     kind: Option<&str>,
@@ -2317,75 +2221,6 @@ pub fn remove_current_principal_identity(
     }
 }
 
-/// Stores new material for one of the active human's own active native credentials as its next generation and answers the credential: the earlier generation's material is erased, and the credential keeps its ID, organization, provider and runner binding. The body is the record schema version and the material as base64 of at most 32 KiB, in the form of the credential's provider; material in any other form is refused `credential-material-invalid`, and no answer repeats it. An ID that names an OAuth credential (`pgr_`) is refused `credential-kind-mismatch`, since an OAuth credential takes its next generation by consent. A native credential that is unknown, revoked or another member's, or whose owner is no longer an active member of its organization, is `credential-not-found`. A provider the deployment lists no operating system for, or a deployment that does not serve native credentials, is refused `provider-unavailable`. No response carries material.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId, recordSchemaVersion and a keyed digest of the material. Exact replay returns the original response with the credential's current state. Reusing the key for another request conflicts.  Problem types: 400 `credential-material-invalid`; 404 `credential-not-found`; 409 `credential-kind-mismatch`; 503 `provider-unavailable`.
-pub fn replace_provider_credential_material(
-    configuration: &configuration::Configuration,
-    credential_id: &str,
-    idempotency_key: &str,
-    replace_provider_credential_material_request: models::ReplaceProviderCredentialMaterialRequest,
-) -> Result<models::ProviderCredential, Error<ReplaceProviderCredentialMaterialError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_credential_id = credential_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_replace_provider_credential_material_request =
-        replace_provider_credential_material_request;
-
-    let uri_str = format!(
-        "{}/v2/me/provider-credentials/{credentialId}/generations",
-        configuration.base_path,
-        credentialId = crate::generated::apis::urlencode(p_path_credential_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_replace_provider_credential_material_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredential`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredential`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<ReplaceProviderCredentialMaterialError> =
-            serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
-}
-
 /// A human schedule durably binds the linked identity, the SHA-256 fingerprint of this verified bearer, and this bearer's issuer `iat`. The bearer itself and the retained proof are never exposed. Service principals continue to delete immediately without scheduled proof.  Problem types: 409 `lifecycle-transition-unavailable`, `human-owner-required`.
 pub fn request_current_principal_deletion(
     configuration: &configuration::Configuration,
@@ -2491,7 +2326,7 @@ pub fn revoke_current_service_credential(
     }
 }
 
-/// Revokes one of the active human's own credentials of either kind, chosen by its ID, and answers 204; an already revoked credential answers 204 too. The request accepts no body. A credential that is unknown or belongs to another member is not found. No response carries credential material.  Cloud erases an OAuth credential (`pgr_`) from custody and attempts revocation at the provider where supported. The response is 204 whatever the provider answers. For a native credential (`agl_`), Cloud erases the material, ends the runner binding and requests any owed graceful run stops. It serves every provider, whether or not the deployment lists an operating system for it, and does not end the session at the provider. A deployment that does not serve the credential's kind answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another credential conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
+/// Revokes one of the active human's own OAuth credentials, chosen by its ID, and answers 204; an already revoked credential answers 204 too. The request accepts no body. A credential that is unknown or belongs to another member is not found. No response carries credential material.  Cloud erases an OAuth credential (`pgr_`) from custody and attempts revocation at the provider where supported. The response is 204 whatever the provider answers. A deployment without OAuth credential support answers `provider-unavailable`.  Idempotency-Key is scoped to the exact acting OIDC identity and a semantic fingerprint containing credentialId. Exact replay returns the original 204 response. Reusing the key for another credential conflicts.  Problem types: 404 `credential-not-found`; 503 `provider-unavailable`.
 pub fn revoke_provider_credential(
     configuration: &configuration::Configuration,
     credential_id: &str,

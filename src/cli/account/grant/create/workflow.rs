@@ -26,7 +26,7 @@ impl Planned<'_> {
     fn alternative(&self) -> Option<&'static str> {
         match self.state {
             State::SignIn | State::Reconnect => super::super::github_app_alternative(self.provider),
-            State::Held | State::Host | State::Served | State::RunnerRequired => None,
+            State::Held | State::Served | State::RunnerRequired => None,
         }
     }
 }
@@ -34,15 +34,12 @@ impl Planned<'_> {
 /// What the run does about a provider the tree calls for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
-    /// Selected for a sign-in, since the member lacks it.
+    /// Selected for OAuth consent or a sign-in on the runner, since the member lacks it.
     SignIn,
     /// A sign-in on the selected runner or every grant held for this provider needs reconnecting.
     Reconnect,
-    /// Passed over as held.
+    /// Passed over because the member holds the OAuth credential or the runner sign-in.
     Held,
-    /// Passed over without a sign-in, since the host of the runner `--runner` names supplies it:
-    /// the runner last reported its host's own sign-in on the member's login bound to it.
-    Host,
     /// Passed over because an API key or a declaration serves it on the named runner.
     Served,
     /// Passed over because the sign-in needs a runner.
@@ -55,7 +52,6 @@ impl State {
             Self::SignIn => "sign in",
             Self::Reconnect => "needs reconnecting",
             Self::Held => "held",
-            Self::Host => "host",
             Self::Served => "served",
             Self::RunnerRequired => "runner required",
         }
@@ -63,10 +59,10 @@ impl State {
 }
 
 /// Prints, before any sign-in, the workflow files covered, each provider selected, each passed
-/// over as needing reconnecting or held, and those served by the runner's host, an API key or a
+/// over as needing reconnecting or held, and those served by an API key or a
 /// cloud provider declaration. It includes the origins that call for each provider and what the
 /// workflow declarations cannot show, in the first JSON event or on standard output. Without
-/// `--runner`, the event's `host` and `served` are empty.
+/// `--runner`, the event's `served` is empty.
 pub(super) fn write_plan(
     deployment: &str,
     credentials: &WorkflowCredentials,
@@ -98,7 +94,6 @@ pub(super) fn write_plan(
             selected: providers(State::SignIn),
             reconnect: providers(State::Reconnect),
             held: providers(State::Held),
-            host: providers(State::Host),
             served: providers(State::Served),
             runner_required: providers(State::RunnerRequired),
             unknown: credentials
@@ -177,7 +172,6 @@ struct JsonPlan<'a> {
     selected: Vec<JsonProvider<'a>>,
     reconnect: Vec<JsonProvider<'a>>,
     held: Vec<JsonProvider<'a>>,
-    host: Vec<JsonProvider<'a>>,
     served: Vec<JsonProvider<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     runner_required: Vec<JsonProvider<'a>>,

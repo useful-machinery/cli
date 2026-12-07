@@ -1,24 +1,19 @@
-//! The member's grants of both kinds under `/v2/me/provider-credentials`, over the generated principals
-//! client.
+//! The member's OAuth grants under `/v2/me/provider-credentials`.
 //!
 //! Responses decode leniently into the generated models, which name no material, so nothing
 //! a response wrongly adds can reach a caller, and a generated error is never formatted: its
-//! body is untrusted text. Material travels only in a request body built here from zeroizing
-//! storage. `GrantApi` makes a provider's consent and reads an OAuth grant's uses.
+//! body is untrusted text. `GrantApi` makes a provider's consent and reads an OAuth grant's uses.
 use std::fmt;
 
 use reqwest::StatusCode;
-use zeroize::Zeroize as _;
 
-use super::agent_logins::{valid_runner_exchange, valid_runner_removal};
 use super::generated::{apis, models};
 use super::http_client::zeroize_generated_bearer_access_token;
 use super::organization_provider_rows::ProviderRowRefusal;
 use super::resource::{
-    ProblemFailure, ProblemRow, RECORD_SCHEMA_VERSION, ResourceFailure, classify_problem,
-    classify_problem_error, confirmed_delete, encode_material, expect_problem_status,
-    mutation_request, organization, organization_id, receive_raw, resource_configuration,
-    serialize_body, validate_json_media_type, validate_mutation_key,
+    ProblemFailure, ProblemRow, ResourceFailure, classify_problem, classify_problem_error,
+    confirmed_delete, expect_problem_status, mutation_request, organization, organization_id,
+    receive_raw, resource_configuration, validate_json_media_type, validate_mutation_key,
 };
 use super::runner_sign_ins::RunnerSignInRefusal;
 use super::{HttpTransportPolicy, UnreachableCategory, problem};
@@ -27,23 +22,15 @@ pub type MemberGrant = models::ProviderCredential;
 pub type MemberGrantList = models::ProviderCredentialList;
 pub type MemberGrantKind = models::provider_credential::Kind;
 pub type MemberGrantState = models::CredentialState;
-// A native grant's exchange with a runner and its removals are the agent-login
-// models the grant carries unchanged.
-pub type GrantReport = models::CredentialReport;
-pub type GrantRunnerRemoval = models::CredentialRunnerRemoval;
-
 impl MemberGrantKind {
     /// The kind's wire name.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ProviderCredentialKindOAuth => "oauth",
-            Self::ProviderCredentialKindNative => "native",
-        }
+        "oauth"
     }
 }
 
 /// A provider this client has a built-in name for: the three OAuth providers it signs in to
-/// without asking the deployment, and the coding agents, the only native providers.
+/// without asking the deployment, and the coding agents used by runner sign-ins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemberGrantProvider {
     GrantProviderGithub,
@@ -80,16 +67,11 @@ impl MemberGrantProvider {
         }
     }
 
-    /// The kind every grant of this provider is.
-    pub const fn kind(self) -> MemberGrantKind {
-        match self {
-            Self::GrantProviderGithub
-            | Self::GrantProviderGitlabCom
-            | Self::GrantProviderLinear => MemberGrantKind::ProviderCredentialKindOAuth,
-            Self::GrantProviderClaudeCode | Self::GrantProviderCodex => {
-                MemberGrantKind::ProviderCredentialKindNative
-            }
-        }
+    fn is_coding_agent(self) -> bool {
+        matches!(
+            self,
+            Self::GrantProviderClaudeCode | Self::GrantProviderCodex
+        )
     }
 }
 
@@ -104,11 +86,6 @@ impl MemberGrantState {
     }
 }
 
-const MATERIAL_INVALID: &str =
-    "https://api.usefulmachinery.com/problems/credential-material-invalid";
-const RUNNER_CONFLICT: &str = "https://api.usefulmachinery.com/problems/credential-runner-conflict";
-const KIND_MISMATCH: &str = "https://api.usefulmachinery.com/problems/credential-kind-mismatch";
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MemberGrantFailure {
     Unauthenticated,
@@ -118,11 +95,8 @@ pub enum MemberGrantFailure {
     ProviderUnavailable,
     GrantNotFound,
     OrganizationNotFound,
-    MaterialInvalid,
     LimitReached,
     RunnerNotFound,
-    RunnerHoldsLogin,
-    RunnerStepsNotIsolated,
     // The refusals only the integration-token routes answer, which a grant's name
     // would misreport.
     IntegrationTokenInvalid,
@@ -212,55 +186,16 @@ pub(crate) static SHARED_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
     ),
 ];
 
-/// The problems only the operations on the grants resource answer.
-static GRANT_PROBLEMS: [ProblemRow<MemberGrantFailure>; 6] = [
-    (
+/// The problems every operation on the grants resource answers.
+fn problems() -> impl Iterator<Item = &'static ProblemRow<MemberGrantFailure>> {
+    SHARED_PROBLEMS.iter().chain(&[(
         StatusCode::NOT_FOUND,
         problem::GRANT_NOT_FOUND,
         MemberGrantFailure::GrantNotFound,
-    ),
-    (
-        StatusCode::BAD_REQUEST,
-        MATERIAL_INVALID,
-        MemberGrantFailure::MaterialInvalid,
-    ),
-    (
-        StatusCode::CONFLICT,
-        problem::QUANTITY_LIMIT_REACHED,
-        MemberGrantFailure::LimitReached,
-    ),
-    (
-        StatusCode::NOT_FOUND,
-        problem::GRANT_RUNNER_NOT_FOUND,
-        MemberGrantFailure::RunnerNotFound,
-    ),
-    (
-        StatusCode::CONFLICT,
-        RUNNER_CONFLICT,
-        MemberGrantFailure::RunnerHoldsLogin,
-    ),
-    // A native grant's operation, its next generation, on an OAuth grant: the request names a
-    // grant of the wrong kind.
-    (
-        StatusCode::CONFLICT,
-        KIND_MISMATCH,
-        MemberGrantFailure::InvalidInput,
-    ),
-];
-
-/// The problems every operation on the grants resource answers.
-fn problems() -> impl Iterator<Item = &'static ProblemRow<MemberGrantFailure>> {
-    SHARED_PROBLEMS.iter().chain(&GRANT_PROBLEMS)
+    )])
 }
 
-const IMPORT_PROBLEMS: [ProblemRow<MemberGrantFailure>; 1] = [(
-    StatusCode::CONFLICT,
-    "https://api.usefulmachinery.com/problems/credential-runner-unavailable",
-    MemberGrantFailure::RunnerStepsNotIsolated,
-)];
-
-/// The problem only the operations that name an organization, its lookup, an import and
-/// the organization's integration tokens, answer.
+/// The problem operations that name an organization answer.
 pub(crate) static ORGANIZATION_PROBLEMS: [ProblemRow<MemberGrantFailure>; 1] = [(
     StatusCode::NOT_FOUND,
     problem::NOT_FOUND,
@@ -293,12 +228,10 @@ pub fn valid_provider_id(name: &str) -> bool {
         })
 }
 
-/// Whether an answer may name `name` as an OAuth grant's provider: any provider id but a
-/// coding agent's, since the coding agents are the native providers and no others.
+/// Whether an answer may name `name` as an OAuth grant's provider.
 pub(crate) fn oauth_provider(name: &str) -> bool {
     valid_provider_id(name)
-        && MemberGrantProvider::from_wire(name)
-            .is_none_or(|provider| provider.kind() == MemberGrantKind::ProviderCredentialKindOAuth)
+        && MemberGrantProvider::from_wire(name).is_none_or(|provider| !provider.is_coding_agent())
 }
 
 /// The member's active organizations on one page, each as its ID and slug, and the cursor of
@@ -364,8 +297,7 @@ impl MemberGrantApi {
         )
     }
 
-    /// One page of the member's grants of `kind`, or of both kinds, OAuth grants first, when
-    /// it is `None`.
+    /// One page of the member's OAuth grants. Both `all` and `oauth` list OAuth credentials.
     pub fn list(
         &self,
         kind: Option<MemberGrantKind>,
@@ -381,11 +313,7 @@ impl MemberGrantApi {
             Some(PROVIDER_VOCABULARY),
         )
         .map_err(classify_error)?;
-        if !page
-            .items
-            .iter()
-            .all(|grant| valid_grant(grant) && kind.is_none_or(|kind| grant.kind == kind))
-        {
+        if !page.items.iter().all(valid_grant) {
             return Err(invalid());
         }
         Ok(page)
@@ -416,7 +344,7 @@ impl MemberGrantApi {
         Ok(Some(response.body))
     }
 
-    /// One of the member's grants of either kind, by its ID.
+    /// One of the member's OAuth grants, by its ID.
     pub fn get(&self, grant_id: &str) -> Result<MemberGrant, MemberGrantFailure> {
         let grant = apis::principals_api::get_provider_credential(
             &self.configuration,
@@ -516,75 +444,6 @@ impl MemberGrantApi {
         )
     }
 
-    /// Imports a Codex sign-in at generation 1 for the selected runner.
-    pub fn import(
-        &self,
-        runner: &str,
-        provider: MemberGrantProvider,
-        material: &[u8],
-        key: &str,
-    ) -> Result<MemberGrant, MemberGrantFailure> {
-        use models::import_provider_credential_request::Provider;
-        let wire = match provider {
-            MemberGrantProvider::GrantProviderCodex => {
-                Provider::ImportProviderCredentialRequestProviderCodex
-            }
-            _ => return Err(MemberGrantFailure::InvalidInput),
-        };
-        let material = encode_material(material);
-        let mut model = models::ImportProviderCredentialRequest::new(
-            runner.to_owned(),
-            wire,
-            RECORD_SCHEMA_VERSION,
-            material.to_string(),
-        );
-        let body = serialize_body(&model);
-        model.material.zeroize();
-        let endpoint = self.route_with_version("v2", ["me", "provider-credential-imports"]);
-        let grant: MemberGrant = self.post(
-            &endpoint,
-            key,
-            &body?,
-            &[StatusCode::CREATED],
-            problems().chain(&IMPORT_PROBLEMS),
-        )?;
-        if grant.provider != provider.as_str()
-            || grant.runner_id.as_deref() != Some(runner)
-            || !valid_grant(&grant)
-        {
-            return Err(invalid());
-        }
-        Ok(grant)
-    }
-
-    /// Stores new material as the native grant's next generation: the grant keeps its ID,
-    /// organization, provider and runner binding.
-    pub fn replace(
-        &self,
-        grant_id: &str,
-        material: &[u8],
-        key: &str,
-    ) -> Result<MemberGrant, MemberGrantFailure> {
-        let material = encode_material(material);
-        let mut model = models::ReplaceProviderCredentialMaterialRequest::new(
-            RECORD_SCHEMA_VERSION,
-            material.to_string(),
-        );
-        let body = serialize_body(&model);
-        model.material.zeroize();
-        let grant: MemberGrant = self.post(
-            &self.endpoint(&[grant_id, "generations"]),
-            key,
-            &body?,
-            &[StatusCode::OK],
-            problems(),
-        )?;
-        if grant.id != grant_id || !valid_grant(&grant) {
-            return Err(invalid());
-        }
-        Ok(grant)
-    }
-
     // The contract's answer to each mutation echoes this request's key; the generated client
     // drops response headers, so these requests go out under its configured client instead.
     // The copy of the body the client sends is its own and is not zeroized. `expected` holds
@@ -671,43 +530,35 @@ pub(crate) fn display_name(value: serde_json::Value) -> Option<String> {
     .then_some(name)
 }
 
-/// The providers a served-providers answer names that this release can use, in its order: each
-/// `oauth` entry named by a provider id, and `claude_code` and `codex` as `native`. An entry of
-/// another kind, another `native` name or an `oauth` name outside the id shape is passed over.
-/// A provider kept is named once per organization or deployment, and a built-in one only
-/// with its own kind.
+/// The OAuth providers in a served-providers answer, in the order received.
 pub(crate) fn served(body: &[u8]) -> Result<Vec<ServedGrantProvider>, MemberGrantFailure> {
     let list: ServedEntries = serde_json::from_slice(body).map_err(|_| invalid())?;
     let mut served: Vec<ServedGrantProvider> = Vec::with_capacity(list.items.len());
     for item in list.items {
-        let kind = match item.kind.as_str() {
-            "oauth" => MemberGrantKind::ProviderCredentialKindOAuth,
-            "native" => MemberGrantKind::ProviderCredentialKindNative,
-            _ => continue,
-        };
-        let built_in = MemberGrantProvider::from_wire(&item.provider);
-        if built_in.is_some_and(|provider| provider.kind() != kind) {
-            return Err(invalid());
-        }
-        let usable = match kind {
-            MemberGrantKind::ProviderCredentialKindOAuth => oauth_provider(&item.provider),
-            MemberGrantKind::ProviderCredentialKindNative => built_in.is_some(),
-        };
-        if !usable {
+        if item.kind != "oauth" {
             continue;
         }
-        if item.organization_id.as_deref().is_some_and(|id| {
-            kind != MemberGrantKind::ProviderCredentialKindOAuth
-                || !useful_support::valid_typed_id(id, "org_")
-        }) || served
-            .iter()
-            .any(|kept| kept.name == item.provider && kept.organization_id == item.organization_id)
+        if MemberGrantProvider::from_wire(&item.provider)
+            .is_some_and(MemberGrantProvider::is_coding_agent)
+        {
+            return Err(invalid());
+        }
+        if !valid_provider_id(&item.provider) {
+            continue;
+        }
+        if item
+            .organization_id
+            .as_deref()
+            .is_some_and(|id| !useful_support::valid_typed_id(id, "org_"))
+            || served.iter().any(|kept| {
+                kept.name == item.provider && kept.organization_id == item.organization_id
+            })
         {
             return Err(invalid());
         }
         served.push(ServedGrantProvider {
             name: item.provider,
-            kind,
+            kind: MemberGrantKind::ProviderCredentialKindOAuth,
             organization_id: item.organization_id,
             display_name: display_name(item.display_name),
         });
@@ -715,73 +566,23 @@ pub(crate) fn served(body: &[u8]) -> Result<Vec<ServedGrantProvider>, MemberGran
     Ok(served)
 }
 
-/// A grant whose ID, provider and kind agree, with the members its kind requires: a native
-/// grant's provider is a coding agent, and an OAuth grant's any other provider id.
+/// The OAuth grant carries the identity it belongs to.
 fn valid_grant(value: &MemberGrant) -> bool {
-    let exhausted = value.state == MemberGrantState::CredentialStateNeedsAttention
-        && value.reason == Some(models::CredentialReason::CredentialReasonExhausted);
-    let kind_members = match value.kind {
-        MemberGrantKind::ProviderCredentialKindOAuth => {
-            value
-                .identity_id
-                .as_deref()
-                .is_some_and(|id| useful_support::valid_typed_id(id, "idn_"))
-                && value.resets_at.is_none()
-                && value.runner_id.is_none()
-                && value.delivery.is_none()
-                && value.report.is_none()
-                && value.removals.is_none()
-        }
-        MemberGrantKind::ProviderCredentialKindNative => {
-            value
-                .organization_id
-                .as_deref()
-                .is_some_and(|id| useful_support::valid_typed_id(id, "org_"))
-                && valid_native_binding(value)
-                && (value.state != MemberGrantState::CredentialStateNeedsAttention || exhausted)
-                && value
-                    .resets_at
-                    .as_deref()
-                    .is_none_or(|time| exhausted && !time.is_empty())
-                && value
-                    .removals
-                    .as_deref()
-                    .is_some_and(|removals| removals.iter().all(valid_runner_removal))
-        }
-    };
-    let (id_prefix, provider) = match value.kind {
-        MemberGrantKind::ProviderCredentialKindOAuth => ("pgr_", oauth_provider(&value.provider)),
-        MemberGrantKind::ProviderCredentialKindNative => (
-            "agl_",
-            MemberGrantProvider::from_wire(&value.provider).is_some_and(|provider| {
-                provider.kind() == MemberGrantKind::ProviderCredentialKindNative
-            }),
-        ),
-    };
-    useful_support::valid_typed_id(&value.id, id_prefix)
-        && provider
+    useful_support::valid_typed_id(&value.id, "pgr_")
+        && oauth_provider(&value.provider)
         && value.generation >= 1
         && !value.created_at.is_empty()
-        && kind_members
+        && value
+            .identity_id
+            .as_deref()
+            .is_some_and(|id| useful_support::valid_typed_id(id, "idn_"))
         && [
             &value.last_used_at,
             &value.access_expires_at,
             &value.refresh_expires_at,
-            &value.imported_at,
-            &value.revoked_at,
         ]
         .iter()
         .all(|time| time.as_deref().is_none_or(|time| !time.is_empty()))
-}
-
-fn valid_native_binding(value: &MemberGrant) -> bool {
-    match value.runner_id.as_deref() {
-        Some(runner) => {
-            useful_support::valid_typed_id(runner, "rnr_")
-                && valid_runner_exchange(value.delivery.as_deref(), value.report.as_deref())
-        }
-        None => value.delivery.is_none() && value.report.is_none(),
-    }
 }
 
 #[derive(Debug)]
@@ -827,31 +628,11 @@ mod tests {
             ),
             (404, "credential-not-found", &grant[..], F::GrantNotFound),
             (
-                400,
-                "credential-material-invalid",
-                &grant[..],
-                F::MaterialInvalid,
-            ),
-            (409, "quantity-limit-reached", &grant[..], F::LimitReached),
-            (
-                404,
-                "credential-runner-not-found",
-                &grant[..],
-                F::RunnerNotFound,
-            ),
-            (
-                409,
-                "credential-runner-conflict",
-                &grant[..],
-                F::RunnerHoldsLogin,
-            ),
-            (
                 409,
                 "idempotency-conflict",
                 &grant[..],
                 F::IdempotencyConflict,
             ),
-            (409, "credential-kind-mismatch", &grant[..], F::InvalidInput),
             (404, "not-found", &grant[..], invalid()),
             (
                 404,
@@ -875,20 +656,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn import_maps_a_runner_without_step_isolation_to_its_own_refusal() {
-        let body = br#"{"type":"https://api.usefulmachinery.com/problems/credential-runner-unavailable","title":"Runner unavailable","status":409,"reason":"runner-steps-not-isolated"}"#;
-        assert_eq!(
-            classify_problem(
-                StatusCode::CONFLICT,
-                body,
-                None,
-                problems().chain(&IMPORT_PROBLEMS),
-            ),
-            MemberGrantFailure::RunnerStepsNotIsolated,
-        );
-    }
-
     fn grant(members: serde_json::Value) -> MemberGrant {
         let mut grant = serde_json::json!({
             "id": "pgr_01k0z6r1w8f4jy2m7q9v3x5abc",
@@ -908,78 +675,13 @@ mod tests {
         serde_json::from_value(grant).unwrap()
     }
 
-    fn native(members: serde_json::Value) -> MemberGrant {
-        let mut base = serde_json::json!({
-            "id": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "kind": "native",
-            "provider": "codex",
-            "custody": "stored",
-            "audience": "all_runs",
-            "organizationId": "org_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "identityId": null,
-            "removals": []
-        });
-        for (name, value) in members.as_object().unwrap() {
-            base[name] = value.clone();
-        }
-        grant(base)
-    }
-
-    fn ended(removal: serde_json::Value, run_id: &str) -> serde_json::Value {
-        serde_json::json!({"removals": [{
-            "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "endedAt": "2026-11-02T09:00:00Z",
-            "removal": removal,
-            "stop": {
-                "runId": run_id,
-                "cancellationRequestId": "cmd_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "requestedAt": "2026-11-02T09:00:01Z"
-            }
-        }]})
-    }
-
     #[test]
-    fn a_grants_id_provider_and_kind_agree_and_carry_what_its_kind_requires() {
-        const RUN: &str = "run_01k0z6r1w8f4jy2m7q9v3x5abc";
-        let pending = serde_json::json!({"state": "pending"});
-        let confirmed =
-            serde_json::json!({"state": "confirmed", "confirmedAt": "2026-11-02T09:01:00Z"});
+    fn an_oauth_grant_has_a_matching_id_provider_and_identity() {
         for (grant, valid) in [
             (grant(serde_json::json!({})), true),
             (grant(serde_json::json!({"provider": "codex"})), false),
-            (grant(serde_json::json!({"kind": "native"})), false),
             (grant(serde_json::json!({"identityId": null})), false),
             (grant(serde_json::json!({"generation": 0})), false),
-            (native(serde_json::json!({})), true),
-            (native(serde_json::json!({"organizationId": null})), false),
-            (
-                native(serde_json::json!({"state": "needs_attention", "reason": "refused"})),
-                false,
-            ),
-            (
-                native(serde_json::json!({"state": "needs_attention", "reason": "exhausted"})),
-                true,
-            ),
-            (
-                native(
-                    serde_json::json!({"state": "needs_attention", "reason": "exhausted", "resetsAt": "2026-12-01T12:00:00Z"}),
-                ),
-                true,
-            ),
-            (
-                native(serde_json::json!({"resetsAt": "2026-12-01T12:00:00Z"})),
-                false,
-            ),
-            (native(ended(pending.clone(), RUN)), true),
-            (native(ended(confirmed, RUN)), true),
-            (
-                native(ended(serde_json::json!({"state": "confirmed"}), RUN)),
-                false,
-            ),
-            (
-                native(ended(pending, "cmd_01k0z6r1w8f4jy2m7q9v3x5abc")),
-                false,
-            ),
         ] {
             assert_eq!(valid_grant(&grant), valid, "{grant:?}");
         }
@@ -1010,30 +712,26 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_of_any_well_formed_oauth_provider_is_read_and_one_of_another_kind_is_invalid() {
+    fn oauth_grants_are_read_by_provider_and_id() {
         const ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
-        const NATIVE_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
         let longest = format!("a{}", "b".repeat(62));
         let too_long = format!("a{}", "b".repeat(63));
-        for (id, kind, provider, want) in [
-            (ID, "oauth", "github", Ok(())),
-            (ID, "oauth", "example", Ok(())),
-            (ID, "oauth", "acme-2.example", Ok(())),
-            (ID, "oauth", longest.as_str(), Ok(())),
-            (ID, "oauth", too_long.as_str(), Err(invalid())),
-            (ID, "oauth", "codex", Err(invalid())),
-            (ID, "oauth", "claude_code", Err(invalid())),
-            (ID, "oauth", "Example", Err(invalid())),
-            (ID, "oauth", "exa_mple", Err(invalid())),
-            (ID, "oauth", "1password", Err(invalid())),
-            (ID, "oauth", "", Err(invalid())),
-            (NATIVE_ID, "native", "codex", Ok(())),
-            (NATIVE_ID, "native", "example", Err(invalid())),
-            (NATIVE_ID, "native", "github", Err(invalid())),
+        for (provider, want) in [
+            ("github", Ok(())),
+            ("example", Ok(())),
+            ("acme-2.example", Ok(())),
+            (longest.as_str(), Ok(())),
+            (too_long.as_str(), Err(invalid())),
+            ("codex", Err(invalid())),
+            ("claude_code", Err(invalid())),
+            ("Example", Err(invalid())),
+            ("exa_mple", Err(invalid())),
+            ("1password", Err(invalid())),
+            ("", Err(invalid())),
         ] {
-            let mut grant = serde_json::json!({
-                "id": id,
-                "kind": kind,
+            let grant = serde_json::json!({
+                "id": ID,
+                "kind": "oauth",
                 "provider": provider,
                 "state": "active",
                 "owner": "member",
@@ -1043,81 +741,25 @@ mod tests {
                 "createdAt": "2026-11-01T09:00:00Z",
                 "identityId": "idn_01k0z6r1w8f4jy2m7q9v3x5abc"
             });
-            if kind == "native" {
-                grant["removals"] = serde_json::json!([]);
-                grant["custody"] = "stored".into();
-                grant["audience"] = "all_runs".into();
-                grant["identityId"] = serde_json::Value::Null;
-                grant["organizationId"] = "org_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-            }
             let page = serde_json::json!({"items": [grant.clone()], "nextCursor": null});
             let (listed, request) = read(&page, |api| {
                 api.list(None, Some(MEMBER_GRANT_PAGE), Some("grants-2"))
                     .map(|_| ())
             });
-            assert_eq!(listed, want, "list {kind} {provider}");
+            assert_eq!(listed, want, "list {provider}");
             assert!(
                 request.starts_with(
                     "GET /api/v2/me/provider-credentials?kind=all&limit=200&cursor=grants-2&vocabulary=2 "
                 ),
                 "{request}"
             );
-            let (got, request) = read(&grant, |api| api.get(id).map(|_| ()));
-            assert_eq!(got, want, "get {kind} {provider}");
+            let (got, request) = read(&grant, |api| api.get(ID).map(|_| ()));
+            assert_eq!(got, want, "get {provider}");
             assert!(
                 request.starts_with(&format!(
-                    "GET /api/v2/me/provider-credentials/{id}?vocabulary=2 "
+                    "GET /api/v2/me/provider-credentials/{ID}?vocabulary=2 "
                 )),
                 "{request}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_native_grant_checks_the_bound_runners_exchange_and_removals() {
-        let binding = serde_json::json!({
-            "runnerId": "rnr_01k0z6r1w8f4jy2m7q9v3x5abc",
-            "delivery": {"generation": 1, "deliveredAt": "2026-11-01T09:06:00Z"},
-            "report": {"state": "delivered", "generation": 1, "lastUse": "accepted", "lastUseAt": "2026-11-01T09:06:30Z", "reportedAt": "2026-11-01T09:07:00Z"}
-        });
-        let mut removal = ended(
-            serde_json::json!({"state": "pending"}),
-            "run_01k0z6r1w8f4jy2m7q9v3x5abc",
-        )["removals"][0]
-            .clone();
-        removal["delivery"] = binding["delivery"].clone();
-        removal["report"] = binding["report"].clone();
-        let malformed = [
-            ("/runnerId", serde_json::json!("builder")),
-            ("/delivery/generation", serde_json::json!(0)),
-            ("/delivery/deliveredAt", serde_json::json!("")),
-            ("/report/generation", serde_json::json!(0)),
-            ("/report/reportedAt", serde_json::json!("")),
-            ("/report/lastUseAt", serde_json::json!("")),
-            ("/report/lastUse", serde_json::Value::Null),
-        ];
-        assert!(valid_grant(&native(binding.clone())));
-        assert!(valid_grant(&native(
-            serde_json::json!({"removals": [removal.clone()]}),
-        )));
-        for (pointer, value) in &malformed {
-            let mut current = binding.clone();
-            *current.pointer_mut(pointer).unwrap() = value.clone();
-            assert!(!valid_grant(&native(current)), "binding {pointer}");
-        }
-        let mut unbound = binding.clone();
-        unbound.as_object_mut().unwrap().remove("runnerId");
-        assert!(!valid_grant(&native(unbound)));
-        assert!(!valid_grant(&native(serde_json::json!({"removals": null}))));
-        for (pointer, value) in malformed
-            .iter()
-            .chain([&("/stop/requestedAt", serde_json::json!(""))])
-        {
-            let mut former = removal.clone();
-            *former.pointer_mut(pointer).unwrap() = value.clone();
-            assert!(
-                !valid_grant(&native(serde_json::json!({"removals": [former]}))),
-                "removal {pointer}"
             );
         }
     }
@@ -1161,7 +803,7 @@ mod tests {
     #[test]
     fn a_served_provider_this_release_cannot_use_is_passed_over() {
         // A later deployment may serve a provider of a kind, or named in a shape, this release was
-        // built before; it keeps every OAuth provider of the id shape and the two coding agents.
+        // built before. It keeps OAuth providers of the id shape.
         let body = serde_json::json!({"items": [
             {"provider": "github", "kind": "oauth", "displayName": "GitHub"},
             {"provider": "example", "kind": "oauth", "displayName": "Example Cloud"},
@@ -1179,12 +821,6 @@ mod tests {
                 served_oauth("github", Some("GitHub")),
                 served_oauth("example", Some("Example Cloud")),
                 served_oauth("acme-2.example", None),
-                ServedGrantProvider {
-                    name: "codex".to_owned(),
-                    kind: MemberGrantKind::ProviderCredentialKindNative,
-                    organization_id: None,
-                    display_name: Some("Codex".to_owned()),
-                },
             ])
         );
         assert_eq!(served(br#"{"items": []}"#), Ok(Vec::new()));
@@ -1215,18 +851,13 @@ mod tests {
             );
         }
 
-        // A provider it keeps is named once, and a built-in one with its own kind.
+        // OAuth provider rows are unique, and coding agents cannot serve OAuth credentials.
         for body in [
             serde_json::json!({"items": [
                 {"provider": "example", "kind": "oauth"},
                 {"provider": "example", "kind": "oauth", "displayName": "Example Cloud"},
             ]}),
-            serde_json::json!({"items": [
-                {"provider": "codex", "kind": "native"},
-                {"provider": "codex", "kind": "native"},
-            ]}),
             serde_json::json!({"items": [{"provider": "codex", "kind": "oauth"}]}),
-            serde_json::json!({"items": [{"provider": "github", "kind": "native"}]}),
             serde_json::json!({"items": [{"provider": "codex"}]}),
             serde_json::json!({"items": [{"kind": "oauth"}]}),
             serde_json::json!({}),

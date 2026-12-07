@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "signIns": [
+    {
+      "id": "rsi_00000000000000000000000001",
+      "provider": "codex",
+      "generation": 3
+    }
+  ],
+  "sessions": [
+    {
+      "id": "rss_00000000000000000000000002",
+      "signInId": "rsi_00000000000000000000000001",
+      "provider": "codex",
+      "method": "device_code",
+      "sso": false,
+      "state": "starting"
+    },
+    {
+      "id": "rss_00000000000000000000000003",
+      "signInId": "rsi_00000000000000000000000004",
+      "provider": "codex",
+      "method": "browser",
+      "sso": false,
+      "state": "code_submitted",
+      "sealedCode": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=="
+    }
+  ]
+}

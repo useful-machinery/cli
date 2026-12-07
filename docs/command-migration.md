@@ -329,14 +329,14 @@ Retired, with no option in their place:
   exit status: a source it cannot use is named on standard error.
 - `useful account credential connect` with no provider, `--all` or `--workflow` refuses and names
   the three choices, where the earlier `integration connect` signed in to every missing provider.
-- `useful account credential connect --workflow FILE --runner RUNNER` can pass over a
-  coding agent already served by the runner's own login, a usable API key or a usable
-  declared cloud provider credential.
+- `useful account credential connect --workflow FILE --runner RUNNER` passes over a
+  coding agent you are already signed in to on that runner and one served there by a usable
+  API key or a usable declared cloud provider credential.
 - `useful account credential show CREDENTIAL` replaces `integration list INTEGRATION`, which
   doubled as show.
 - `useful account credential reconnect CREDENTIAL` replaces `integration connect --replace`, keeping the
-  credential's ID and, for Codex, its runner. It asks nothing and takes the source options of `create` that
-  suit the credential's provider: `--login`, `--device` and `--from-file` for Codex, `--console` and
+  credential's ID. It asks nothing and takes the options of `connect` that
+  suit the credential's provider: `--paste` for a Codex sign-in, `--console` and
   `--sso` for a Claude Code sign-in, and `--no-wait` and `--timeout` for an OAuth provider. `useful account credential
   connect PROVIDER` no longer replaces a credential you hold: it refuses and names `reconnect`
   with each credential's ID, on a terminal too.
@@ -346,9 +346,10 @@ Retired, with no option in their place:
   gone, its `--replace` with it, so `useful account credential connect --workflow` is the one
   command that signs in to what a workflow needs; its `--workflow` also takes a tree
   directory, which stands for the tree's `workflow.yaml`.
-- `useful account credential connect codex --runner RUNNER` ties the login to that
-  runner for your own runs. Name the runner by ID or exact name. To use Codex on a
-  second runner, connect a separate login for it.
+- `useful account credential connect codex --runner RUNNER` signs you in to Codex on that
+  runner for your own runs, with a device code or, with `--paste`, a pasted browser redirect
+  address. Name the runner by ID or exact name. To use Codex on a second runner, sign in
+  on it too. No command imports a Codex `auth.json`.
 - `useful integration` is split by owner. `useful account credential` acts as you: on your
   credentials, your own secrets among them. `useful org credential` acts as the
   organization in effect: on its integrations and credentials, including its secrets.

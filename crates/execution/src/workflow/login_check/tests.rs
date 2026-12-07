@@ -15,9 +15,7 @@ use super::*;
 use crate::claude_code::{
     CLAUDE_CODE_STREAM_JSON_V1_QUALIFICATION_VERSION, ValidatedClaudeCodeInstallation,
 };
-use crate::codex::{CODEX_APP_SERVER_V1_QUALIFICATION_VERSION, ValidatedCodexInstallation};
 use crate::workflow::claude_code::test_support::FixtureSignal;
-use crate::workflow::codex::adapter_tests::FAKE_CODEX;
 use crate::workflow::process_group::process_group_is_quiescent;
 use crate::workflow::test_support::{ControlledClock, host_scaled_watchdog};
 
@@ -55,10 +53,6 @@ if [ -n "${LOGIN_CHECK_HANG-}" ]; then
   printf 'ready\n' > "$LOGIN_CHECK_READY"
   while :; do sleep 60; done
 fi
-"#;
-
-/// Hands over to the Codex adapter tests' App Server process fixture.
-const CODEX_STAND_IN: &str = r#"exec "$LOGIN_CHECK_PROGRAM" "$@"
 "#;
 
 struct Observed {
@@ -254,43 +248,6 @@ fn claude_stand_in(frames: &[Value], hang: bool) -> (StandIn, ValidatedClaudeCod
     )
 }
 
-fn codex_stand_in(scenario: &str) -> (StandIn, ValidatedCodexInstallation, PathBuf) {
-    let mut stand_in = StandIn::new();
-    let root = stand_in.root();
-    let codex_home = root.join("codex-home");
-    let native_temporary = root.join("native-tmp");
-    for directory in [&codex_home, &native_temporary] {
-        std::fs::create_dir(directory).unwrap();
-    }
-    let program = stand_in.install("codex-app-server-fixture", FAKE_CODEX);
-    stand_in.set("LOGIN_CHECK_PROGRAM", program);
-    stand_in.set("TMPDIR", native_temporary);
-    stand_in.set(CODEX_LOGIN_VARIABLE, codex_home.clone());
-    stand_in.set("CODEX_FIXTURE_HELPER", std::env::current_exe().unwrap());
-    stand_in.set("CODEX_FIXTURE_SCENARIO", scenario);
-    stand_in.set(
-        "CODEX_FIXTURE_VERSION",
-        CODEX_APP_SERVER_V1_QUALIFICATION_VERSION,
-    );
-    stand_in.set("CODEX_FIXTURE_RESPONSE", "OK");
-    stand_in.set("CODEX_FIXTURE_READY", stand_in.ready.path().to_owned());
-    for (variable, file) in [
-        ("CODEX_FIXTURE_ARGUMENTS", "arguments"),
-        ("CODEX_FIXTURE_REQUESTS", "requests.jsonl"),
-        ("CODEX_FIXTURE_PROCESS", "fixture-process"),
-        ("CODEX_FIXTURE_DESCENDANT", "descendant"),
-    ] {
-        let path = stand_in.controls.join(file);
-        stand_in.set(variable, path);
-    }
-    let executable = stand_in.install("codex", &format!("{RECORDING_PRELUDE}{CODEX_STAND_IN}"));
-    (
-        stand_in,
-        ValidatedCodexInstallation::fixture(executable),
-        codex_home,
-    )
-}
-
 async fn check_claude_code(
     stand_in: &StandIn,
     installation: &ValidatedClaudeCodeInstallation,
@@ -302,21 +259,6 @@ async fn check_claude_code(
         ClaudeCodeCloudProvider::Bedrock,
         BOUND,
         clock,
-    )
-    .await
-}
-
-async fn check_codex(
-    stand_in: &StandIn,
-    installation: &ValidatedCodexInstallation,
-) -> HarnessLoginCheck {
-    let (clock, _control) = ControlledClock::new();
-    check_codex_login(
-        installation,
-        stand_in.snapshot(),
-        BOUND,
-        clock,
-        "0.0.0-test",
     )
     .await
 }
@@ -446,89 +388,6 @@ async fn a_claude_code_check_with_a_rejected_usage_window_answers_exhausted() {
                 resets_at: Some(1_794_445_200)
             }
         );
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_codex_turn_that_completes_is_accepted() {
-    with_watchdog("codex accepted", async {
-        let (stand_in, installation, home) = codex_stand_in("login-check-completed");
-        let check = check_codex(&stand_in, &installation).await;
-        assert_eq!(check, HarnessLoginCheck::Accepted);
-        stand_in.assert_contained_launch(CODEX_LOGIN_VARIABLE, home.as_os_str());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_codex_unauthorized_turn_is_refused() {
-    with_watchdog("codex refused", async {
-        let (stand_in, installation, home) = codex_stand_in("failure-after-start-authentication");
-        let check = check_codex(&stand_in, &installation).await;
-        assert_eq!(check, HarnessLoginCheck::Refused);
-        stand_in.assert_contained_launch(CODEX_LOGIN_VARIABLE, home.as_os_str());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_codex_overload_gives_no_answer_with_its_harness_error() {
-    with_watchdog("codex overloaded", async {
-        let (stand_in, installation, home) = codex_stand_in("failure-after-start-overloaded");
-        let check = check_codex(&stand_in, &installation).await;
-        assert_eq!(
-            check,
-            HarnessLoginCheck::NoAnswer(HarnessLoginCheckCause::HarnessError {
-                class: "overloaded"
-            })
-        );
-        stand_in.assert_contained_launch(CODEX_LOGIN_VARIABLE, home.as_os_str());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_codex_turn_that_never_ends_times_out_at_the_bound_and_is_stopped() {
-    with_watchdog("codex timed out", async {
-        let (stand_in, installation, home) = codex_stand_in("cancellation-stubborn");
-        let (clock, control) = ControlledClock::new();
-        let check = check_codex_login(
-            &installation,
-            stand_in.snapshot(),
-            BOUND,
-            clock,
-            "0.0.0-test",
-        );
-        let check = assert_times_out_at_the_bound(&stand_in, check, control).await;
-        assert_eq!(
-            check,
-            HarnessLoginCheck::NoAnswer(HarnessLoginCheckCause::TimedOut)
-        );
-        stand_in.assert_contained_launch(CODEX_LOGIN_VARIABLE, home.as_os_str());
-        let descendant = stand_in.controls.join("descendant");
-        if let Ok(descendant) = std::fs::read_to_string(descendant) {
-            let descendant = Pid::from_raw(descendant.trim().parse().unwrap()).unwrap();
-            assert!(process_group_is_quiescent(descendant));
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_codex_program_that_cannot_start_gives_no_answer_as_a_start_failure() {
-    with_watchdog("codex start failure", async {
-        let (stand_in, _, _) = codex_stand_in("login-check-completed");
-        let missing = ValidatedCodexInstallation::fixture(stand_in.root().join("missing"));
-        let check = check_codex(&stand_in, &missing).await;
-        assert!(
-            matches!(
-                check,
-                HarnessLoginCheck::NoAnswer(HarnessLoginCheckCause::StartFailed { .. })
-            ),
-            "{check:?}"
-        );
-        assert!(!stand_in.started());
     })
     .await;
 }

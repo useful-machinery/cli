@@ -1,13 +1,9 @@
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 
 use super::*;
-use crate::agent_login::cloud::{Delivery, LoginMaterial};
-use crate::agent_login::codex::install_codex;
-use crate::agent_login::directory::LoginDirectory;
 
 const AGENT_LOGIN_ID: &str = "agl_01k0z6r1w8f4jy2m7q9v3x5abc";
-const MATERIAL: &[u8] = b"{\"tokens\":{\"refresh_token\":\"rt-material-6f1d0c\"}}";
 
 fn cli_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -41,247 +37,6 @@ fn the_document_lives_beside_the_runner_state() {
 }
 
 #[test]
-fn the_document_records_an_install_without_its_material() {
-    let login_root = state_directory();
-    let directory = LoginDirectory::beside(&login_root.path().join("state.json"));
-    let delivery = Delivery {
-        provider: AgentLoginProvider::Codex,
-        agent_login_id: AGENT_LOGIN_ID.to_owned(),
-        generation: 3,
-        record_schema_version: 1,
-        material: LoginMaterial::from_bytes(MATERIAL),
-    };
-    let installation =
-        install_codex(&directory, None, &delivery, time(1_794_444_900)).expect("an install");
-    let document = ReadinessDocument {
-        sign_ins: Vec::new(),
-        updated_at: time(1_794_445_200),
-        codex: None,
-        logins: vec![LoginReadiness {
-            provider: AgentLoginProvider::Codex,
-            state: AgentLoginState::Ready,
-            checked_at: None,
-            login: Some(RecordedLogin::Installed(installation.clone())),
-            last_use: None,
-            source: None,
-        }],
-        unknown: Vec::new(),
-        declarations: Vec::new(),
-    };
-    let path = readiness_path(&login_root.path().join("state.json"));
-
-    document.write(&path).unwrap();
-
-    let bytes = fs::read(&path).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(validator().is_valid(&value), "{value}");
-    assert_eq!(
-        value["logins"],
-        serde_json::json!([{
-            "state": "delivered", "credentialId": AGENT_LOGIN_ID, "generation": 3,
-            "installedAt": "2026-11-12T00:55:00Z"
-        }])
-    );
-    for window in MATERIAL.windows(8) {
-        assert!(
-            !bytes
-                .windows(window.len())
-                .any(|candidate| candidate == window),
-            "the readiness document holds login material"
-        );
-    }
-    let metadata = fs::symlink_metadata(&path).unwrap();
-    assert_eq!(metadata.mode() & 0o7777, 0o600);
-    assert_eq!(
-        ReadinessDocument::load(&path).unwrap().as_ref(),
-        Some(&document)
-    );
-    assert_eq!(
-        document
-            .login(AgentLoginProvider::Codex)
-            .and_then(LoginReadiness::installation),
-        Some(&installation)
-    );
-}
-
-#[test]
-fn every_readiness_state_round_trips_and_a_missing_document_is_none() {
-    let state = state_directory();
-    let path = readiness_path(&state.path().join("state.json"));
-    assert_eq!(ReadinessDocument::load(&path), Ok(None));
-
-    let validator = validator();
-    for (state, _) in [
-        (AgentLoginState::Ready, None),
-        (
-            AgentLoginState::NotAuthorized,
-            Some(RecordedLogin::Named(AGENT_LOGIN_ID.to_owned())),
-        ),
-        (AgentLoginState::Revoked, None),
-        (
-            AgentLoginState::ForeignLogin,
-            Some(RecordedLogin::Named(AGENT_LOGIN_ID.to_owned())),
-        ),
-        (AgentLoginState::UnsupportedTarget, None),
-        (AgentLoginState::StaleGeneration, None),
-        (AgentLoginState::CloudUnavailable, None),
-        (AgentLoginState::InstallFailed, None),
-    ] {
-        let document = ReadinessDocument {
-            sign_ins: Vec::new(),
-            updated_at: time(1_794_445_200),
-            codex: Some(LoginReadiness {
-                provider: AgentLoginProvider::Codex,
-                state,
-                checked_at: None,
-                login: None,
-                last_use: None,
-                source: None,
-            }),
-            logins: Vec::new(),
-            unknown: Vec::new(),
-            declarations: Vec::new(),
-        };
-        document.write(&path).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert!(validator.is_valid(&value), "{value}");
-        assert_eq!(ReadinessDocument::load(&path), Ok(Some(document)));
-    }
-    let entries = fs::read_dir(state.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect::<Vec<_>>();
-    assert_eq!(entries, [READINESS_FILE]);
-}
-
-#[test]
-fn the_last_use_of_an_install_round_trips_beside_it_and_only_there() {
-    let state = state_directory();
-    let path = readiness_path(&state.path().join("state.json"));
-    let validator = validator();
-    let installation = Installation {
-        agent_login_id: AGENT_LOGIN_ID.to_owned(),
-        generation: 2,
-        installed_at: time(1_794_444_900),
-        installed_path: crate::agent_login::codex::auth_path(
-            &LoginDirectory::beside(&path),
-            AGENT_LOGIN_ID,
-        )
-        .unwrap(),
-    };
-    for (outcome, resets_at) in [
-        (UseOutcome::Accepted, None),
-        (UseOutcome::Refused, None),
-        (UseOutcome::Exhausted, None),
-        (UseOutcome::Exhausted, Some(time(1_794_448_800))),
-    ] {
-        let document = ReadinessDocument {
-            sign_ins: Vec::new(),
-            updated_at: time(1_794_445_200),
-            codex: None,
-            logins: vec![LoginReadiness {
-                provider: AgentLoginProvider::Codex,
-                state: AgentLoginState::Ready,
-                checked_at: None,
-                login: Some(RecordedLogin::Installed(installation.clone())),
-                last_use: Some(LastUse {
-                    outcome,
-                    at: time(1_794_445_080),
-                    resets_at,
-                }),
-                source: None,
-            }],
-            unknown: Vec::new(),
-            declarations: Vec::new(),
-        };
-        document.write(&path).unwrap();
-
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert!(validator.is_valid(&value), "{value}");
-        assert_eq!(
-            value["logins"][0]["lastUse"],
-            serde_json::to_value(outcome).unwrap()
-        );
-        assert_eq!(value["logins"][0]["lastUseAt"], "2026-11-12T00:58:00Z");
-        assert_eq!(ReadinessDocument::load(&path), Ok(Some(document.clone())));
-        // The control socket reports the last use with its time, but not
-        // where the install is.
-        let reported = serde_json::to_value(document.reported().unwrap()).unwrap();
-        let entry = &reported["logins"][0];
-        let resets_at = resets_at.map(|_| serde_json::json!("2026-11-12T02:00:00Z"));
-        assert_eq!(value["logins"][0].get("resetsAt"), resets_at.as_ref());
-        assert_eq!(entry.get("resetsAt"), resets_at.as_ref());
-        assert_eq!(
-            entry["lastUse"],
-            serde_json::to_value(outcome).unwrap(),
-            "{reported}"
-        );
-        assert_eq!(entry["lastUseAt"], "2026-11-12T00:58:00Z", "{reported}");
-        assert!(entry.get("installedPath").is_none(), "{reported}");
-    }
-
-    let installed = serde_json::json!({
-        "state": "delivered",
-        "credentialId": AGENT_LOGIN_ID,
-        "generation": 2,
-        "installedAt": "2026-11-12T00:55:00Z",
-    });
-    let with = |entry: &serde_json::Value, members: serde_json::Value| {
-        let mut entry = entry.clone();
-        entry
-            .as_object_mut()
-            .unwrap()
-            .extend(members.as_object().unwrap().clone());
-        entry
-    };
-    for entry in [
-        // Without an install.
-        serde_json::json!({
-                "state": "delivered",
-            "credentialId": AGENT_LOGIN_ID,
-            "lastUse": "refused",
-            "lastUseAt": "2026-11-12T00:58:00Z",
-        }),
-        // Without its time, or a time without a use.
-        with(&installed, serde_json::json!({"lastUse": "accepted"})),
-        with(
-            &installed,
-            serde_json::json!({"lastUseAt": "2026-11-12T00:58:00Z"}),
-        ),
-        // A use the runner does not record.
-        with(
-            &installed,
-            serde_json::json!({"lastUse": "expired", "lastUseAt": "2026-11-12T00:58:00Z"}),
-        ),
-        with(
-            &installed,
-            serde_json::json!({
-                "lastUse": "accepted",
-                "lastUseAt": "2026-11-12T00:58:00Z",
-                "resetsAt": "2026-11-12T02:00:00Z"
-            }),
-        ),
-    ] {
-        let written = serde_json::json!({
-            "schemaVersion": 3,
-            "signIns": [],
-            "updatedAt": "2026-11-12T01:00:00Z",
-            "providers": [],
-            "logins": [entry],
-        });
-        assert!(!validator.is_valid(&written), "{written}");
-        let _ = fs::remove_file(&path);
-        fs::write(&path, serde_json::to_vec(&written).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(
-            ReadinessDocument::load(&path),
-            Err(ReadinessError::Invalid),
-            "{written}"
-        );
-    }
-}
-
-#[test]
 fn an_entry_for_a_provider_this_build_does_not_know_survives_a_rewrite_verbatim() {
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
@@ -296,11 +51,9 @@ fn an_entry_for_a_provider_this_build_does_not_know_survives_a_rewrite_verbatim(
     });
     let written = serde_json::json!({
         "schemaVersion": 3,
-        "logins": [],
         "signIns": [],
         "updatedAt": "2026-11-12T00:50:00Z",
         "providers": [
-            {"provider": "codex", "state": "revoked"},
             gemini,
             {"provider": "github", "state": "not_delivered"},
         ],
@@ -311,19 +64,7 @@ fn an_entry_for_a_provider_this_build_does_not_know_survives_a_rewrite_verbatim(
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let mut document = ReadinessDocument::load(&path).unwrap().unwrap();
-    assert_eq!(
-        document.codex,
-        Some(LoginReadiness {
-            provider: AgentLoginProvider::Codex,
-            state: AgentLoginState::Revoked,
-            checked_at: None,
-            login: None,
-            last_use: None,
-            source: None,
-        })
-    );
     document.updated_at = time(1_794_445_200);
-    document.codex.as_mut().unwrap().state = AgentLoginState::NotAuthorized;
     document.write(&path).unwrap();
 
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -340,51 +81,6 @@ fn an_entry_for_a_provider_this_build_does_not_know_survives_a_rewrite_verbatim(
     // The control socket's providers are closed: the entry is not reported.
     let reported = document.reported().expect("the reported readiness");
     assert_eq!(reported.providers.len(), entries.len() - 1);
-}
-
-#[test]
-fn rewriting_readiness_drops_the_selected_flag_and_legacy_claude_code_entry() {
-    let state = state_directory();
-    let path = readiness_path(&state.path().join("state.json"));
-    write_raw(
-        &path,
-        &serde_json::json!({
-            "schemaVersion": 3,
-            "logins": [],
-            "signIns": [],
-            "updatedAt": "2026-11-12T01:00:00Z",
-            "providers": [
-                {
-                    "provider": "codex", "state": "not_authorized",
-                    "checkedAt": "2026-11-12T01:00:00Z", "selected": true,
-                },
-                {
-                    "provider": "claude_code", "state": "foreign_login",
-                    "checkedAt": "2026-11-12T01:00:00Z", "selected": false,
-                },
-            ],
-        }),
-    );
-
-    let document = ReadinessDocument::load(&path).unwrap().unwrap();
-
-    let codex = document.login(AgentLoginProvider::Codex).unwrap();
-    assert_eq!(codex.state, AgentLoginState::NotAuthorized);
-    assert_eq!(codex.login, None);
-    assert!(document.login(AgentLoginProvider::ClaudeCode).is_none());
-    document.write(&path).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert!(validator().is_valid(&value), "{value}");
-    for entry in value["providers"].as_array().unwrap() {
-        assert!(entry.get("selected").is_none(), "{value}");
-        assert_ne!(entry["provider"], "claude_code", "{value}");
-    }
-    assert_eq!(ReadinessDocument::load(&path), Ok(Some(document.clone())));
-    let reported = serde_json::to_value(document.reported().unwrap()).unwrap();
-    for entry in reported["providers"].as_array().unwrap() {
-        assert!(entry.get("selected").is_none(), "{reported}");
-        assert_ne!(entry["provider"], "claude_code", "{reported}");
-    }
 }
 
 #[test]
@@ -444,15 +140,13 @@ fn reading_rejects_a_bad_record() {
     };
     for providers in [
         serde_json::json!([{"provider": "codex", "state": "not_delivered"}]),
-        serde_json::json!([{"provider": "codex", "state": "needs_attention"}]),
-        serde_json::json!([{"provider": "codex", "state": "delivered", "credentialId": GRANT_ID}]),
         serde_json::json!([{"provider": "gemini", "state": "delivered", "expiresAt": "2026-11-12T09:00:00Z"}]),
         // A ready OAuth entry without what was issued, or another state
         // with it.
         github(serde_json::json!({"state": "delivered"})),
         github(serde_json::json!({"state": "revoked", "credentialId": GRANT_ID})),
         github(serde_json::json!({"state": "not_authorized", "generation": 1})),
-        // An installable provider's state, a malformed grant, a second entry.
+        // A retired state, a malformed grant, a duplicate provider.
         github(serde_json::json!({"state": "foreign_login"})),
         github(serde_json::json!({"state": "stale_generation"})),
         ready_with(serde_json::json!({"credentialId": AGENT_LOGIN_ID})),
@@ -469,13 +163,7 @@ fn reading_rejects_a_bad_record() {
             serde_json::json!({"installedPath": "/var/lib/um-runner/.runner-agent-login/github.token"}),
         ),
         ready_with(serde_json::json!({"accessToken": "synthetic-grant-access-token"})),
-        serde_json::json!([{"provider": "codex", "state": "delivered", "generation": 1}]),
-        serde_json::json!([
-            {"provider": "codex", "state": "delivered"},
-            {"provider": "codex", "state": "revoked"},
-        ]),
-        serde_json::json!([{"provider": "codex", "state": "delivered", "material": "x"}]),
-        serde_json::json!([{"provider": "codex", "state": "awaiting_consent"}]),
+        serde_json::json!([{"provider": "claude_code", "state": "revoked"}]),
         serde_json::json!([{"provider": "Gemini", "state": "delivered"}]),
         serde_json::json!([{"provider": "gemini", "state": "delivered", "generation": 1}]),
         serde_json::json!([{"provider": "gemini", "state": "delivered", "material": "x"}]),
@@ -486,7 +174,6 @@ fn reading_rejects_a_bad_record() {
     ] {
         write(serde_json::json!({
             "schemaVersion": 3,
-            "logins": [],
             "signIns": [],
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": providers,
@@ -515,8 +202,6 @@ fn with_grants(grants: impl IntoIterator<Item = GrantReadiness>) -> ReadinessDoc
     let mut document = ReadinessDocument {
         sign_ins: Vec::new(),
         updated_at: time(1_794_445_200),
-        codex: None,
-        logins: Vec::new(),
         unknown: Vec::new(),
         declarations: Vec::new(),
     };
@@ -643,35 +328,23 @@ fn an_oauth_entry_with_its_run_and_end_survives_a_write_and_a_load_unchanged() {
 }
 
 #[test]
-fn each_entrys_source_survives_a_write_and_a_load_and_an_oauth_ones_only_beside_its_run() {
+fn an_oauth_entrys_source_survives_a_write_and_load_only_beside_its_run() {
     let state = state_directory();
     let path = readiness_path(&state.path().join("state.json"));
-    let mut document = with_grants([GrantReadiness {
+    let document = with_grants([GrantReadiness {
         source: Some(CredentialSource::Credential),
         ..ended_github()
     }]);
-    document.codex = Some(LoginReadiness {
-        provider: AgentLoginProvider::Codex,
-        state: AgentLoginState::ForeignLogin,
-        checked_at: Some(time(1_794_445_200)),
-        login: None,
-        last_use: None,
-        source: Some(CredentialSource::Host),
-    });
-
     document.write(&path).unwrap();
 
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(validator().is_valid(&value), "{value}");
-    assert_eq!(value["providers"][0]["source"], "host", "{value}");
-    assert_eq!(value["providers"][1]["source"], "credential", "{value}");
-    assert!(value["providers"][2].get("source").is_none(), "{value}");
+    assert_eq!(value["providers"][0]["source"], "credential", "{value}");
+    assert!(value["providers"][1].get("source").is_none(), "{value}");
     assert_eq!(ReadinessDocument::load(&path), Ok(Some(document.clone())));
-    // The control socket reports each beside its state.
     let reported = serde_json::to_value(document.reported().unwrap()).unwrap();
-    assert_eq!(reported["providers"][0]["source"], "host", "{reported}");
     assert_eq!(
-        reported["providers"][1]["source"], "credential",
+        reported["providers"][0]["source"], "credential",
         "{reported}"
     );
 
@@ -679,7 +352,6 @@ fn each_entrys_source_survives_a_write_and_a_load_and_an_oauth_ones_only_beside_
     // read nor written.
     let unrun = serde_json::json!({
         "schemaVersion": 3,
-        "logins": [],
         "signIns": [],
         "updatedAt": "2026-11-12T01:00:00Z",
         "providers": [{
@@ -876,20 +548,6 @@ fn only_githubs_entry_names_an_installation_or_the_organization_source() {
             "{refused:?}"
         );
     }
-    // Nor does a coding agent's.
-    let mut codex = with_grants([]);
-    codex.logins.push(LoginReadiness {
-        provider: AgentLoginProvider::Codex,
-        state: AgentLoginState::NotAuthorized,
-        checked_at: Some(time(1_794_445_200)),
-        login: None,
-        last_use: None,
-        source: Some(CredentialSource::OrgIntegration),
-    });
-    assert_eq!(
-        codex.write(&path),
-        Err(ReadinessError::WriteFailed(io::ErrorKind::InvalidData))
-    );
 }
 
 #[test]
@@ -899,7 +557,6 @@ fn a_run_or_an_end_is_refused_without_a_check_time_or_beside_an_installable_entr
     let document = |entry: serde_json::Value| {
         serde_json::json!({
             "schemaVersion": 3,
-            "logins": [],
             "signIns": [],
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [entry],
@@ -1012,7 +669,6 @@ fn an_oauth_entry_an_earlier_release_wrote_as_selected_loads_and_is_written_with
         &path,
         &serde_json::json!({
             "schemaVersion": 3,
-            "logins": [],
             "signIns": [],
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [
@@ -1060,7 +716,7 @@ fn earlier_readiness_is_invalid_for_current_consumers() {
     let fixture = cli_root().join("tests/fixtures/runner-credentials/v1/readiness.json");
     let v1 = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
     let v2 = serde_json::json!({"schemaVersion": 2, "updatedAt": "2026-11-12T01:00:00Z", "providers": []});
-    let v3 = serde_json::json!({"schemaVersion": 3, "updatedAt": "2026-11-12T01:00:00Z", "providers": [], "signIns": []});
+    let v3 = serde_json::json!({"schemaVersion": 3, "updatedAt": "2026-11-12T01:00:00Z", "providers": [], "signIns": [], "logins": []});
     for legacy in [v1, v2, v3] {
         write_raw(&path, &legacy);
         assert_eq!(ReadinessDocument::load(&path), Err(ReadinessError::Invalid));
@@ -1158,7 +814,6 @@ fn recording_an_oauth_entry_replaces_the_providers_last_and_keeps_the_rest() {
         &path,
         &serde_json::json!({
             "schemaVersion": 3,
-            "logins": [],
             "signIns": [],
             "updatedAt": "2026-11-12T01:00:00Z",
             "providers": [gemini, {"provider": "linear", "state": "revoked"}],

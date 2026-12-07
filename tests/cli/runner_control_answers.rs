@@ -142,9 +142,6 @@ fn show_draws_the_log_path_directly_below_uptime() {
 fn sync_refuses_invalid_credential_answers() {
     for path in [
         "invalid/credential-last-use-at-without-last-use.json",
-        "invalid/credential-last-use-without-install.json",
-        "invalid/credential-org-integration-on-codex.json",
-        "invalid/credentials-unanswered-check-unknown-cause.json",
         "invalid/credentials-with-installed-path.json",
         "invalid/brokered-credential-installation-not-delivered.json",
         "invalid/brokered-credential-installation-on-gitlab.json",
@@ -240,46 +237,29 @@ fn drain_refuses_a_drained_answer_with_an_extra_member() {
 }
 
 #[test]
-fn sync_reports_readiness_actions_and_only_fails_for_agent_logins() {
-    for (provider, state, action, exit) in [
-        ("codex", "unsupported_target", "check_target", 1),
-        ("codex", "install_failed", "sync_runner", 1),
-        ("codex", "stale_generation", "sync_runner", 1),
-        ("github", "install_failed", "sync_runner", 0),
+fn sync_reports_oauth_readiness_actions_and_exits_zero() {
+    for (state, action) in [
+        ("unsupported_target", "check_target"),
+        ("install_failed", "sync_runner"),
     ] {
         let mut entry = serde_json::json!({
-            "provider": provider,
+            "provider": "github",
             "state": state,
             "checkedAt": "2026-11-12T01:00:00Z",
         });
-        if provider == "codex" {
-            entry["credentialId"] = "agl_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-        }
         let output = ask(
             "sync",
             synced_with(serde_json::json!([entry])),
             &["--json"],
             "valid/sync-credentials-request.json",
         );
-        assert_eq!(
-            output.status.code(),
-            Some(exit),
-            "{provider}/{state}: {output:?}"
-        );
-        let document: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|error| panic!("{provider}/{state}: {error}: {output:?}"));
+        assert!(output.status.success(), "{state}: {output:?}");
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         entry["runnerState"] = "not_delivered".into();
         entry["nextAction"] = action.into();
-        let credentials = &document["credentials"];
-        if provider == "codex" {
-            let mut login = entry.clone();
-            login.as_object_mut().unwrap().remove("checkedAt");
-            login.as_object_mut().unwrap().remove("provider");
-            assert_eq!(credentials["logins"], serde_json::json!([login]));
-            entry.as_object_mut().unwrap().remove("credentialId");
-        } else {
-            assert_eq!(credentials["logins"], serde_json::json!([]));
-        }
-        assert_eq!(credentials["providers"], serde_json::json!([entry]));
+        assert_eq!(
+            document["credentials"]["providers"],
+            serde_json::json!([entry])
+        );
     }
 }

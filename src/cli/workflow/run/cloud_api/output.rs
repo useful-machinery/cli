@@ -778,7 +778,7 @@ pub(crate) fn write_credential_wait(
                 },
                 (Host, _) => writeln!(out, "    Sign in to {provider} on the runner's host.")?,
                 (Member | Org, Exhausted) => {}
-                (Member, _) if provider_name == "claude_code" => writeln!(
+                (Member, _) if matches!(provider_name, "claude_code" | "codex") => writeln!(
                     out,
                     "    useful account credential reconnect {provider} --runner {runner}"
                 )?,

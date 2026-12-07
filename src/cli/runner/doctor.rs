@@ -122,17 +122,12 @@ fn write_agent_login_details(
     output: &mut impl Write,
     details: &std::collections::BTreeMap<String, String>,
 ) -> io::Result<()> {
-    let providers = AgentLoginProvider::ALL
+    for provider in AgentLoginProvider::ALL
         .into_iter()
-        .map(|provider| (provider.as_str(), None));
-    let logins = details
-        .keys()
-        .map(String::as_str)
-        .filter(|id| useful_support::valid_typed_id(id, "agl_"))
-        .map(|id| ("codex", Some(id)));
-    for (provider, id) in providers.chain(logins) {
-        let key = id.unwrap_or(provider);
-        let detail = |suffix: &str| details.get(&format!("{key}_{suffix}"));
+        .filter(|provider| provider.is_brokered())
+    {
+        let provider = provider.as_str();
+        let detail = |suffix: &str| details.get(&format!("{provider}_{suffix}"));
         let runner_state = detail("runner_state").and_then(|value| {
             RunnerCredentialState::ALL
                 .into_iter()
@@ -150,18 +145,12 @@ fn write_agent_login_details(
             runner_state,
             next_action,
         };
-        let step = super::sync::runner_step(
-            status,
-            id.map(|id| super::sync::Login {
-                provider,
-                id: Some(id),
-            }),
-        );
-        let label = id.map_or_else(
-            || format!("{provider} credential"),
-            |id| format!("{provider} {id}"),
-        );
-        writeln!(output, "  {label}: {}", status.text(step.as_deref()))?;
+        let step = super::sync::runner_step(status);
+        writeln!(
+            output,
+            "  {provider} credential: {}",
+            status.text(step.as_deref())
+        )?;
     }
     Ok(())
 }
@@ -331,11 +320,11 @@ mod tests {
     fn a_login_to_reconnect_names_the_member_command_and_its_argument() {
         let report = Report {
             results: vec![result(
-                "agent.login.fixture",
-                "Login fixture",
+                "credentials.readiness",
+                "Credential readiness",
                 BTreeMap::from([
-                    ("codex_runner_state".to_owned(), "refused".to_owned()),
-                    ("codex_next_action".to_owned(), "reconnect".to_owned()),
+                    ("gitlab_runner_state".to_owned(), "refused".to_owned()),
+                    ("gitlab_next_action".to_owned(), "reconnect".to_owned()),
                 ]),
             )],
             not_run: Vec::new(),

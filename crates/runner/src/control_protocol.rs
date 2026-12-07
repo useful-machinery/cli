@@ -4,7 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use useful_execution::ClaudeCodeCloudProvider;
-use useful_support::{CredentialStatus, NextAction, RunnerCredentialState, is_identifier, utc_now};
+use useful_support::{CredentialStatus, NextAction, RunnerCredentialState, is_identifier};
 
 use super::enrollment::{parse_rfc3339, present};
 
@@ -165,9 +165,10 @@ pub struct StatusSnapshot {
     pub assignment_counts: AssignmentCounts,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_connection_failure: Option<ConnectionFailure>,
-    /// Each provider's readiness, once the runner has set up credentials.
+    /// Credential readiness once the runner has set it up. Boxed to keep the control
+    /// response compact.
     #[serde(rename = "credentials", skip_serializing_if = "Option::is_none")]
-    pub agent_logins: Option<AgentLoginReadiness>,
+    pub agent_logins: Option<Box<AgentLoginReadiness>>,
     /// Each run the runner holds that has not ended, the working ones first and then in
     /// the order the runner took them. Omitted when empty, so a `useful runner status`
     /// that predates it reads a serving process that holds no run, and absent from the
@@ -290,60 +291,23 @@ pub enum AgentLoginState {
     Ready,
     NotAuthorized,
     Revoked,
-    ForeignLogin,
     UnsupportedTarget,
-    StaleGeneration,
     CloudUnavailable,
     InstallFailed,
     NotDelivered,
     /// Cloud refused an OAuth provider's token because its grant needs the
-    /// member's consent again; never an agent login's state.
+    /// member's consent again.
     NeedsAttention,
 }
 
 impl AgentLoginState {
-    /// Whether an agent login's provider is, or may be, authorized for the
-    /// runner without its login being ready: every state but `delivered`, the
-    /// two Cloud answers that no login is authorized, and the brokered
-    /// providers' `not_delivered`. `cloud_unavailable` counts: a runner
-    /// records it only for a provider it last knew as authorized or
-    /// installed. `foreign_login` counts too, though it fails nothing
-    /// (`fails_readiness`).
-    pub const fn authorized_not_ready(self) -> bool {
-        !matches!(
-            self,
-            Self::Ready | Self::NotAuthorized | Self::Revoked | Self::NotDelivered
-        )
-    }
-
-    /// Whether an agent login's provider in the state fails readiness: it is
-    /// authorized and not ready, and not in `foreign_login`, where the
-    /// host's own login is in use.
-    pub const fn fails_readiness(self) -> bool {
-        self.authorized_not_ready() && !matches!(self, Self::ForeignLogin)
-    }
-
-    /// Whether an OAuth provider's entry may hold the state: every state
-    /// but the two only an installed agent login has.
-    pub const fn held_by_grant(self) -> bool {
-        !matches!(self, Self::ForeignLogin | Self::StaleGeneration)
-    }
-
-    /// Whether an agent login's entry may hold the state: every state
-    /// but the two only an OAuth provider has.
-    pub const fn held_by_login(self) -> bool {
-        !matches!(self, Self::NotDelivered | Self::NeedsAttention)
-    }
-
     /// The state's name on the wire.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "delivered",
             Self::NotAuthorized => "not_authorized",
             Self::Revoked => "revoked",
-            Self::ForeignLogin => "foreign_login",
             Self::UnsupportedTarget => "unsupported_target",
-            Self::StaleGeneration => "stale_generation",
             Self::CloudUnavailable => "cloud_unavailable",
             Self::InstallFailed => "install_failed",
             Self::NotDelivered => "not_delivered",
@@ -357,7 +321,7 @@ impl AgentLoginState {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialMode {
-    /// Cloud's agent logins and grants are the runner's credentials.
+    /// The runner uses Cloud-issued credentials.
     Cloud,
     /// The runner's host provides its credentials.
     Host,
@@ -387,11 +351,10 @@ impl From<useful_runner_protocol::CredentialMode> for CredentialMode {
 #[serde(rename_all = "snake_case")]
 pub enum CredentialSource {
     /// The runner's host provides it: the service environment carries an
-    /// OAuth provider's names, or the service has a coding agent's login of
-    /// its own.
+    /// OAuth provider's names.
     Host,
     /// A member's grant provides it: the token an assignment was issued and
-    /// holds, or the agent login the runner keeps and offers.
+    /// holds.
     Credential,
     /// For `github`, the organization's GitHub App installation: the token
     /// an assignment was issued under that installation and holds.
@@ -424,26 +387,21 @@ pub enum AgentLoginUse {
     Exhausted,
 }
 
-/// One provider's readiness as the control socket returns it: the readiness
-/// document's entry without the path of the install. An OAuth provider's
-/// entry carries, while `ready`, the grant, or for `github` the connection
-/// authorization, the generation and expiry of the token issued, and the run
-/// of its assignment and when that ended where the document records them,
-/// never the token.
+/// One OAuth provider's readiness as the control socket returns it. While delivered, it
+/// identifies the grant or GitHub installation, the token's generation and expiry, and the
+/// assignment's run and end when recorded.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProviderReadiness {
     pub provider: AgentLoginProvider,
     pub state: AgentLoginState,
-    /// The coding agent's credential or the credential a token was issued from.
+    /// The credential a token was issued from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub installed_at: Option<String>,
     /// The installation `github`'s `ready` token was issued
     /// under, in place of a credential ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -455,17 +413,6 @@ pub struct ProviderReadiness {
     /// accepted from a serving process of that release, and never written.
     #[serde(default, rename = "selected", skip_serializing)]
     pub(crate) earlier_selection: EarlierSelection,
-    /// How the provider answered the last use of the login
-    /// installed; only ever beside an install.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_use: Option<AgentLoginUse>,
-    /// When that last use was; only ever beside a last use, and absent
-    /// where a serving process that predates it answers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_use_at: Option<String>,
-    /// When the provider said its usage limit resets, if reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resets_at: Option<String>,
     /// The run of the assignment an OAuth provider's entry was recorded for;
     /// only beside a check time, and absent where a serving process that
     /// predates it answers.
@@ -477,10 +424,7 @@ pub struct ProviderReadiness {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
     /// Where the provider's credential comes from, as the readiness document
-    /// records it: a coding agent's as of the last setup pass, an OAuth
-    /// provider's for the run of `run_id`, beside which alone it is
-    /// recorded; absent for a provider neither the host nor a grant
-    /// provides, and where a serving process that predates it answers.
+    /// records it for the assignment named by `run_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<CredentialSource>,
 }
@@ -499,40 +443,15 @@ impl<'de> Deserialize<'de> for EarlierSelection {
 }
 
 impl ProviderReadiness {
-    /// The provider's credential state and next action on the runner. An OAuth
-    /// provider's `delivered` projects as `ready` while its assignment runs, since no
-    /// use of a grant token is recorded, and `unverified` once that has
-    /// ended, which says nothing of the next one; any other state of its
-    /// entry is projected as an agent login's is.
+    /// Projects the credential state and next action. A delivered token is ready while its
+    /// assignment runs and unverified once the assignment has ended.
     pub fn credential_status(&self) -> CredentialStatus {
-        self.credential_status_at(utc_now())
-    }
-
-    /// Projects the credential state and next action at the supplied time.
-    pub fn credential_status_at(&self, now: OffsetDateTime) -> CredentialStatus {
         let (runner_state, next_action) = match self.state {
-            AgentLoginState::Ready if self.provider.is_brokered() && self.ended_at.is_some() => {
+            AgentLoginState::Ready if self.ended_at.is_some() => {
                 (RunnerCredentialState::Unverified, NextAction::None)
             }
-            AgentLoginState::Ready if self.provider.is_brokered() => {
-                (RunnerCredentialState::Ready, NextAction::None)
-            }
-            AgentLoginState::Ready => match self.last_use {
-                Some(AgentLoginUse::Accepted) => (RunnerCredentialState::Ready, NextAction::None),
-                None => (RunnerCredentialState::Unverified, NextAction::None),
-                Some(AgentLoginUse::Refused) => {
-                    (RunnerCredentialState::Refused, NextAction::Reconnect)
-                }
-                Some(AgentLoginUse::Exhausted) if self.reset_pending(now) => {
-                    (RunnerCredentialState::Exhausted, NextAction::WaitForReset)
-                }
-                Some(AgentLoginUse::Exhausted) => {
-                    (RunnerCredentialState::Unverified, NextAction::None)
-                }
-            },
-            AgentLoginState::InstallFailed
-            | AgentLoginState::StaleGeneration
-            | AgentLoginState::CloudUnavailable => {
+            AgentLoginState::Ready => (RunnerCredentialState::Ready, NextAction::None),
+            AgentLoginState::InstallFailed | AgentLoginState::CloudUnavailable => {
                 (RunnerCredentialState::NotDelivered, NextAction::SyncRunner)
             }
             AgentLoginState::UnsupportedTarget => {
@@ -543,10 +462,6 @@ impl ProviderReadiness {
             | AgentLoginState::NotDelivered => {
                 (RunnerCredentialState::NotDelivered, NextAction::None)
             }
-            AgentLoginState::ForeignLogin => (
-                RunnerCredentialState::NotDelivered,
-                NextAction::ResolveServiceLogin,
-            ),
             AgentLoginState::NeedsAttention => {
                 (RunnerCredentialState::Refused, NextAction::Reconnect)
             }
@@ -556,46 +471,6 @@ impl ProviderReadiness {
             next_action,
         }
     }
-
-    /// The failure code of a provider Cloud authorized for the runner whose
-    /// login is not ready to use: its state when that fails readiness;
-    /// `refused` for a `delivered` login refused at its last use and
-    /// `exhausted` while a usage limit's reset is pending;
-    /// and `None` otherwise: `foreign_login`, where the host's own login is
-    /// in use, `not_authorized` and an OAuth provider's entry included,
-    /// which records one assignment's outcome and not the runner's.
-    pub fn failure_code(&self) -> Option<&'static str> {
-        self.failure_code_at(utc_now())
-    }
-
-    /// Judges readiness at the supplied time.
-    pub fn failure_code_at(&self, now: OffsetDateTime) -> Option<&'static str> {
-        if self.provider.is_brokered() {
-            None
-        } else if self.state.fails_readiness() {
-            Some(self.state.as_str())
-        } else if self.state == AgentLoginState::Ready {
-            match self.last_use {
-                Some(AgentLoginUse::Refused) => Some("refused"),
-                Some(AgentLoginUse::Exhausted) if self.reset_pending(now) => Some("exhausted"),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Whether the provider fails readiness: it has a failure code.
-    pub fn fails_readiness(&self, now: OffsetDateTime) -> bool {
-        self.failure_code_at(now).is_some()
-    }
-
-    fn reset_pending(&self, now: OffsetDateTime) -> bool {
-        self.resets_at
-            .as_deref()
-            .and_then(parse_rfc3339)
-            .is_none_or(|at| at > now)
-    }
 }
 
 /// The readiness the runner last recorded for each provider.
@@ -604,99 +479,10 @@ impl ProviderReadiness {
 pub struct AgentLoginReadiness {
     pub updated_at: String,
     pub providers: Vec<ProviderReadiness>,
-    pub logins: Vec<CodexLoginReadiness>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declarations: Vec<DeclarationReadiness>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sign_ins: Vec<SignInReadiness>,
-}
-
-/// One Codex credential, with installation details only while the runner holds it.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct CodexLoginReadiness {
-    pub credential_id: String,
-    pub state: AgentLoginState,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub generation: Option<u64>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub installed_at: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub last_use: Option<AgentLoginUse>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub last_use_at: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub resets_at: Option<String>,
-}
-
-impl CodexLoginReadiness {
-    pub fn failure_code_at(&self, now: OffsetDateTime) -> Option<&'static str> {
-        self.as_provider_readiness().failure_code_at(now)
-    }
-
-    pub fn as_provider_readiness(&self) -> ProviderReadiness {
-        ProviderReadiness {
-            provider: AgentLoginProvider::Codex,
-            state: self.state,
-            credential_id: Some(self.credential_id.clone()),
-            generation: self.generation,
-            checked_at: None,
-            installed_at: self.installed_at.clone(),
-            installation_id: None,
-            expires_at: None,
-            earlier_selection: EarlierSelection,
-            last_use: self.last_use,
-            last_use_at: self.last_use_at.clone(),
-            resets_at: self.resets_at.clone(),
-            run_id: None,
-            ended_at: None,
-            source: None,
-        }
-    }
-}
-
-pub(crate) const MAXIMUM_LOGINS: usize = 256;
-
-pub(crate) fn valid_codex_login_readiness(entries: &[CodexLoginReadiness]) -> bool {
-    let mut ids = BTreeSet::new();
-    entries.len() <= MAXIMUM_LOGINS
-        && entries.iter().all(|entry| {
-            useful_support::valid_typed_id(&entry.credential_id, "agl_")
-                && ids.insert(entry.credential_id.as_str())
-                && entry.state.held_by_login()
-                && (entry.state != AgentLoginState::Ready || entry.generation.is_some())
-                && entry.generation.is_some() == entry.installed_at.is_some()
-                && entry
-                    .generation
-                    .is_none_or(|generation| generation > 0 && i64::try_from(generation).is_ok())
-                && entry.installed_at.as_deref().is_none_or(valid_timestamp)
-                && entry.last_use.is_some() == entry.last_use_at.is_some()
-                && (entry.last_use.is_none() || entry.generation.is_some())
-                && entry.last_use_at.as_deref().is_none_or(valid_timestamp)
-                && entry.resets_at.as_deref().is_none_or(|at| {
-                    entry.last_use == Some(AgentLoginUse::Exhausted) && valid_timestamp(at)
-                })
-        })
 }
 
 /// What the runner reports about a sign-in without its directory or credentials.
@@ -705,6 +491,7 @@ pub(crate) fn valid_codex_login_readiness(entries: &[CodexLoginReadiness]) -> bo
 pub struct SignInReadiness {
     pub id: String,
     pub generation: u64,
+    pub provider: AgentLoginProvider,
     pub state: SignInState,
     #[serde(
         default,
@@ -749,6 +536,15 @@ impl SignInState {
 }
 
 impl SignInReadiness {
+    /// The name of the agent in sign-in output.
+    pub const fn provider_name(&self) -> &'static str {
+        match self.provider {
+            AgentLoginProvider::ClaudeCode => "Claude Code",
+            AgentLoginProvider::Codex => "Codex",
+            provider => provider.as_str(),
+        }
+    }
+
     pub fn failure_code_at(&self, now: OffsetDateTime) -> Option<&'static str> {
         if self.state == SignInState::SignedOut {
             return Some("signed_out");
@@ -779,6 +575,7 @@ pub(crate) fn valid_sign_in_readiness(entries: &[SignInReadiness]) -> bool {
                 && ids.insert(entry.id.as_str())
                 && entry.generation > 0
                 && i64::try_from(entry.generation).is_ok()
+                && !entry.provider.is_brokered()
                 && entry.login_expires_at.as_deref().is_none_or(|expires_at| {
                     entry.state == SignInState::SignedIn && valid_timestamp(expires_at)
                 })
@@ -837,7 +634,7 @@ pub(crate) fn valid_declaration_readiness(declarations: &[DeclarationReadiness])
         })
 }
 
-/// Why a check of an installed login gave no answer.
+/// Why a declared host credential's check gave no answer.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentLoginCheckCause {
@@ -864,22 +661,10 @@ impl AgentLoginCheckCause {
     }
 }
 
-/// An installed login whose check in the setup gave no answer, with
-/// why.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct UnansweredCheck {
-    pub provider: AgentLoginProvider,
-    pub cause: AgentLoginCheckCause,
-}
-
-/// The `synced` answer: the readiness the setup recorded, each login whose
-/// check in that setup gave no answer, and the credential mode the setup
-/// went by, none where it went by none.
+/// The readiness the setup recorded and the credential mode it used.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyncedAgentLogins {
     pub readiness: AgentLoginReadiness,
-    pub unanswered_checks: Vec<UnansweredCheck>,
     pub credential_mode: Option<CredentialMode>,
 }
 
@@ -919,8 +704,6 @@ enum EncodedResponse<'a> {
         outcome: &'static str,
         #[serde(rename = "credentials")]
         agent_logins: &'a AgentLoginReadiness,
-        #[serde(rename = "unansweredChecks", skip_serializing_if = "<[_]>::is_empty")]
-        unanswered_checks: &'a [UnansweredCheck],
         #[serde(rename = "credentialMode", skip_serializing_if = "Option::is_none")]
         credential_mode: Option<CredentialMode>,
     },
@@ -945,8 +728,6 @@ struct DecodedResponse {
     credential_id: Option<String>,
     #[serde(rename = "credentials", default, deserialize_with = "present")]
     agent_logins: Option<AgentLoginReadiness>,
-    #[serde(default, deserialize_with = "present")]
-    unanswered_checks: Option<Vec<UnansweredCheck>>,
     #[serde(default, deserialize_with = "present")]
     credential_mode: Option<CredentialMode>,
     #[serde(default, deserialize_with = "present")]
@@ -1129,7 +910,6 @@ pub(crate) fn encode_response(response: &Response) -> Result<Vec<u8>, ProtocolFa
             schema_version: 1,
             outcome: "synced",
             agent_logins: &synced.readiness,
-            unanswered_checks: &synced.unanswered_checks,
             credential_mode: synced.credential_mode,
         },
         Response::Error(error) => EncodedResponse::Error {
@@ -1165,44 +945,29 @@ pub(crate) fn decode_response(bytes: &[u8]) -> Result<Response, ProtocolFailure>
         response.status,
         response.credential_id,
         response.agent_logins,
-        response.unanswered_checks,
         response.credential_mode,
         response.error,
     ) {
-        ("ok", Some(status), None, None, None, None, None) if valid_status(&status) => {
+        ("ok", Some(status), None, None, None, None) if valid_status(&status) => {
             Ok(Response::Status(status))
         }
-        ("drained", None, None, None, None, None, None) => Ok(Response::Drained),
-        ("reloaded", None, Some(credential_id), None, None, None, None)
+        ("drained", None, None, None, None, None) => Ok(Response::Drained),
+        ("reloaded", None, Some(credential_id), None, None, None)
             if super::validation::valid_typed_id(&credential_id, "rrc_") =>
         {
             Ok(Response::Reloaded { credential_id })
         }
-        ("synced", None, None, Some(readiness), unanswered_checks, credential_mode, None)
-            if valid_readiness(&readiness)
-                && unanswered_checks
-                    .as_deref()
-                    .is_none_or(valid_unanswered_checks) =>
+        ("synced", None, None, Some(readiness), credential_mode, None)
+            if valid_readiness(&readiness) =>
         {
             Ok(Response::AgentLoginsSynced(SyncedAgentLogins {
                 readiness,
-                unanswered_checks: unanswered_checks.unwrap_or_default(),
                 credential_mode,
             }))
         }
-        ("error", None, None, None, None, None, Some(error)) => Ok(Response::Error(error)),
+        ("error", None, None, None, None, Some(error)) => Ok(Response::Error(error)),
         _ => Err(ProtocolFailure::Invalid),
     }
-}
-
-/// A `synced` answer's unanswered checks, when it carries the member: at
-/// least one, each of a different installable provider.
-fn valid_unanswered_checks(checks: &[UnansweredCheck]) -> bool {
-    let mut providers = BTreeSet::new();
-    !checks.is_empty()
-        && checks
-            .iter()
-            .all(|check| !check.provider.is_brokered() && providers.insert(check.provider))
 }
 
 fn valid_status(status: &StatusSnapshot) -> bool {
@@ -1221,7 +986,7 @@ fn valid_status(status: &StatusSnapshot) -> bool {
             .last_connected_at
             .as_deref()
             .is_none_or(valid_timestamp)
-        && status.agent_logins.as_ref().is_none_or(valid_readiness)
+        && status.agent_logins.as_deref().is_none_or(valid_readiness)
         && status.log_path.as_deref().is_none_or(valid_host_path)
         && status
             .disk
@@ -1273,36 +1038,10 @@ fn valid_readiness(readiness: &AgentLoginReadiness) -> bool {
             .all(|entry| providers.insert(entry.provider) && valid_provider_readiness(entry))
         && valid_declaration_readiness(&readiness.declarations)
         && valid_sign_in_readiness(&readiness.sign_ins)
-        && valid_codex_login_readiness(&readiness.logins)
 }
 
+/// An OAuth entry carries its issuer, generation and expiry exactly when delivered.
 fn valid_provider_readiness(entry: &ProviderReadiness) -> bool {
-    if entry.provider.is_brokered() {
-        return valid_grant_readiness(entry);
-    }
-    entry.state.held_by_login()
-        && entry.credential_id.is_none()
-        && entry.generation.is_none()
-        && entry.installed_at.is_none()
-        && entry.installation_id.is_none()
-        && entry.expires_at.is_none()
-        && entry.run_id.is_none()
-        && entry.ended_at.is_none()
-        && entry.source != Some(CredentialSource::OrgIntegration)
-        && entry.last_use.is_none()
-        && entry.last_use_at.is_none()
-        && entry.resets_at.is_none()
-        && entry.checked_at.as_deref().is_none_or(valid_timestamp)
-}
-
-/// An OAuth provider's entry: a state such an entry holds, with the
-/// generation, the expiry and exactly one of the grant and, on `github`'s
-/// entry alone, the installation exactly when `delivered`, a run and
-/// an end only beside a check time, `source` `org_integration` on `github`'s
-/// entry alone, and none of an agent login's members. The source and the
-/// kind of the ID are not tied: a switch during the run records the new ID
-/// beside the admission's source.
-fn valid_grant_readiness(entry: &ProviderReadiness) -> bool {
     let github = entry.provider == AgentLoginProvider::Github;
     let issued = match (
         &entry.credential_id,
@@ -1332,12 +1071,8 @@ fn valid_grant_readiness(entry: &ProviderReadiness) -> bool {
         }
         _ => return false,
     };
-    entry.state.held_by_grant()
+    entry.provider.is_brokered()
         && issued == (entry.state == AgentLoginState::Ready)
-        && entry.installed_at.is_none()
-        && entry.last_use.is_none()
-        && entry.last_use_at.is_none()
-        && entry.resets_at.is_none()
         && entry.checked_at.as_deref().is_none_or(valid_timestamp)
         && entry
             .run_id
@@ -1625,14 +1360,12 @@ pub struct OverviewConnection {
 pub struct OverviewAgentLogins {
     pub updated_at: String,
     pub providers: Vec<OverviewProviderReadiness>,
-    pub logins: Vec<CodexLoginReadiness>,
 }
 
 impl From<AgentLoginReadiness> for OverviewAgentLogins {
     fn from(readiness: AgentLoginReadiness) -> Self {
         Self {
             updated_at: readiness.updated_at,
-            logins: readiness.logins,
             providers: readiness
                 .providers
                 .into_iter()
@@ -1885,10 +1618,6 @@ fn valid_overview(overview: &Overview) -> bool {
             .is_none_or(valid_timestamp)
         && typed_if(&overview.current_credential_id, "rrc_")
         && typed_if(&overview.pending_credential_id, "rrc_")
-        && overview
-            .agent_logins
-            .as_ref()
-            .is_none_or(|readiness| valid_codex_login_readiness(&readiness.logins))
         && overview.assignment_counts.total().is_some()
         && overview.assignments.len() <= MAXIMUM_OVERVIEW_ASSIGNMENTS
         && overview.assignments.iter().all(|entry| {
@@ -3027,66 +2756,29 @@ mod tests {
     }
 
     fn readiness() -> AgentLoginReadiness {
-        let brokered = |provider| ProviderReadiness {
+        let providers = [
+            AgentLoginProvider::Github,
+            AgentLoginProvider::Gitlab,
+            AgentLoginProvider::Linear,
+        ]
+        .into_iter()
+        .map(|provider| ProviderReadiness {
             provider,
-            state: AgentLoginState::NotDelivered,
-            credential_id: None,
-            generation: None,
             checked_at: None,
-            installed_at: None,
-            installation_id: None,
-            expires_at: None,
-            earlier_selection: EarlierSelection,
-            last_use: None,
-            last_use_at: None,
-            resets_at: None,
-            run_id: None,
-            ended_at: None,
-            source: None,
-        };
+            ..grant_entry(AgentLoginState::NotDelivered)
+        })
+        .collect();
         AgentLoginReadiness {
-            logins: vec![CodexLoginReadiness {
-                credential_id: "agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                generation: Some(3),
-                installed_at: Some("2026-11-12T00:55:00Z".to_owned()),
-                state: AgentLoginState::Ready,
-                last_use: None,
-                last_use_at: None,
-                resets_at: None,
-            }],
             sign_ins: Vec::new(),
             updated_at: "2026-11-12T01:00:00Z".to_owned(),
             declarations: Vec::new(),
-            providers: vec![
-                ProviderReadiness {
-                    provider: AgentLoginProvider::Codex,
-                    state: AgentLoginState::Ready,
-                    credential_id: None,
-                    generation: None,
-                    checked_at: Some("2026-11-12T01:00:00Z".to_owned()),
-                    installed_at: None,
-                    installation_id: None,
-                    expires_at: None,
-                    earlier_selection: EarlierSelection,
-                    last_use: None,
-                    last_use_at: None,
-                    resets_at: None,
-                    run_id: None,
-                    ended_at: None,
-                    source: None,
-                },
-                brokered(AgentLoginProvider::Github),
-                brokered(AgentLoginProvider::Gitlab),
-                brokered(AgentLoginProvider::Linear),
-            ],
+            providers,
         }
     }
 
-    /// The `synced` answer carrying `readiness` and no unanswered check.
     fn synced(readiness: AgentLoginReadiness) -> Response {
         Response::AgentLoginsSynced(SyncedAgentLogins {
             readiness,
-            unanswered_checks: Vec::new(),
             credential_mode: None,
         })
     }
@@ -3132,7 +2824,7 @@ mod tests {
         // The control socket returns no path: an entry that names one is
         // neither valid nor decoded.
         value["credentials"]["providers"][0]["installedPath"] =
-            serde_json::Value::from("/var/lib/um-runner/.runner-agent-login/codex/auth.json");
+            serde_json::Value::from("/var/lib/um-runner/.runner-agent-login/github.token");
         assert!(!validator.is_valid(&value));
         let mut with_path = serde_json::to_vec(&value).unwrap();
         with_path.push(b'\n');
@@ -3140,11 +2832,12 @@ mod tests {
     }
 
     #[test]
-    fn synced_readiness_fits_the_closed_answer_at_login_and_sign_in_capacity() {
+    fn synced_readiness_fits_the_closed_answer_at_sign_in_capacity() {
         let timestamp = "2026-11-12T01:00:00.123456789+00:00";
         let sign_in = |index| SignInReadiness {
             id: format!("rsi_{index:026x}"),
             generation: i64::MAX as u64,
+            provider: AgentLoginProvider::ClaudeCode,
             state: SignInState::SignedIn,
             login_expires_at: Some(timestamp.to_owned()),
             last_use: Some(AgentLoginUse::Exhausted),
@@ -3153,17 +2846,6 @@ mod tests {
         };
         let mut readiness = readiness();
         readiness.sign_ins = (0..MAXIMUM_SIGN_INS).map(sign_in).collect();
-        readiness.logins = (0..MAXIMUM_LOGINS)
-            .map(|index| CodexLoginReadiness {
-                credential_id: format!("agl_{index:026x}"),
-                generation: Some(i64::MAX as u64),
-                state: AgentLoginState::Ready,
-                installed_at: Some(timestamp.to_owned()),
-                last_use: Some(AgentLoginUse::Exhausted),
-                last_use_at: Some(timestamp.to_owned()),
-                resets_at: Some(timestamp.to_owned()),
-            })
-            .collect();
         let response = synced(readiness.clone());
         let encoded = encode_response(&response).unwrap();
         assert_eq!(decode_response(&encoded), Ok(response));
@@ -3171,6 +2853,22 @@ mod tests {
         let validator = control_validator();
         let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(validator.is_valid(&value));
+        let mut invalid = value.clone();
+        invalid["credentials"]["signIns"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("provider");
+        assert!(!validator.is_valid(&invalid));
+        assert_eq!(
+            decode_response(&encoded_value(&invalid)),
+            Err(ProtocolFailure::Invalid)
+        );
+        invalid["credentials"]["signIns"][0]["provider"] = "github".into();
+        assert!(!validator.is_valid(&invalid));
+        assert_eq!(
+            decode_response(&encoded_value(&invalid)),
+            Err(ProtocolFailure::Invalid)
+        );
         value["credentials"]["signIns"][0]["installedPath"] = "/private/sign-in".into();
         assert!(!validator.is_valid(&value));
         assert_eq!(
@@ -3185,45 +2883,25 @@ mod tests {
     }
 
     #[test]
-    fn a_synced_answer_names_each_unanswered_check_by_provider_and_closed_cause() {
-        let response = Response::AgentLoginsSynced(SyncedAgentLogins {
-            readiness: readiness(),
-            unanswered_checks: vec![UnansweredCheck {
-                provider: AgentLoginProvider::Codex,
-                cause: AgentLoginCheckCause::TimedOut,
-            }],
-            credential_mode: None,
-        });
-        let encoded = encode_response(&response).unwrap();
-        assert_eq!(decode_response(&encoded), Ok(response));
+    fn sync_refuses_the_retired_readiness_fields() {
+        let encoded = encode_response(&synced(readiness())).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(
-            value["unansweredChecks"],
-            serde_json::json!([{"provider": "codex", "cause": "timed_out"}])
-        );
+        let mut logins = value.clone();
+        logins["credentials"]["logins"] = serde_json::json!([]);
+        let mut provider = value.clone();
+        provider["credentials"]["providers"][0]["provider"] = "codex".into();
+        provider["credentials"]["providers"][0]["state"] = "not_authorized".into();
+        let mut checks = value;
+        checks["unansweredChecks"] =
+            serde_json::json!([{"provider": "codex", "cause": "timed_out"}]);
 
-        // Absent when every check answered, and only then.
-        let answered = encode_response(&synced(readiness())).unwrap();
-        let answered: serde_json::Value = serde_json::from_slice(&answered).unwrap();
-        assert!(answered.get("unansweredChecks").is_none(), "{answered}");
-        for checks in [
-            serde_json::json!([]),
-            serde_json::json!([{"provider": "codex", "cause": "overloaded"}]),
-            serde_json::json!([{"provider": "github", "cause": "timed_out"}]),
-            serde_json::json!([
-                {"provider": "codex", "cause": "timed_out"},
-                {"provider": "codex", "cause": "start_failed"}
-            ]),
-            serde_json::json!([{"provider": "codex", "cause": "timed_out", "detail": "x"}]),
-        ] {
-            let mut invalid = answered.clone();
-            invalid["unansweredChecks"] = checks;
-            let mut bytes = serde_json::to_vec(&invalid).unwrap();
-            bytes.push(b'\n');
+        let validator = control_validator();
+        for previous in [logins, provider, checks] {
+            assert!(!validator.is_valid(&previous), "{previous}");
             assert_eq!(
-                decode_response(&bytes),
+                decode_response(&encoded_value(&previous)),
                 Err(ProtocolFailure::Invalid),
-                "{invalid}"
+                "{previous}"
             );
         }
     }
@@ -3237,14 +2915,10 @@ mod tests {
             state,
             generation: ready.then_some(4),
             checked_at: Some("2026-11-12T01:00:00Z".to_owned()),
-            installed_at: None,
             credential_id: ready.then(|| "pgr_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
             installation_id: None,
             expires_at: ready.then(|| "2026-11-12T09:00:00Z".to_owned()),
             earlier_selection: EarlierSelection,
-            last_use: None,
-            last_use_at: None,
-            resets_at: None,
             run_id: None,
             ended_at: None,
             source: None,
@@ -3268,7 +2942,7 @@ mod tests {
         let validator = control_validator();
         for state in GRANT_STATES {
             let mut readiness = readiness();
-            readiness.providers[1] = grant_entry(state);
+            readiness.providers[0] = grant_entry(state);
             let response = synced(readiness);
             let encoded = encode_response(&response).unwrap();
             assert_eq!(decode_response(&encoded), Ok(response), "{state:?}");
@@ -3288,36 +2962,35 @@ mod tests {
             ..grant_entry(AgentLoginState::Ready)
         };
         let mut carrying = readiness();
-        carrying.providers[1] = ended.clone();
+        carrying.providers[0] = ended.clone();
         let response = synced(carrying);
         let encoded = encode_response(&response).unwrap();
         assert_eq!(decode_response(&encoded), Ok(response));
         let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(validator.is_valid(&value), "{value}");
-        assert_eq!(value["credentials"]["providers"][1]["runId"], RUN_ID);
+        assert_eq!(value["credentials"]["providers"][0]["runId"], RUN_ID);
         assert_eq!(
-            value["credentials"]["providers"][1]["endedAt"],
+            value["credentials"]["providers"][0]["endedAt"],
             "2026-11-12T01:05:00Z"
         );
 
-        let codex = readiness().providers[0].clone();
         for (index, invalid) in [
             (
-                1,
+                0,
                 ProviderReadiness {
                     run_id: Some("asn_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
                     ..ended.clone()
                 },
             ),
             (
-                1,
+                0,
                 ProviderReadiness {
                     ended_at: Some("after the run".to_owned()),
                     ..ended.clone()
                 },
             ),
             (
-                1,
+                0,
                 ProviderReadiness {
                     checked_at: None,
                     ended_at: None,
@@ -3325,7 +2998,7 @@ mod tests {
                 },
             ),
             (
-                1,
+                0,
                 ProviderReadiness {
                     checked_at: None,
                     run_id: None,
@@ -3335,26 +3008,12 @@ mod tests {
             // A source is an assignment's, so one with no run is
             // refused.
             (
-                1,
+                0,
                 ProviderReadiness {
                     run_id: None,
                     ended_at: None,
                     source: Some(CredentialSource::Host),
                     ..ended.clone()
-                },
-            ),
-            (
-                0,
-                ProviderReadiness {
-                    run_id: Some(RUN_ID.to_owned()),
-                    ..codex.clone()
-                },
-            ),
-            (
-                0,
-                ProviderReadiness {
-                    ended_at: Some("2026-11-12T01:05:00Z".to_owned()),
-                    ..codex.clone()
                 },
             ),
         ] {
@@ -3398,7 +3057,7 @@ mod tests {
             },
         ] {
             let mut carrying = readiness();
-            carrying.providers[1] = github.clone();
+            carrying.providers[0] = github.clone();
             let response = synced(carrying);
             let encoded = encode_response(&response).unwrap();
             assert_eq!(decode_response(&encoded), Ok(response), "{github:?}");
@@ -3407,7 +3066,6 @@ mod tests {
         }
 
         let github = github_under_installation(CredentialSource::OrgIntegration);
-        let codex = readiness().providers[0].clone();
         for (index, invalid) in [
             (
                 1,
@@ -3457,20 +3115,6 @@ mod tests {
                         source: Some(CredentialSource::OrgIntegration),
                         ..grant_entry(AgentLoginState::NotDelivered)
                     }
-                },
-            ),
-            (
-                0,
-                ProviderReadiness {
-                    source: Some(CredentialSource::OrgIntegration),
-                    ..codex.clone()
-                },
-            ),
-            (
-                0,
-                ProviderReadiness {
-                    installation_id: Some(INSTALLATION_ID.to_owned()),
-                    ..codex.clone()
                 },
             ),
         ] {
@@ -3528,7 +3172,6 @@ mod tests {
             "invalid/brokered-entry-with-both-ids.json",
             "invalid/brokered-credential-installation-not-delivered.json",
             "invalid/brokered-credential-org-integration-on-linear.json",
-            "invalid/credential-org-integration-on-codex.json",
         ] {
             let bytes = read(invalid);
             assert!(
@@ -3544,87 +3187,24 @@ mod tests {
     }
 
     #[test]
-    fn readiness_is_refused_unless_each_entry_is_one_its_provider_holds() {
-        let mut brokered_ready_without_grant = readiness();
-        brokered_ready_without_grant.providers[1].state = AgentLoginState::Ready;
-        let mut brokered_grant_not_ready = readiness();
-        brokered_grant_not_ready.providers[1] = ProviderReadiness {
+    fn readiness_refuses_conflicting_oauth_state_and_duplicate_providers() {
+        let mut ready_without_grant = readiness();
+        ready_without_grant.providers[0].state = AgentLoginState::Ready;
+        let mut grant_not_ready = readiness();
+        grant_not_ready.providers[0] = ProviderReadiness {
             state: AgentLoginState::Revoked,
             ..grant_entry(AgentLoginState::Ready)
         };
-        let mut brokered_malformed_grant = readiness();
-        brokered_malformed_grant.providers[1] = ProviderReadiness {
-            credential_id: Some("agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
-            ..grant_entry(AgentLoginState::Ready)
-        };
-        let mut brokered_agent_login_state = readiness();
-        brokered_agent_login_state.providers[1] = grant_entry(AgentLoginState::ForeignLogin);
-        let mut brokered_install = readiness();
-        brokered_install.providers[1] = ProviderReadiness {
-            installed_at: Some("2026-11-12T00:55:00Z".to_owned()),
-            ..grant_entry(AgentLoginState::Ready)
-        };
-        let mut brokered_last_use_at = readiness();
-        brokered_last_use_at.providers[1] = ProviderReadiness {
-            last_use_at: Some("2026-11-12T00:58:00Z".to_owned()),
-            ..grant_entry(AgentLoginState::Ready)
-        };
-        let mut codex_not_delivered = readiness();
-        codex_not_delivered.providers[0] = ProviderReadiness {
-            state: AgentLoginState::NotDelivered,
-            credential_id: None,
-            generation: None,
-            checked_at: None,
-            installed_at: None,
-            ..codex_not_delivered.providers[0].clone()
-        };
-        let mut codex_needs_attention = readiness();
-        codex_needs_attention.providers[0].state = AgentLoginState::NeedsAttention;
-        let mut codex_grant = readiness();
-        codex_grant.providers[0].credential_id = Some("pgr_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned());
         let mut duplicate = readiness();
-        duplicate.providers.push(duplicate.providers[1].clone());
-        let mut generation_without_install = readiness();
-        generation_without_install.logins[0].installed_at = None;
-        let mut last_use_without_install = readiness();
-        last_use_without_install.logins[0] = CodexLoginReadiness {
-            state: AgentLoginState::NotAuthorized,
-            generation: None,
-            installed_at: None,
-            last_use: Some(AgentLoginUse::Refused),
-            last_use_at: Some("2026-11-12T00:58:00Z".to_owned()),
-            ..last_use_without_install.logins[0].clone()
-        };
-        // A time is stated only with the last use it dates.
-        let mut last_use_at_without_last_use = readiness();
-        last_use_at_without_last_use.logins[0].last_use_at =
-            Some("2026-11-12T00:58:00Z".to_owned());
-        let mut reset_with_accepted = readiness();
-        reset_with_accepted.logins[0].last_use = Some(AgentLoginUse::Accepted);
-        reset_with_accepted.logins[0].resets_at = Some("2026-11-12T02:00:00Z".to_owned());
-        for invalid in [
-            brokered_ready_without_grant,
-            brokered_grant_not_ready,
-            brokered_malformed_grant,
-            brokered_agent_login_state,
-            brokered_install,
-            brokered_last_use_at,
-            codex_not_delivered,
-            codex_needs_attention,
-            codex_grant,
-            duplicate,
-            generation_without_install,
-            last_use_without_install,
-            last_use_at_without_last_use,
-            reset_with_accepted,
-        ] {
+        duplicate.providers.push(duplicate.providers[0].clone());
+        for invalid in [ready_without_grant, grant_not_ready, duplicate] {
             let encoded = encode_response(&synced(invalid)).unwrap();
             assert_eq!(decode_response(&encoded), Err(ProtocolFailure::Invalid));
         }
     }
 
     #[test]
-    fn an_oauth_entry_projects_like_an_agent_login_and_never_fails_readiness() {
+    fn an_oauth_entry_projects_its_runner_state_and_next_action() {
         use AgentLoginState as S;
         use useful_support::NextAction as N;
         for (state, runner_state, next_action) in [
@@ -3643,25 +3223,7 @@ mod tests {
                 serde_json::json!({"runnerState": runner_state, "nextAction": next_action}),
                 "{state:?}"
             );
-            // One assignment's outcome, never the
-            // runner's.
-            assert_eq!(
-                entry.failure_code_at(OffsetDateTime::UNIX_EPOCH),
-                None,
-                "{state:?}"
-            );
-            assert!(
-                !entry.fails_readiness(OffsetDateTime::UNIX_EPOCH),
-                "{state:?}"
-            );
         }
-        // An active grant token projects as ready. Grant tokens record no last use.
-        let mut refused = grant_entry(S::Ready);
-        refused.last_use = Some(AgentLoginUse::Refused);
-        assert_eq!(
-            serde_json::to_value(refused.credential_status()).unwrap()["runnerState"],
-            "ready"
-        );
     }
 
     #[test]
@@ -3689,226 +3251,6 @@ mod tests {
                     "{state:?}"
                 );
             }
-            assert_eq!(
-                current.failure_code_at(OffsetDateTime::UNIX_EPOCH),
-                None,
-                "{state:?}"
-            );
-            assert_eq!(
-                ended.failure_code_at(OffsetDateTime::UNIX_EPOCH),
-                None,
-                "{state:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_an_authorized_provider_that_is_not_ready_fails_readiness() {
-        // `foreign_login` is authorized, or may be, and not ready, but the
-        // host's own login is in use: it fails nothing.
-        for (state, authorized_not_ready, fails) in [
-            (AgentLoginState::Ready, false, false),
-            (AgentLoginState::NotAuthorized, false, false),
-            (AgentLoginState::Revoked, false, false),
-            (AgentLoginState::NotDelivered, false, false),
-            (AgentLoginState::ForeignLogin, true, false),
-            (AgentLoginState::UnsupportedTarget, true, true),
-            (AgentLoginState::StaleGeneration, true, true),
-            (AgentLoginState::CloudUnavailable, true, true),
-            (AgentLoginState::InstallFailed, true, true),
-            (AgentLoginState::NeedsAttention, true, true),
-        ] {
-            assert_eq!(
-                state.authorized_not_ready(),
-                authorized_not_ready,
-                "{state:?}"
-            );
-            assert_eq!(state.fails_readiness(), fails, "{state:?}");
-        }
-    }
-
-    #[test]
-    fn each_readiness_maps_to_one_runner_credential_state_and_next_action() {
-        use AgentLoginState as S;
-        use useful_support::NextAction as N;
-        let accepted = Some(AgentLoginUse::Accepted);
-        let refused = Some(AgentLoginUse::Refused);
-        for (state, last_use, runner_state, next_action) in [
-            (S::Ready, accepted, "ready", N::None),
-            (S::Ready, None, "unverified", N::None),
-            (S::Ready, refused, "refused", N::Reconnect),
-            (S::InstallFailed, None, "not_delivered", N::SyncRunner),
-            (S::StaleGeneration, None, "not_delivered", N::SyncRunner),
-            (S::CloudUnavailable, None, "not_delivered", N::SyncRunner),
-            (S::UnsupportedTarget, None, "not_delivered", N::CheckTarget),
-            (S::NotAuthorized, None, "not_delivered", N::None),
-            (S::Revoked, None, "not_delivered", N::None),
-            (
-                S::ForeignLogin,
-                None,
-                "not_delivered",
-                N::ResolveServiceLogin,
-            ),
-            (S::NotDelivered, None, "not_delivered", N::None),
-        ] {
-            let entry = ProviderReadiness {
-                provider: AgentLoginProvider::Codex,
-                state,
-                credential_id: None,
-                generation: None,
-                checked_at: None,
-                installed_at: None,
-                installation_id: None,
-                expires_at: None,
-                earlier_selection: EarlierSelection,
-                last_use,
-                last_use_at: None,
-                resets_at: None,
-                run_id: None,
-                ended_at: None,
-                source: None,
-            };
-            assert_eq!(
-                serde_json::to_value(entry.credential_status()).unwrap(),
-                serde_json::json!({"runnerState": runner_state, "nextAction": next_action}),
-                "{state:?} {last_use:?}"
-            );
-            // The mapping keeps every next action fixed by the runner state.
-            assert!(
-                entry
-                    .credential_status()
-                    .runner_state
-                    .fixed_next_action()
-                    .is_none_or(|fixed| fixed == next_action),
-                "{runner_state:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_ready_login_refused_at_its_last_use_fails_readiness() {
-        let mut entry = readiness().providers[0].clone();
-        for (last_use, code) in [
-            (None, None),
-            (Some(AgentLoginUse::Accepted), None),
-            (Some(AgentLoginUse::Refused), Some("refused")),
-        ] {
-            entry.last_use = last_use;
-            assert_eq!(
-                entry.failure_code_at(OffsetDateTime::UNIX_EPOCH),
-                code,
-                "{last_use:?}"
-            );
-            assert_eq!(
-                entry.fails_readiness(OffsetDateTime::UNIX_EPOCH),
-                code.is_some(),
-                "{last_use:?}"
-            );
-        }
-        entry.state = AgentLoginState::InstallFailed;
-        assert_eq!(
-            entry.failure_code_at(OffsetDateTime::UNIX_EPOCH),
-            Some("install_failed")
-        );
-    }
-
-    #[test]
-    fn a_ready_login_exhausted_at_its_last_use_fails_until_the_reset() {
-        let now = parse_rfc3339("2026-11-12T01:00:00Z").unwrap();
-        let mut entry = readiness().providers[0].clone();
-        entry.last_use = Some(AgentLoginUse::Exhausted);
-        for (reset, failure, state, next) in [
-            (
-                None,
-                Some("exhausted"),
-                RunnerCredentialState::Exhausted,
-                NextAction::WaitForReset,
-            ),
-            (
-                Some("2026-11-11T21:00:01-04:00"),
-                Some("exhausted"),
-                RunnerCredentialState::Exhausted,
-                NextAction::WaitForReset,
-            ),
-            (
-                Some("2026-11-12T01:00:00Z"),
-                None,
-                RunnerCredentialState::Unverified,
-                NextAction::None,
-            ),
-            (
-                Some("2026-11-12T00:59:59Z"),
-                None,
-                RunnerCredentialState::Unverified,
-                NextAction::None,
-            ),
-        ] {
-            entry.resets_at = reset.map(str::to_owned);
-            assert_eq!(entry.failure_code_at(now), failure, "{reset:?}");
-            assert_eq!(entry.fails_readiness(now), failure.is_some(), "{reset:?}");
-            assert_eq!(
-                entry.credential_status_at(now),
-                CredentialStatus {
-                    runner_state: state,
-                    next_action: next
-                },
-                "{reset:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_provider_cloud_refuses_or_the_host_logs_in_for_never_fails_readiness() {
-        use useful_support::NextAction as N;
-        // An entry as a serving process answers it: one of an earlier
-        // release may still say whether the provider was selected, which
-        // changes nothing.
-        let entry = |state: &str, selected: Option<bool>| {
-            let mut entry = serde_json::json!({
-                "provider": "claude_code",
-                "state": state,
-                "credentialId": "agl_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "checkedAt": "2026-11-12T01:00:00Z",
-            });
-            if let Some(selected) = selected {
-                entry["selected"] = selected.into();
-            }
-            serde_json::from_value::<ProviderReadiness>(entry).unwrap()
-        };
-        for selected in [Some(true), Some(false), None] {
-            // Cloud refuses the provider: no login is authorized for it.
-            let refused = entry("not_authorized", selected);
-            assert_eq!(
-                serde_json::to_value(refused.credential_status()).unwrap(),
-                serde_json::json!({"runnerState": "not_delivered", "nextAction": N::None}),
-                "{selected:?}"
-            );
-            assert_eq!(
-                refused.failure_code_at(OffsetDateTime::UNIX_EPOCH),
-                None,
-                "{selected:?}"
-            );
-            assert!(
-                !refused.fails_readiness(OffsetDateTime::UNIX_EPOCH),
-                "{selected:?}"
-            );
-
-            // The host's own login is in use.
-            let host = entry("foreign_login", selected);
-            assert_eq!(
-                serde_json::to_value(host.credential_status()).unwrap(),
-                serde_json::json!({"runnerState": "not_delivered", "nextAction": N::ResolveServiceLogin}),
-                "{selected:?}"
-            );
-            assert_eq!(
-                host.failure_code_at(OffsetDateTime::UNIX_EPOCH),
-                None,
-                "{selected:?}"
-            );
-            assert!(
-                !host.fails_readiness(OffsetDateTime::UNIX_EPOCH),
-                "{selected:?}"
-            );
         }
     }
 
@@ -3925,30 +3267,20 @@ mod tests {
         );
 
         let response = Response::Status(StatusSnapshot {
-            agent_logins: Some(readiness()),
+            agent_logins: Some(Box::new(readiness())),
             ..status
         });
         let encoded = encode_response(&response).unwrap();
         assert_eq!(decode_response(&encoded), Ok(response));
         let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(control_validator().is_valid(&value));
-        assert_eq!(value["status"]["credentials"]["logins"][0]["generation"], 3);
-
-        // The last use, with its time, travels beside the state where the
-        // document records it.
-        let mut with_last_use = readiness();
-        with_last_use.logins[0].last_use = Some(AgentLoginUse::Refused);
-        with_last_use.logins[0].last_use_at = Some("2026-11-12T00:58:00Z".to_owned());
-        let response = synced(with_last_use);
-        let encoded = encode_response(&response).unwrap();
-        assert_eq!(decode_response(&encoded), Ok(response.clone()));
-        let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-        assert!(control_validator().is_valid(&value), "{value}");
-        assert_eq!(value["credentials"]["logins"][0]["lastUse"], "refused");
         assert_eq!(
-            value["credentials"]["logins"][0]["lastUseAt"],
-            "2026-11-12T00:58:00Z"
+            value["status"]["credentials"]["providers"][0]["provider"],
+            "github"
         );
+        let response = synced(readiness());
+        let encoded = encode_response(&response).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
 
         // A serving process of an earlier release still says whether the
         // provider was selected: its answer decodes, and the member is
@@ -4096,39 +3428,17 @@ mod tests {
             current_credential_id: Some("rrc_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned()),
             pending_credential_id: Some("rrc_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned()),
             agent_logins: Some(OverviewAgentLogins {
-                logins: vec![CodexLoginReadiness {
-                    credential_id: "agl_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
-                    state: AgentLoginState::Ready,
-                    generation: Some(3),
-                    installed_at: Some("2026-11-19T13:55:00Z".to_owned()),
-                    last_use: None,
-                    last_use_at: None,
-                    resets_at: None,
-                }],
                 updated_at: "2026-11-19T14:00:00Z".to_owned(),
-                providers: vec![
-                    OverviewProviderReadiness::Known(ProviderReadiness {
-                        provider: AgentLoginProvider::Codex,
-                        state: AgentLoginState::Ready,
-                        credential_id: None,
-                        generation: None,
-                        checked_at: Some("2026-11-19T14:00:00Z".to_owned()),
-                        installed_at: None,
-                        installation_id: None,
-                        expires_at: None,
-                        earlier_selection: EarlierSelection,
-                        last_use: None,
-                        last_use_at: None,
-                        resets_at: None,
-                        run_id: None,
-                        ended_at: None,
-                        source: None,
-                    }),
-                    OverviewProviderReadiness::Known(ProviderReadiness {
-                        checked_at: None,
-                        ..grant_entry(AgentLoginState::NotDelivered)
-                    }),
-                ],
+                providers: [AgentLoginProvider::Github, AgentLoginProvider::Gitlab]
+                    .into_iter()
+                    .map(|provider| {
+                        OverviewProviderReadiness::Known(ProviderReadiness {
+                            provider,
+                            checked_at: None,
+                            ..grant_entry(AgentLoginState::NotDelivered)
+                        })
+                    })
+                    .collect(),
             }),
             assignment_counts: OverviewCounts {
                 running: 1,
@@ -4466,7 +3776,7 @@ mod tests {
         overview["assignments"][0]["runningSteps"][0]["state"] = "retrying".into();
         let providers = overview["credentials"]["providers"].as_array_mut().unwrap();
         providers.push(serde_json::json!({"provider": "gemini", "state": "delivered"}));
-        providers.push(serde_json::json!({"provider": "codex", "state": "warming"}));
+        providers.push(serde_json::json!({"provider": "gitlab", "state": "warming"}));
         providers.push(
             serde_json::json!({"provider": "github", "state": "not_delivered", "laterMember": 1}),
         );
@@ -4488,7 +3798,7 @@ mod tests {
         if let Some(logins) = expected.agent_logins.as_mut() {
             for (provider, state) in [
                 ("gemini", "delivered"),
-                ("codex", "warming"),
+                ("gitlab", "warming"),
                 ("github", "not_delivered"),
             ] {
                 logins.providers.push(OverviewProviderReadiness::Unknown {
