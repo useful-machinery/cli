@@ -530,6 +530,8 @@ pub struct TriggerRule {
     pub source: String,
     pub event: String,
     pub condition: Option<String>,
+    /// A pull request start trigger's head branch prefix as written.
+    pub head_branch_prefix: Option<String>,
 }
 
 /// What a start trigger evaluates: a provider event, a timetable or the end of another

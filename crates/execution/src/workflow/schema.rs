@@ -392,6 +392,26 @@ struct TriggerRuleDto {
     event: String,
     #[serde(rename = "where")]
     condition: Option<String>,
+    #[serde(
+        rename = "headBranchPrefix",
+        default,
+        deserialize_with = "deserialize_head_branch_prefix"
+    )]
+    head_branch_prefix: Option<String>,
+}
+
+fn deserialize_head_branch_prefix<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let prefix = String::deserialize(deserializer)?;
+    // JSON Schema's maxLength counts characters. The trigger limit is in UTF-8 bytes.
+    if prefix.len() > 255 {
+        return Err(serde::de::Error::custom(
+            "headBranchPrefix exceeds 255 bytes",
+        ));
+    }
+    Ok(Some(prefix))
 }
 
 #[derive(Deserialize)]
@@ -425,6 +445,7 @@ impl TriggerRuleDto {
             source: self.source,
             event: self.event,
             condition: self.condition,
+            head_branch_prefix: self.head_branch_prefix,
         }
     }
 }

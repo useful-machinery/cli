@@ -15,7 +15,7 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// WorkflowDefinitionEvaluation : One accepted Linear delivery's, GitHub push's, schedule due time's or ended run's evaluation of a start trigger, pinned at acceptance to the revision then current, the trigger and the execution principal.
+/// WorkflowDefinitionEvaluation : One evaluation of a start trigger from a Linear delivery, a GitHub push or pull request event, a schedule due time or a run's end. At acceptance the evaluation is pinned to the revision then current, the trigger and the execution principal.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDefinitionEvaluation {
     #[serde(rename = "id")]
@@ -27,7 +27,7 @@ pub struct WorkflowDefinitionEvaluation {
     pub revision: i32,
     #[serde(rename = "triggerName")]
     pub trigger_name: String,
-    /// The Linear integration the event arrived on, or for a push evaluation the GitHub installation binding the push arrived on; null for a schedule evaluation and for a `run.ended` evaluation.
+    /// The Linear integration or GitHub installation binding the event arrived on. Null for a schedule evaluation or a `run.ended` evaluation.
     #[serde(rename = "integrationId", deserialize_with = "Option::deserialize")]
     pub integration_id: Option<String>,
     #[serde(rename = "executionPrincipalId")]
@@ -46,7 +46,7 @@ pub struct WorkflowDefinitionEvaluation {
     pub observations: Option<Box<models::WorkflowDefinitionEvaluationObservations>>,
     #[serde(rename = "runId", deserialize_with = "Option::deserialize")]
     pub run_id: Option<String>,
-    /// The run holding or having settled the subject slot of a `skipped_active` evaluation, or, for a schedule evaluation, the trigger's previous run still live; for a `retry_waiting` evaluation retained for its subject, the run it waits behind.
+    /// The run holding or having settled the subject slot of a `skipped_active` evaluation, or, for a schedule evaluation, the trigger's previous run still live; for a `retry_waiting` evaluation retained for its subject, the run it waits behind. For an `own_activity` evaluation, the run to which the owner's review or comment was attributed. That run may belong to another definition and may have released its claim.
     #[serde(rename = "blockingRunId", deserialize_with = "Option::deserialize")]
     pub blocking_run_id: Option<String>,
     #[serde(rename = "cycleNumber")]
@@ -69,7 +69,7 @@ pub struct WorkflowDefinitionEvaluation {
 }
 
 impl WorkflowDefinitionEvaluation {
-    /// One accepted Linear delivery's, GitHub push's, schedule due time's or ended run's evaluation of a start trigger, pinned at acceptance to the revision then current, the trigger and the execution principal.
+    /// One evaluation of a start trigger from a Linear delivery, a GitHub push or pull request event, a schedule due time or a run's end. At acceptance the evaluation is pinned to the revision then current, the trigger and the execution principal.
     pub fn new(
         id: String,
         definition_id: String,
@@ -132,6 +132,14 @@ pub enum EventName {
     IssueUnblockedInState,
     #[serde(rename = "run.ended")]
     RunEnded,
+    #[serde(rename = "pull_request.review_submitted")]
+    PullRequestReviewSubmitted,
+    #[serde(rename = "pull_request.review_comment_created")]
+    PullRequestReviewCommentCreated,
+    #[serde(rename = "pull_request.comment_created")]
+    PullRequestCommentCreated,
+    #[serde(rename = "pull_request.check_completed")]
+    PullRequestCheckCompleted,
 }
 
 impl Default for EventName {

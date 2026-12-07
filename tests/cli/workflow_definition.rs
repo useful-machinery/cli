@@ -2762,6 +2762,34 @@ fn one_segment_trigger_event_is_reported_as_written() {
     }
 }
 
+#[test]
+fn pull_request_trigger_head_branch_prefix_is_reported() {
+    let root = ROOT_WORKFLOW.replacen(
+        "  release:",
+        r#"  comment:
+    on: {source: $connection, event: pull_request.comment_created, headBranchPrefix: useful/}
+    subject: event.pullRequest.number
+    inputs:
+      ticket: review
+  release:"#,
+        1,
+    );
+    let tree = Tree::with(&root, DESIGN_WORKFLOW);
+    let output = validate(tree.path(), true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        report(&output)["triggers"]["comment"]["headBranchPrefix"],
+        "useful/"
+    );
+
+    let output = validate(tree.path(), false);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_contains_all(
+        &String::from_utf8(output.stdout).expect("human output should be UTF-8"),
+        &["head branch prefix: useful/"],
+    );
+}
+
 impl Home {
     /// `useful workflow definition ARGS --json`, asserting it exits 0; the report.
     pub(super) fn json(&self, args: &[&str]) -> Value {
@@ -4028,7 +4056,8 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
     {
         // As Cloud does, an evaluation is listed and read only under a vocabulary that
         // holds its event: the push evaluation from 2, the `issue.unblocked_in_state` ones
-        // from 3 and the `run.ended` one from 4; a request naming none is vocabulary 1.
+        // from 3, the `run.ended` one from 4 and the pull request review from 5;
+        // a request naming none is vocabulary 1.
         let vocabulary = evaluation_vocabulary(request);
         let mut answer = match evaluation.strip_prefix('/') {
             Some(CLOUD_PUSH_EVALUATION) if vocabulary < 2 => return gateway_not_found(),
@@ -4036,10 +4065,12 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
                 return gateway_not_found();
             }
             Some(CLOUD_RUN_ENDED_EVALUATION) if vocabulary < 4 => return gateway_not_found(),
+            Some(CLOUD_REVIEW_EVALUATION) if vocabulary < 5 => return gateway_not_found(),
             Some(CLOUD_PUSH_EVALUATION) => gateway_push_evaluation(id),
             Some(CLOUD_WAITING_EVALUATION) => gateway_waiting_evaluation(id),
             Some(CLOUD_UNBLOCKED_EVALUATION) => gateway_unblocked_evaluation(id),
             Some(CLOUD_RUN_ENDED_EVALUATION) => gateway_run_ended_evaluation(id),
+            Some(CLOUD_REVIEW_EVALUATION) => gateway_review_evaluation(id),
             Some(CLOUD_NOT_READY_EVALUATION) => gateway_not_ready_evaluation(id),
             Some(CLOUD_DIAGNOSED_EVALUATION) => gateway_diagnosed_evaluation(id),
             Some(CLOUD_STAGE_DIAGNOSED_EVALUATION) => gateway_stage_diagnosed_evaluation(id),
@@ -4056,6 +4087,9 @@ fn respond(state: &mut GatewayState, request: &GatewayRequest, address: &str) ->
                 let mut items = Vec::new();
                 if vocabulary >= 4 {
                     items.push(gateway_run_ended_evaluation(id));
+                }
+                if vocabulary >= 5 {
+                    items.push(gateway_review_evaluation(id));
                 }
                 if vocabulary >= 3 {
                     items.extend([
@@ -4289,6 +4323,26 @@ fn gateway_run_ended_evaluation(id: &str) -> Value {
             "request": {"state": "too_large", "size": 70000},
             "notes": {"state": "available", "size": 12},
         },
+        "at": CLOUD_TIME,
+    });
+    evaluation
+}
+
+const CLOUD_REVIEW_EVALUATION: &str = "wev_01k0z6r1w8f4jy2m7q9v3x5ab9";
+
+fn gateway_review_evaluation(id: &str) -> Value {
+    let mut evaluation = gateway_evaluation(id, CLOUD_REVIEW_EVALUATION);
+    evaluation["triggerName"] = json!("reviewed");
+    evaluation["integrationId"] = json!("ghi_01k0z6r1w8f4jy2m7q9v3x5ab0");
+    evaluation["eventName"] = json!("pull_request.review_submitted");
+    evaluation["event"] = json!({
+        "repository": {"id": "11", "fullName": "acme/widgets"},
+        "pullRequest": {"number": "42"},
+        "kind": "review_submitted",
+        "actor": {"id": "23", "login": "octocat", "type": "user"},
+        "review": {"state": "changes_requested", "approved": false, "changesRequested": true},
+        "check": null,
+        "createdAt": CLOUD_TIME,
         "at": CLOUD_TIME,
     });
     evaluation
@@ -7548,7 +7602,7 @@ fn definition_evaluations_are_listed_with_their_filters_and_shown_with_their_rea
             "representation=4",
             &format!("runId={run_id}"),
             "state=failed",
-            "vocabulary=4"
+            "vocabulary=5"
         ]
     );
     let listed = report(&output);
@@ -7582,7 +7636,7 @@ fn definition_evaluations_are_listed_with_their_filters_and_shown_with_their_rea
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         requests[0].path,
-        format!("{evaluations}?representation=4&vocabulary=4")
+        format!("{evaluations}?representation=4&vocabulary=5")
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_contains_all(
@@ -7636,7 +7690,7 @@ fn definition_evaluations_are_listed_with_their_filters_and_shown_with_their_rea
             .map(|request| &request.path)
             .collect::<Vec<_>>(),
         [&format!(
-            "{evaluations}/{CLOUD_EVALUATION}?representation=4&vocabulary=4"
+            "{evaluations}/{CLOUD_EVALUATION}?representation=4&vocabulary=5"
         )]
     );
     let shown = report(&output);
@@ -7727,7 +7781,7 @@ fn definition_evaluations_list_and_show_a_push_with_its_branch_and_commit() {
     let (path, query) = requests[0].path.split_once('?').expect("a query");
     assert_eq!(path, evaluations);
     assert!(
-        query.split('&').any(|pair| pair == "vocabulary=4"),
+        query.split('&').any(|pair| pair == "vocabulary=5"),
         "{query}"
     );
     let listed = report(&output);
@@ -7740,7 +7794,7 @@ fn definition_evaluations_list_and_show_a_push_with_its_branch_and_commit() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].path,
-        format!("{evaluations}/{CLOUD_PUSH_EVALUATION}?representation=4&vocabulary=4")
+        format!("{evaluations}/{CLOUD_PUSH_EVALUATION}?representation=4&vocabulary=5")
     );
     let shown = report(&output);
     assert_eq!(shown["outcome"], "shown", "{shown}");
@@ -7755,6 +7809,44 @@ fn definition_evaluations_list_and_show_a_push_with_its_branch_and_commit() {
         );
     }
     assert!(home.workflow_entries().is_empty());
+}
+
+#[test]
+fn definition_evaluations_list_and_show_a_pull_request_review() {
+    let home = Home::new();
+    let gateway = FakeGateway::new();
+    let definition = format!("{CLOUD_ID_STEM}c");
+    gateway.define(&definition, 2);
+    let review = gateway_review_evaluation(&definition);
+    let evaluation = |leaf: &str, extra: &[&str]| {
+        let args = evaluation_command(leaf, &definition, extra);
+        let (output, _) = gateway.run(&home, &args);
+        super::assert_no_secret_output(&output, &[CLOUD_TOKEN]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        output
+    };
+
+    let listed = report(&evaluation("list", &["--json"]));
+    let items = listed["evaluations"].as_array().expect("evaluations");
+    assert!(items.contains(&review), "{listed}");
+
+    let shown = report(&evaluation("show", &[CLOUD_REVIEW_EVALUATION, "--json"]));
+    assert_eq!(shown["evaluation"], review);
+
+    let listed = evaluation("list", &[]);
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let row = stdout
+        .lines()
+        .find(|line| line.contains(CLOUD_REVIEW_EVALUATION))
+        .unwrap_or_else(|| panic!("a row for the pull request review: {stdout}"));
+    let subject = "pull_request.review_submitted acme/widgets#42";
+    assert_contains_all(row, &[subject]);
+
+    let shown = evaluation("show", &[CLOUD_REVIEW_EVALUATION]);
+    assert_contains_all(
+        &String::from_utf8_lossy(&shown.stdout),
+        &[CLOUD_REVIEW_EVALUATION, subject, "event actor: user 23"],
+    );
 }
 
 // `enable` and `disable` set the record's `enabled` of a definition the home holds by its ID and
@@ -8046,7 +8138,7 @@ fn evaluations_find_the_definition(configured_first: bool) {
             "representation=4",
             &format!("runId={run_id}"),
             "state=not_matched",
-            "vocabulary=4"
+            "vocabulary=5"
         ]
     );
     assert_eq!(report(&output)["definitionId"], engineering.as_str());
@@ -8076,7 +8168,7 @@ fn evaluations_find_the_definition(configured_first: bool) {
     assert_eq!(routes(&requests[..1]), vec![definitions]);
     assert_eq!(
         requests[1].path,
-        format!("{evaluations}/{CLOUD_EVALUATION}?representation=4&vocabulary=4")
+        format!("{evaluations}/{CLOUD_EVALUATION}?representation=4&vocabulary=5")
     );
     let shown = report(&output);
     assert_eq!(shown["outcome"], "shown", "{shown}");
@@ -8109,12 +8201,11 @@ fn evaluation_command<'a>(leaf: &'a str, definition: &'a str, extra: &[&'a str])
     all
 }
 
-// `evaluation list` and `evaluation show` ask for evaluation vocabulary 4, so a `run.ended`
-// evaluation is listed and read, printed as Cloud sent it under `--json` and with the ended
-// run, its attempt and its outcome in human output.
+// `evaluation list` and `evaluation show` ask for a vocabulary that holds `run.ended`.
+// They print the evaluation as Cloud sent it under `--json` and show the ended run, its attempt
+// and its outcome in human output.
 #[test]
-fn definition_evaluations_ask_for_vocabulary_4_and_show_a_run_end_with_its_run_attempt_and_outcome()
-{
+fn definition_evaluations_list_and_show_a_run_end_with_its_run_attempt_and_outcome() {
     let home = Home::new();
     let gateway = FakeGateway::new();
     let definition = format!("{CLOUD_ID_STEM}c");
@@ -8136,7 +8227,7 @@ fn definition_evaluations_ask_for_vocabulary_4_and_show_a_run_end_with_its_run_a
     let (path, query) = requests[0].path.split_once('?').expect("a query");
     assert_eq!(path, evaluations);
     assert!(
-        query.split('&').any(|pair| pair == "vocabulary=4"),
+        query.split('&').any(|pair| pair == "vocabulary=5"),
         "{query}"
     );
     let listed = report(&output);
@@ -8149,7 +8240,7 @@ fn definition_evaluations_ask_for_vocabulary_4_and_show_a_run_end_with_its_run_a
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].path,
-        format!("{evaluations}/{CLOUD_RUN_ENDED_EVALUATION}?representation=4&vocabulary=4")
+        format!("{evaluations}/{CLOUD_RUN_ENDED_EVALUATION}?representation=4&vocabulary=5")
     );
     let shown = report(&output);
     assert_eq!(shown["outcome"], "shown", "{shown}");
@@ -8298,7 +8389,7 @@ fn definition_evaluations_ask_for_representation_4_and_show_an_evaluation_with_i
     assert_eq!(path, evaluations);
     let mut pairs = query.split('&').collect::<Vec<_>>();
     pairs.sort_unstable();
-    assert_eq!(pairs, ["representation=4", "vocabulary=4"]);
+    assert_eq!(pairs, ["representation=4", "vocabulary=5"]);
     let listed = report(&output);
     assert_eq!(listed["outcome"], "listed", "{listed}");
     let items = listed["evaluations"].as_array().expect("evaluations");
@@ -8324,7 +8415,7 @@ fn definition_evaluations_ask_for_representation_4_and_show_an_evaluation_with_i
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].path,
-        format!("{evaluations}/{CLOUD_WAITING_EVALUATION}?representation=4&vocabulary=4")
+        format!("{evaluations}/{CLOUD_WAITING_EVALUATION}?representation=4&vocabulary=5")
     );
     let shown = report(&output);
     assert_eq!(shown["outcome"], "shown", "{shown}");
@@ -8441,7 +8532,7 @@ fn definition_evaluations_ask_for_representation_4_and_show_an_evaluation_with_i
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         pairs(&requests, &evaluations),
-        ["representation=4", "state=failed", "vocabulary=4"]
+        ["representation=4", "state=failed", "vocabulary=5"]
     );
     let listed = report(&output);
     assert_eq!(listed["outcome"], "listed", "{listed}");
@@ -8455,7 +8546,7 @@ fn definition_evaluations_ask_for_representation_4_and_show_an_evaluation_with_i
             &requests,
             &format!("{evaluations}/{CLOUD_DIAGNOSED_EVALUATION}")
         ),
-        ["representation=4", "vocabulary=4"]
+        ["representation=4", "vocabulary=5"]
     );
     let shown = report(&output);
     assert_eq!(shown["outcome"], "shown", "{shown}");

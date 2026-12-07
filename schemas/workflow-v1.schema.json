@@ -1306,7 +1306,8 @@
           ]
         },
         "event": { "$ref": "#/$defs/EventName" },
-        "where": { "type": "string", "minLength": 1 }
+        "where": { "type": "string", "minLength": 1 },
+        "headBranchPrefix": { "type": "string", "minLength": 1, "maxLength": 255 }
       }
     },
     "ScheduleRule": {

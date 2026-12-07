@@ -1243,6 +1243,9 @@ fn tree_code_message(code: &str) -> &'static str {
         "literal_where_binding_expected" => {
             "Replace the quoted literal with a declared `$binding`."
         }
+        "head_branch_prefix_unavailable" => {
+            "Declare `headBranchPrefix` only on a start trigger for a `pull_request.` event."
+        }
         "trigger_rule_invalid" => {
             "Write the rule as `A == B` comparisons joined by `and`, each operand `true`, `false`, a `$binding` or an `event.` path."
         }

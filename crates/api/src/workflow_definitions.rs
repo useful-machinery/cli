@@ -46,9 +46,9 @@ const DEFINITION_ID_PREFIX: &str = "def_";
 const EVALUATION_ID_PREFIX: &str = "wev_";
 /// The evaluation vocabulary this release decodes: its evaluation models hold the push event,
 /// from 3 `issue.unblocked_in_state` beside the other Linear issue events and the schedule's
-/// due time, and from 4 a run's end. A request that named none would be answered in the
-/// vocabulary of releases before the parameter.
-const EVALUATION_VOCABULARY: &str = "4";
+/// due time, from 4 a run's end, and from 5 GitHub pull request events. A request that
+/// named none would be answered in the vocabulary of releases before the parameter.
+const EVALUATION_VOCABULARY: &str = "5";
 /// The evaluation representation whose members this release's generated model knows: 2 adds
 /// `observations.project`, 3 `observations.blockerWait` and 4 `observations.diagnostic`. An
 /// older Cloud answers it as its own latest, so there is no fallback.

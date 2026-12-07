@@ -90,7 +90,7 @@ impl fmt::Debug for TreeFile {
 }
 
 /// A trigger as `useful workflow validate DIR` reports it: a provider rule's source,
-/// event and `where`, a schedule's timetable or a definition rule's binding and outcomes, and
+/// event, `where` and `headBranchPrefix`, a schedule's timetable or a definition rule's binding and outcomes, and
 /// a start trigger's `subject`, `inputs`, `stopBefore`, `priority`, `owner` and `busyBehavior`, or a
 /// control trigger's `action`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -104,6 +104,7 @@ pub struct TreeTrigger {
     /// A provider rule's `on.where` as written; none for a schedule, a definition rule or a
     /// rule without one.
     pub condition: Option<String>,
+    pub head_branch_prefix: Option<String>,
     /// A control trigger's action as written.
     pub action: Option<TriggerControlAction>,
     /// A schedule's cron expression.
@@ -537,6 +538,7 @@ impl TreeTrigger {
             source: Some(rule.source.clone()),
             event: Some(rule.event.clone()),
             condition: rule.condition.clone(),
+            head_branch_prefix: rule.head_branch_prefix.clone(),
             ..Self::bare(kind)
         }
     }
@@ -548,6 +550,7 @@ impl TreeTrigger {
             source: None,
             event: None,
             condition: None,
+            head_branch_prefix: None,
             action: None,
             schedule: None,
             timezone: None,
@@ -795,32 +798,45 @@ fn check_triggers(
 ) {
     let required_inputs = root_workflow.required_inputs();
     for (name, trigger) in &blocks.triggers {
-        match trigger {
+        let head_branch_prefix_unavailable = match trigger {
             Trigger::Start {
                 on: StartRule::Event(rule),
                 ..
-            } => check_rule(name, rule, None, blocks, diagnostics),
+            } => {
+                check_rule(name, rule, None, blocks, diagnostics);
+                rule.head_branch_prefix.is_some() && !rule.event.starts_with("pull_request.")
+            }
             Trigger::Start {
                 on: StartRule::Schedule { .. },
                 ..
-            } => {}
+            } => false,
             Trigger::Start {
                 on: StartRule::Definition { definition, .. },
                 ..
-            } => check_binding(
-                blocks,
-                definition.strip_prefix('$').unwrap_or(definition),
-                BindingKind::Definition,
-                TreeLocation::trigger(name).key("on.definition"),
-                diagnostics,
-            ),
+            } => {
+                check_binding(
+                    blocks,
+                    definition.strip_prefix('$').unwrap_or(definition),
+                    BindingKind::Definition,
+                    TreeLocation::trigger(name).key("on.definition"),
+                    diagnostics,
+                );
+                false
+            }
             Trigger::Control { on, control } => {
                 let when = match control {
                     TriggerControlAction::Conditional { when, .. } => Some(when.as_str()),
                     TriggerControlAction::Named(_) => None,
                 };
                 check_rule(name, on, when, blocks, diagnostics);
+                on.head_branch_prefix.is_some()
             }
+        };
+        if head_branch_prefix_unavailable {
+            diagnostics.push(TreeDiagnostic::new(
+                "head_branch_prefix_unavailable",
+                TreeLocation::trigger(name).key("on.headBranchPrefix"),
+            ));
         }
 
         let Trigger::Start {

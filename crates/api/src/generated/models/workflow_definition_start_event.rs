@@ -15,8 +15,8 @@
 use crate::generated::models;
 use serde::{Deserialize, Serialize};
 
-/// WorkflowDefinitionStartEvent : The event an evaluation pinned at acceptance: a Linear issue event for `issue.state_entered`, `issue.unblocked_in_state` and `issue.state_left`, Cloud's due time for `schedule.due`, the GitHub push for `push`, the run's end for `run.ended`.
-/// The event an evaluation pinned at acceptance: a Linear issue event for `issue.state_entered`, `issue.unblocked_in_state` and `issue.state_left`, Cloud's due time for `schedule.due`, the GitHub push for `push`, the run's end for `run.ended`.
+/// WorkflowDefinitionStartEvent : The event an evaluation pinned at acceptance: a Linear issue event for `issue.state_entered`, `issue.unblocked_in_state` and `issue.state_left`, Cloud's due time for `schedule.due`, the GitHub push for `push`, the run's end for `run.ended`, or the GitHub pull request event for `pull_request.review_submitted`, `pull_request.review_comment_created`, `pull_request.comment_created` or `pull_request.check_completed`.
+/// The event an evaluation pinned at acceptance: a Linear issue event for `issue.state_entered`, `issue.unblocked_in_state` and `issue.state_left`, Cloud's due time for `schedule.due`, the GitHub push for `push`, the run's end for `run.ended`, or the GitHub pull request event for `pull_request.review_submitted`, `pull_request.review_comment_created`, `pull_request.comment_created` or `pull_request.check_completed`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WorkflowDefinitionStartEvent {
@@ -24,6 +24,7 @@ pub enum WorkflowDefinitionStartEvent {
     WorkflowDefinitionScheduleEvent(Box<models::WorkflowDefinitionScheduleEvent>),
     WorkflowDefinitionPushEvent(Box<models::WorkflowDefinitionPushEvent>),
     WorkflowDefinitionRunEndedEvent(Box<models::WorkflowDefinitionRunEndedEvent>),
+    WorkflowDefinitionPullRequestEvent(Box<models::WorkflowDefinitionPullRequestEvent>),
 }
 
 impl Default for WorkflowDefinitionStartEvent {
@@ -51,5 +52,22 @@ pub enum Event {
 impl Default for Event {
     fn default() -> Event {
         Self::ScheduleDue
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Kind {
+    #[serde(rename = "review_submitted")]
+    ReviewSubmitted,
+    #[serde(rename = "review_comment_created")]
+    ReviewCommentCreated,
+    #[serde(rename = "comment_created")]
+    CommentCreated,
+    #[serde(rename = "check_completed")]
+    CheckCompleted,
+}
+
+impl Default for Kind {
+    fn default() -> Kind {
+        Self::ReviewSubmitted
     }
 }

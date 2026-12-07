@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 pub struct WorkflowDefinitionEvaluationObservationsRule {
     #[serde(rename = "matched")]
     pub matched: bool,
-    /// The first clause of `where` that did not hold.
+    /// The trigger's `headBranchPrefix` that did not hold, reported as `headBranchPrefix: <prefix>`, or the first clause of `where` that did not hold.
     #[serde(rename = "clause", skip_serializing_if = "Option::is_none")]
     pub clause: Option<String>,
 }

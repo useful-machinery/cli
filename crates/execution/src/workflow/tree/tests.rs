@@ -1330,6 +1330,57 @@ fn start_trigger_priority_checks_label_paths_and_event_availability() {
 }
 
 #[test]
+fn head_branch_prefix_is_available_only_on_pull_request_start_triggers() {
+    let event = "event: issue.state_entered";
+    let root = TRIGGER_ROOT.replacen(
+        event,
+        &format!("{event}\n      headBranchPrefix: useful/"),
+        1,
+    );
+    let pull_request = root.replacen(event, "event: pull_request.comment_created", 1);
+    let tree = trigger_tree(&pull_request);
+    let validated =
+        validate_workflow_tree(tree.path()).expect("pull request trigger should validate");
+    assert_eq!(
+        validated.triggers["start"].head_branch_prefix.as_deref(),
+        Some("useful/")
+    );
+
+    let push = root.replacen(event, "event: push", 1);
+    let control = CONTROL_TRIGGER.replacen(
+        "event: issue.state_left",
+        "event: pull_request.comment_created\n      headBranchPrefix: useful/",
+        1,
+    );
+    for (root, trigger) in [
+        (root, "start"),
+        (push, "start"),
+        (format!("{TRIGGER_ROOT}{control}"), "release"),
+    ] {
+        assert_eq!(
+            trigger_rejections(&root),
+            [(
+                "head_branch_prefix_unavailable",
+                Some(trigger.to_owned()),
+                Some("on.headBranchPrefix"),
+                None,
+            )]
+        );
+    }
+
+    let at_limit = format!("{}x", "é".repeat(127));
+    let tree = trigger_tree(&pull_request.replace("useful/", &at_limit));
+    validate_workflow_tree(tree.path()).expect("a prefix of 255 UTF-8 bytes should validate");
+
+    for prefix in ["\"\"".to_owned(), "é".repeat(128)] {
+        let root = pull_request.replace("useful/", &prefix);
+        let diagnostics = tree_diagnostics(&root);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "invalid_workflow_structure");
+    }
+}
+
+#[test]
 fn schedule_and_definition_triggers_reject_label_priority() {
     let nightly = "  nightly:\n";
     assert_eq!(

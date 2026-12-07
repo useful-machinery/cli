@@ -134,6 +134,9 @@ fn write_human_valid(tree: &ValidatedTree) -> anyhow::Result<()> {
         if let Some(condition) = &trigger.condition {
             writeln!(stdout, "    where: {}", display(condition))?;
         }
+        if let Some(prefix) = &trigger.head_branch_prefix {
+            writeln!(stdout, "    head branch prefix: {}", display(prefix))?;
+        }
         if let Some(action) = &trigger.action {
             let action = match action {
                 TriggerControlAction::Named(name) => display(name),
@@ -345,6 +348,7 @@ fn valid_report(tree: &ValidatedTree) -> JsonReport<'_> {
                         source: trigger.source.as_deref(),
                         event: trigger.event.as_deref(),
                         condition: trigger.condition.as_deref(),
+                        head_branch_prefix: trigger.head_branch_prefix.as_deref(),
                         action: trigger.action.as_ref().map(JsonControlAction::from),
                         schedule: trigger.schedule.as_deref(),
                         timezone: trigger.timezone.as_deref(),
@@ -505,8 +509,8 @@ impl<'a> From<&'a TriggerControlAction> for JsonControlAction<'a> {
     }
 }
 
-/// A provider trigger's `source`, `event` and `where`, a control's `action`, a schedule's `schedule` and
-/// `timezone`, or a definition trigger's `definition` and `outcomes`, then a start trigger's
+/// A provider trigger's `source`, `event`, `where` and `headBranchPrefix`, a control's `action`, a
+/// schedule's `schedule` and `timezone`, or a definition trigger's `definition` and `outcomes`, then a start trigger's
 /// `subject`, `inputs` (input name to the value as written), `stopBefore`, `priority`, `owner` as
 /// `{from, only?, except?}` and `busyBehavior` as written, absent when undeclared.
 #[derive(Serialize)]
@@ -519,6 +523,8 @@ struct JsonTrigger<'a> {
     event: Option<&'a str>,
     #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
     condition: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_branch_prefix: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<JsonControlAction<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]

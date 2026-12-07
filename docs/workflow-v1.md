@@ -55,7 +55,7 @@ repository changes.
 | `finalizers` | no | Nodes considered after the ordinary phase. |
 | `exports` | no | Stable names selecting declared outputs. |
 | `outcomes`, `outcome` | no | Declared run outcome names and the `text` output that chooses one; declared together. |
-| `programs`, `exclude`, `requires`, `bindings`, `triggers`, `mirror`, `slack`, `runnerLoss` | no | Root only, except the stage `requires` override below. Program directories, digest excludes, host requirements, integrations and secrets, `{kind, default?}` bindings (including `definition` and `slack.channel`), triggers on Linear issue events, GitHub `push` or definition outcomes, Linear writes, Slack step hooks, and runner loss handling. |
+| `programs`, `exclude`, `requires`, `bindings`, `triggers`, `mirror`, `slack`, `runnerLoss` | no | Root only, except stage `requires` below. Program directories, digest excludes, host requirements, integrations and secrets, `{kind, default?}` bindings (e.g. `definition`, `slack.channel`), triggers (GitHub `push` and pull request events, Linear issue events, definition outcomes), Linear writes, Slack step hooks, and runner loss handling. |
 
 Identifiers match `^[a-z][A-Za-z0-9]*$` and are at most 64 characters. Step and
 finalizer IDs share a namespace. V1 rejects duplicate or non-string keys, anchors,

@@ -1,10 +1,10 @@
 //! `useful workflow definition evaluation list` and `show`: a Cloud definition's retained
-//! start evaluations in evaluation vocabulary 4, listed with the exact `state` and `runId`
+//! start evaluations in evaluation vocabulary 5, listed with the exact `state` and `runId`
 //! filters and read one at a time, each with its stored reason, what its event names (a
-//! Linear issue, a push's branch and commit, or an ended run with its attempt and outcome)
-//! and, when it waited for its issue's blockers, that blocker wait and, when it could not
-//! read its issue, its diagnostic. The definition is one of the project in effect, named by its
-//! ID or its name.
+//! Linear issue, a push's branch and commit, a pull request, or an ended run with its attempt
+//! and outcome). An evaluation can also show a wait for its issue's blockers or a diagnostic
+//! for an issue it could not read. The definition is one of the project in effect, named by
+//! its ID or its name.
 
 use std::io::{self, Write};
 
@@ -311,12 +311,18 @@ fn write_evaluation(
 }
 
 /// What the evaluation's event names: a push's branch and commit as `<branch> <commit>`, a
-/// run's end as `<run id> attempt <n> <outcome>`, a Linear event's issue identifier, `-` for a
-/// schedule's event.
+/// pull request as `<repository>#<number>`, a run's end as `<run id> attempt <n> <outcome>`,
+/// a Linear event's issue identifier, `-` for a schedule's event.
 fn event_subject(evaluation: &WorkflowDefinitionEvaluation) -> String {
     let event = serde_json::to_value(&evaluation.event).unwrap_or(Value::Null);
     if let (Some(branch), Some(commit)) = (event["branch"].as_str(), event["commit"].as_str()) {
         return format!("{} {}", display(branch), display(commit));
+    }
+    if let (Some(repository), Some(number)) = (
+        event["repository"]["fullName"].as_str(),
+        event["pullRequest"]["number"].as_str(),
+    ) {
+        return format!("{}#{}", display(repository), display(number));
     }
     if let (Some(run), Some(attempt), Some(outcome)) = (
         event["runId"].as_str(),
