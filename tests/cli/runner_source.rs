@@ -381,7 +381,11 @@ async fn a_step_sees_the_full_detached_checkout() {
     let fixture = AssignmentFixture::with_command_step(
         false,
         Source::Available,
+        // The step reads the checkout alone. A host whose system configuration requires
+        // the LFS filter, as GitHub's runner images do, otherwise fails `git status` on
+        // the pointer when `git-lfs` is not on the step's PATH.
         r#"set -eu
+           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
            printf '%s\n' "$(git rev-parse HEAD)" "$(git remote get-url origin)" \
               "$(git config --get remote.origin.fetch)" "$(git branch --show-current)" \
               "$(git rev-parse --is-shallow-repository)" > "$3"
