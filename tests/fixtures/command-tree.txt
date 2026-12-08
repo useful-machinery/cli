@@ -179,7 +179,6 @@ workflow run linear list
 workflow run list
 workflow run pause
 workflow run publication
-workflow run publication create
 workflow run publication list
 workflow run publication show
 workflow run record

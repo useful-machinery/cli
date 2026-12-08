@@ -4104,11 +4104,7 @@ fn show_wait_separates_failed_publication_handoff_from_execution() {
                     .unwrap_or_else(|| panic!("missing {value} in {report}"));
                 assert!(report.find("actor_authority_lost").unwrap() < report.find(*fact).unwrap());
             }
-            if wait {
-                assert!(report.contains(&format!(
-                    "useful workflow run publication create --run {RUN_ID}"
-                )));
-            }
+            assert!(!report.contains("publication create"), "{report}");
         }
         assert_eq!(server.finish().len(), 2);
     }

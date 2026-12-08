@@ -98,8 +98,7 @@
     "steps": [
       ["workflow", "run", "artifact", "list", "AUTO-12"],
       ["workflow", "run", "artifact", "download", "AUTO-12", "--output", "out/"],
-      ["workflow", "run", "artifact", "validate", "out/"],
-      ["workflow", "run", "publication", "create", "--run", "AUTO-12", "--export", "review", "--wait"]
+      ["workflow", "run", "artifact", "validate", "out/"]
     ]
   },
   {

@@ -3301,8 +3301,6 @@ that still acts as you. The local options (`--path`, `--execution-root`, `--run-
 `--agent-profiles`, `--pause-before`, `--owner`, `--external`, `--source-revision`) are
 usage errors beside a Cloud place. Cloud options, including `--no-owner` and `--priority`,
 are usage errors with `--on local`, the default. A run of a definition names no publication.
-Publish an export of a succeeded run with
-`useful workflow run publication create`.
 
 ```sh
 # Admit an inputless run of the definition's root workflow without waiting for execution.
@@ -3595,10 +3593,9 @@ colon. A pick reads `host`, `not provided`, `member credential of PRINCIPAL` (or
 (`the organization's secret` or `member secret`), version, who stored it, and the
 provider whose credential it replaced, when applicable. A run with no recorded picks
 prints no credential lines. The JSON report carries the same record in `run.credentialPicks`.
-On failure, inspect the existing publication or handoff
-and provider effects before creating another publication attempt. Human cancellation
-errors retain the requested mode, known receipt, Run state, interruption, and artifact
-delivery evidence for same-key reconciliation.
+On publication failure, inspect the existing publication or handoff and provider effects.
+Human cancellation errors retain the requested mode, known receipt, Run state, interruption,
+and artifact delivery evidence for same-key reconciliation.
 Create-wait exits nonzero unless the run succeeded; show-wait and cancel-wait
 exit zero on observed settlement, regardless of the Run's execution result. Timeout
 exits 1; SIGINT/SIGTERM exit 130/143 without sending a new cancellation request.
@@ -3709,70 +3706,20 @@ return 2 and do not inspect the artifact directory.
 ## GitHub artifact publications
 
 Publication commands use the selected human OAuth credential by default and accept
-`--api-key-file PATH|-` when the operation permits a service actor. They turn one
-available `git_branch` export from a succeeded Cloud run into a ready-for-review pull
-request. Run success and export declaration alone do not publish anything automatically;
-Publication commands create explicit post-run attempts. A run of a Cloud definition delivers
-no export to publish yet, so they apply to runs that already have one: runs created by
-workflow path before that form was retired, some of which named an export at creation and
-were handed off to an automatic attempt.
+`--api-key-file PATH|-` when the operation permits a service actor. Cloud creates no new
+Publication. These commands read Publications already made.
 
-`create` and `show` name the run with `--run RUN` and `list` with its `RUN`, a run ID or a
-subject such as `AUTO-12`, looked up in Cloud alone in the organization in effect; nothing
-under the `useful` home is read. The complete Publication command surface is:
+`show` names the run with `--run RUN` and `list` takes `RUN` as an argument. Both commands
+look up the run ID or subject, such as `AUTO-12`, only in Cloud in the organization in effect.
 
 ```sh
-# Create one attempt for an exact export and retain its identity.
-useful workflow run publication create --run "$run_id" --org acme-labs \
-  --export changes --json > publication-create.json
-publication_id=$(jq -er '.publication.id' publication-create.json)
-
-# Create another attempt and wait locally for its terminal outcome.
-useful workflow run publication create --run "$run_id" --org acme-labs \
-  --export changes --wait --timeout 30m
-
-# Read the current attempt, optionally waiting for a terminal snapshot.
-useful workflow run publication show "$publication_id" \
-  --run "$run_id" --org acme-labs --wait --timeout 30m
-
 # List one oldest-first page of attempts beneath the run.
 useful workflow run publication list "$run_id" \
   --org acme-labs --limit 50
-```
 
-To update an existing open pull request from the run's connected GitHub repository,
-select its repository-local number. Cloud captures its head when the request is accepted;
-use the optional hash when the caller has already inspected that exact revision:
-
-```sh
-useful workflow run publication create --run "$run_id" --org acme-labs --export changes \
-  --change-request 42 --expected-head "$inspected_head" --wait --json
-```
-
-An accepted update advances only the request's own source ref by a guarded fast-forward;
-it does not create another pull request or change its title, body, review state, labels,
-reviewers, draft status or base. Existing approvals **may still count** after the update,
-and preconfigured GitHub auto-merge or workflows **may proceed** under repository rules.
-Reviewers and repository owners must enforce their own approval policy; a successful
-Publication proves the guarded ref effect, not fresh human approval. A stale hash or
-ineligible request is refused at acceptance; a later race is reported on the separate
-Publication without changing the run's outcome.
-
-An explicit publication workflow first waits for a run that has an export, then creates and
-waits for the selected Publication:
-
-```sh
-set -euo pipefail
-organization=acme-labs
-
-useful workflow run show "$run_id" --org "$organization" \
-  --wait --timeout 30m --json > run-observed.json
-jq -e '.outcome == "shown" and .run.state == "succeeded"' run-observed.json >/dev/null
-
-useful workflow run publication create --run "$run_id" --org "$organization" \
-  --export changes --wait --timeout 30m --json > publication.json
-jq -e '.outcome == "succeeded"' publication.json >/dev/null
-publication_id=$(jq -er '.publication.id' publication.json)
+# Read a Publication from the list and wait for its terminal snapshot.
+useful workflow run publication show "$publication_id" \
+  --run "$run_id" --org acme-labs --wait --timeout 30m --json
 ```
 
 For a run handed off to an automatic attempt, `workflow run show --wait --json` follows the handoff
@@ -3780,15 +3727,6 @@ and that attempt and reports `.run.state`, `.run.publication`, and `.publication
 final JSON object; it exits zero on a terminal failure but retains the failure fields.
 `no_changes` and `pull_request_already_merged` are successful Publication outcomes,
 not newly created pull requests. Neither timeout nor a signal cancels remote work.
-
-Without `--wait`, `publication create` returns after Cloud accepts the attempt. With
-`--wait`, it polls the accepted Publication and exits zero only for a succeeded outcome.
-The caller may supply an opaque `--idempotency-key`; otherwise the CLI generates one and
-preserves it across the invocation's bounded acceptance retries and terminal output. The
-command never accepts a repository, base, destination branch, pull-request metadata, or
-branch-only mode. Cloud derives those values from the run and either reports
-`no_changes`, creates or exactly reuses an open pull request, reports an exact
-already-merged pull request, or stores a structured failure.
 
 `publication show` is a read: without `--wait`, it emits the current snapshot; with
 `--wait`, it polls until any terminal snapshot. Both forms exit zero when they retrieve a
@@ -3800,10 +3738,8 @@ local observation: they do not cancel, retry, delete, merge, or otherwise mutate
 Publication or its provider effects. Waiting JSON output is one complete document for
 terminal, timeout, or fatal read outcomes and is empty when a process signal wins.
 
-Publication consumes the run's existing private Artifact Set and grants no public
-artifact access or download URL. Plain output contains only the public Publication
-projection and credential-free, query-free provider links; it does not stream provider
-logs or expose credentials.
+Plain output contains the public Publication projection and credential-free, query-free
+provider links.
 
 ## Release policy
 

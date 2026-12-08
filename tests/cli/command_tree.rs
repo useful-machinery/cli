@@ -550,7 +550,6 @@ fn documented_scenario_arguments_reach_their_installed_leaf() {
                 | "workflow run artifact list"
                 | "workflow run artifact download"
                 | "workflow run artifact validate"
-                | "workflow run publication create"
                 | "project webhook create"
                 | "account credential connect" => 1,
                 _ if args.contains(&"--api-key-file") => 1,

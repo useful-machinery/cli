@@ -115,7 +115,7 @@ arguments may still have changed, as the later sections say.
 | `useful project webhook show` | `useful project webhook show` |
 | `useful project webhook test` | `useful project webhook test` |
 | `useful project webhook update` | `useful project webhook update` |
-| `useful publication create` | `useful workflow run publication create` |
+| `useful publication create` | Retired |
 | `useful publication list` | `useful workflow run publication list` |
 | `useful publication show` | `useful workflow run publication show` |
 | `useful run cancel` | `useful workflow run cancel` |
@@ -675,12 +675,11 @@ Retired, with no option in their place:
   options and documents are unchanged. `useful workflow run artifact validate DIR` still reads
   no credential and makes no request, and its document's `command` is `useful workflow run
   artifact validate`.
-- `useful workflow run publication create --run RUN --export NAME` and `useful workflow run
-  publication show PUBLICATION --run RUN` take the run as a required `--run` and `useful
-  workflow run publication list RUN` as its `RUN`, each with the organization in effect, in
-  place of `ORGANIZATION RUN`; `RUN` is a run ID or a subject, looked up in Cloud alone as for
-  `input`, where the earlier commands took a run ID alone. Their other options and their
-  documents are unchanged.
+- `useful workflow run publication show PUBLICATION --run RUN` takes a required `--run`, and
+  `useful workflow run publication list RUN` takes a positional `RUN`. Both use the
+  organization in effect in place of `ORGANIZATION RUN` and look up a run ID or subject in
+  Cloud alone, as for `input`. The earlier commands took a run ID alone. Their other options
+  and documents are unchanged.
 - `useful workflow run answer` continues a local run in this command, as a Cloud run
   continues on its runner; `--record-only` keeps the earlier local behavior, and
   `--question` is needed only when several questions are open: without it such an answer is

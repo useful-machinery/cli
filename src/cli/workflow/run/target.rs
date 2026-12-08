@@ -77,9 +77,8 @@ pub(super) struct CloudRunArg {
     run: PathBuf,
 }
 
-/// `--run RUN` of a leaf whose positional names something else, or nothing yet, under a Cloud
-/// run (`publication create`, `publication show`): a run ID or a subject, required, looked up
-/// as [`CloudRunArg`]'s.
+/// The required `--run RUN` for `publication show`, whose positional argument is a Publication
+/// ID. The run ID or subject is looked up as for [`CloudRunArg`].
 #[derive(Debug, Args)]
 pub(super) struct CloudRunOption {
     #[arg(long, value_name = "RUN", help = "Run ID or subject, in Cloud")]

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::HeaderValue;
 use reqwest::{Method, StatusCode, Url};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -12,44 +12,17 @@ use super::generated::{apis, models};
 use super::http_client::generated_configuration;
 use super::http_util::{self, BoundedBodyError, BufferedBlockingResponse};
 use super::problem::{
-    self, BAD_REQUEST, FORBIDDEN, IDEMPOTENCY_CONFLICT, INTERNAL_SERVER_ERROR, JSON_MEDIA_TYPE,
-    NOT_FOUND, REQUEST_BODY_TOO_LARGE, RETRYABLE_CONFLICT, UNAUTHORIZED,
+    self, BAD_REQUEST, FORBIDDEN, INTERNAL_SERVER_ERROR, JSON_MEDIA_TYPE, NOT_FOUND, UNAUTHORIZED,
 };
 use super::{HttpTransportPolicy, UnreachableCategory, classify_reqwest_error};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-const CREATE_ATTEMPTS: usize = 2;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const PRIVATE_CACHE_CONTROL: &str = "private, no-store";
-const GONE: &str = "https://api.usefulmachinery.com/problems/gone";
-const RUN_NOT_PUBLISHABLE: &str = "https://api.usefulmachinery.com/problems/run-not-publishable";
-const EXPORT_NOT_PUBLISHABLE: &str =
-    "https://api.usefulmachinery.com/problems/export-not-publishable";
-const TARGET_MISMATCH: &str =
-    "https://api.usefulmachinery.com/problems/publication-target-mismatch";
-const UNSUPPORTED_MEDIA_TYPE: &str =
-    "https://api.usefulmachinery.com/problems/unsupported-media-type";
 
 pub type Publication = models::Publication;
 pub type PublicationList = models::PublicationList;
 pub type PublicationState = models::publication::State;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExistingPublicationTarget<'a> {
-    pub number: i64,
-    pub expected_head: Option<&'a str>,
-}
-
-pub(super) fn target_selection(
-    target: ExistingPublicationTarget<'_>,
-) -> models::PublicationTargetSelection {
-    let mut selected = models::PublicationTargetSelection::new(
-        models::publication_target_selection::Kind::ExistingChangeRequest,
-    );
-    selected.number = Some(target.number);
-    selected.expected_head_oid = target.expected_head.map(str::to_owned);
-    selected
-}
 
 pub struct PublicationApi {
     configuration: apis::configuration::Configuration,
@@ -76,80 +49,6 @@ impl PublicationApi {
             generated_configuration(api_url, access_token, transport_policy, REQUEST_TIMEOUT)
                 .map_err(PublicationApiError::BuildClient)?;
         Ok(Self { configuration })
-    }
-
-    pub fn create(
-        &self,
-        organization: &str,
-        run_id: &str,
-        export_name: &str,
-        target: Option<ExistingPublicationTarget<'_>>,
-        idempotency_key: &str,
-        begin_dispatch: impl Fn() -> bool,
-    ) -> Result<Publication, PublicationFailure> {
-        let endpoint = format!(
-            "{}/v1/organizations/{}/runs/{}/publications",
-            self.configuration.base_path.trim_end_matches('/'),
-            apis::urlencode(organization),
-            apis::urlencode(run_id)
-        );
-        let mut request = models::CreatePublicationRequest::new(export_name.to_owned());
-        request.target = target.map(|selection| Box::new(target_selection(selection)));
-        let mut last_transport_failure = UnreachableCategory::Connection;
-        for attempt in 0..CREATE_ATTEMPTS {
-            if !begin_dispatch() {
-                return Err(PublicationFailure::Interrupted);
-            }
-            let response =
-                match super::generated_api_request(&self.configuration, Method::POST, &endpoint)
-                    .header("Idempotency-Key", idempotency_key)
-                    .json(&request)
-                    .send()
-                {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let category = classify_reqwest_error(&error);
-                        if retry_transport_failure(attempt, category, &mut last_transport_failure) {
-                            continue;
-                        }
-                        return Err(PublicationFailure::Unreachable(category));
-                    }
-                };
-            let status = response.status();
-            if status == StatusCode::ACCEPTED {
-                require_retryable_success_headers(response.headers(), idempotency_key)?;
-            }
-            match http_util::buffer_blocking_response(response) {
-                Ok(response) => {
-                    return decode_create_response(response, run_id, export_name, idempotency_key);
-                }
-                Err(BoundedBodyError::TooLarge) => {
-                    return Err(PublicationFailure::protocol(
-                        status == StatusCode::UNAUTHORIZED,
-                    ));
-                }
-                Err(BoundedBodyError::Transport(error)) if status == StatusCode::ACCEPTED => {
-                    let category = classify_reqwest_error(&error);
-                    if retry_transport_failure(attempt, category, &mut last_transport_failure) {
-                        continue;
-                    }
-                    return Err(PublicationFailure::Unreachable(category));
-                }
-                Err(BoundedBodyError::Transport(_)) if status == StatusCode::UNAUTHORIZED => {
-                    return Err(PublicationFailure::protocol(true));
-                }
-                Err(BoundedBodyError::Transport(error)) => {
-                    return Err(PublicationFailure::Unreachable(
-                        if status.is_server_error() {
-                            UnreachableCategory::Server
-                        } else {
-                            classify_reqwest_error(&error)
-                        },
-                    ));
-                }
-            }
-        }
-        Err(PublicationFailure::Unreachable(last_transport_failure))
     }
 
     pub fn get(
@@ -251,10 +150,7 @@ pub enum PublicationFailure {
     Forbidden,
     InvalidInput,
     NotFound,
-    Conflict,
-    Gone,
     Unreachable(UnreachableCategory),
-    Interrupted,
     Protocol { credential_rejected: bool },
 }
 
@@ -280,84 +176,13 @@ impl PublicationFailure {
     }
 }
 
-fn retry_transport_failure(
-    attempt: usize,
-    category: UnreachableCategory,
-    last_failure: &mut UnreachableCategory,
-) -> bool {
-    *last_failure = category;
-    let retry = http_util::can_retry_ambiguous_mutation(attempt, CREATE_ATTEMPTS, category);
-    if retry {
-        useful_support::sleep(useful_support::short_retry_delay());
-    }
-    retry
-}
-
-fn require_retryable_success_headers(
-    headers: &HeaderMap,
-    idempotency_key: &str,
-) -> Result<(), PublicationFailure> {
-    require_exact_header(headers.get_all("Idempotency-Key").iter(), idempotency_key)?;
-    require_exact_header(
-        headers.get_all(reqwest::header::CACHE_CONTROL).iter(),
-        PRIVATE_CACHE_CONTROL,
-    )?;
-    let content_type = headers
-        .get(reqwest::header::CONTENT_TYPE)
-        .map(http_util::media_type)
-        .transpose()
-        .map_err(|_| PublicationFailure::protocol(false))?;
-    if content_type.as_deref() != Some(JSON_MEDIA_TYPE) {
-        return Err(PublicationFailure::protocol(false));
-    }
-    let mut locations = headers.get_all(reqwest::header::LOCATION).iter();
-    if locations
-        .next()
-        .and_then(|location| location.to_str().ok())
-        .is_none_or(str::is_empty)
-        || locations.next().is_some()
-    {
-        return Err(PublicationFailure::protocol(false));
-    }
-    Ok(())
-}
-
-fn decode_create_response(
-    response: BufferedBlockingResponse,
-    requested_run_id: &str,
-    requested_export_name: &str,
-    expected_idempotency_key: &str,
-) -> Result<Publication, PublicationFailure> {
-    if response.status != StatusCode::ACCEPTED {
-        return Err(classify_failure(&response, Operation::Create));
-    }
-    require_media_type(&response, JSON_MEDIA_TYPE, false)?;
-    require_exact_header(response.idempotency_keys.iter(), expected_idempotency_key)?;
-    require_exact_header(response.cache_controls.iter(), PRIVATE_CACHE_CONTROL)?;
-    let publication = decode_closed_publication(&response.body)?;
-    validate_publication(
-        &publication,
-        requested_run_id,
-        Some(requested_export_name),
-        None,
-    )?;
-    let expected_location = format!(
-        "/v1/organizations/{}/runs/{}/publications/{}",
-        apis::urlencode(&publication.organization_id),
-        apis::urlencode(requested_run_id),
-        apis::urlencode(&publication.id)
-    );
-    require_exact_header(response.locations.iter(), &expected_location)?;
-    Ok(publication)
-}
-
 fn decode_get_response(
     response: BufferedBlockingResponse,
     requested_run_id: &str,
     requested_publication_id: &str,
 ) -> Result<Publication, PublicationFailure> {
     if response.status != StatusCode::OK {
-        return Err(classify_failure(&response, Operation::Get));
+        return Err(classify_failure(&response));
     }
     require_media_type(&response, JSON_MEDIA_TYPE, false)?;
     require_exact_header(response.cache_controls.iter(), PRIVATE_CACHE_CONTROL)?;
@@ -365,7 +190,6 @@ fn decode_get_response(
     validate_publication(
         &publication,
         requested_run_id,
-        None,
         Some(requested_publication_id),
     )?;
     Ok(publication)
@@ -377,24 +201,14 @@ fn decode_list_response(
     maximum_items: usize,
 ) -> Result<PublicationList, PublicationFailure> {
     if response.status != StatusCode::OK {
-        return Err(classify_failure(&response, Operation::List));
+        return Err(classify_failure(&response));
     }
     require_media_type(&response, JSON_MEDIA_TYPE, false)?;
     require_exact_header(response.cache_controls.iter(), PRIVATE_CACHE_CONTROL)?;
     decode_closed_publication_list(&response.body, requested_run_id, maximum_items)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Operation {
-    Create,
-    Get,
-    List,
-}
-
-fn classify_failure(
-    response: &BufferedBlockingResponse,
-    operation: Operation,
-) -> PublicationFailure {
+fn classify_failure(response: &BufferedBlockingResponse) -> PublicationFailure {
     match response.status {
         StatusCode::BAD_REQUEST => validated_problem_failure(
             response,
@@ -414,57 +228,12 @@ fn classify_failure(
         StatusCode::NOT_FOUND => {
             validated_problem_failure(response, &[NOT_FOUND], PublicationFailure::NotFound, false)
         }
-        StatusCode::CONFLICT if operation == Operation::Create => validated_problem_failure(
-            response,
-            &[
-                IDEMPOTENCY_CONFLICT,
-                RUN_NOT_PUBLISHABLE,
-                EXPORT_NOT_PUBLISHABLE,
-                TARGET_MISMATCH,
-            ],
-            PublicationFailure::Conflict,
-            false,
-        ),
-        StatusCode::GONE if operation == Operation::Create => {
-            validated_problem_failure(response, &[GONE], PublicationFailure::Gone, false)
-        }
-        StatusCode::PAYLOAD_TOO_LARGE if operation == Operation::Create => {
-            validated_problem_failure(
-                response,
-                &[REQUEST_BODY_TOO_LARGE],
-                PublicationFailure::InvalidInput,
-                false,
-            )
-        }
-        StatusCode::UNSUPPORTED_MEDIA_TYPE if operation == Operation::Create => {
-            validated_problem_failure(
-                response,
-                &[UNSUPPORTED_MEDIA_TYPE],
-                PublicationFailure::InvalidInput,
-                false,
-            )
-        }
         StatusCode::INTERNAL_SERVER_ERROR => validated_problem_failure(
             response,
             &[INTERNAL_SERVER_ERROR],
             PublicationFailure::Unreachable(UnreachableCategory::Server),
             false,
         ),
-        StatusCode::SERVICE_UNAVAILABLE if operation == Operation::Create => {
-            let failure = validated_problem_failure(
-                response,
-                &[RETRYABLE_CONFLICT],
-                PublicationFailure::Unreachable(UnreachableCategory::Server),
-                false,
-            );
-            if matches!(failure, PublicationFailure::Protocol { .. })
-                || !valid_retry_after(&response.retry_afters)
-            {
-                PublicationFailure::protocol(false)
-            } else {
-                failure
-            }
-        }
         _ => PublicationFailure::protocol(false),
     }
 }
@@ -488,16 +257,6 @@ fn validated_problem_failure(
     } else {
         PublicationFailure::protocol(credential_rejected)
     }
-}
-
-fn valid_retry_after(values: &[HeaderValue]) -> bool {
-    let mut values = values.iter();
-    values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|seconds| seconds > 0)
-        && values.next().is_none()
 }
 
 fn require_exact_header<'a>(
@@ -665,7 +424,7 @@ fn decode_closed_publication_list(
         .map(decode_closed_publication_value)
         .map(|result| {
             result.and_then(|publication| {
-                validate_publication(&publication, requested_run_id, None, None)?;
+                validate_publication(&publication, requested_run_id, None)?;
                 Ok(publication)
             })
         })
@@ -848,7 +607,6 @@ fn require_closed_object(
 fn validate_publication(
     publication: &Publication,
     requested_run_id: &str,
-    requested_export_name: Option<&str>,
     requested_publication_id: Option<&str>,
 ) -> Result<(), PublicationFailure> {
     use models::publication::{Outcome, ProviderKind, State};
@@ -875,7 +633,6 @@ fn validate_publication(
         && useful_support::valid_typed_id(&publication.target.repository_connection_id, "rpc_");
     let snapshot_valid = publication.run_id == requested_run_id
         && requested_publication_id.is_none_or(|expected| publication.id == expected)
-        && requested_export_name.is_none_or(|expected| publication.export_name == expected)
         && useful_support::is_identifier(&publication.export_name)
         && publication.version >= 1
         && publication.artifact.artifact_version == 1

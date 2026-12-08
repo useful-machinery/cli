@@ -337,19 +337,14 @@ pub(in crate::cli) fn write_automatic_publication(
     {
         writeln!(
             out,
-            "\nInspect the failed attempt with useful workflow run publication show {} --run {}. After resolving the failure, review provider effects before creating another publication for this Run and export.",
+            "\nInspect the failed attempt with useful workflow run publication show {} --run {}.",
             failed.id, failed.run_id
         )?;
-    } else if let Some(run) = run.filter(|run| {
-        run.publication
-            .as_deref()
-            .is_some_and(|handoff| handoff.state == RunPublicationHandoffState::Failed)
-    }) {
-        writeln!(
-            out,
-            "\nInspect the failed automatic publication handoff. After resolving the failure, check for an existing attempt before using useful workflow run publication create --run {} for this Run and export.",
-            run.id
-        )?;
+    } else if run
+        .and_then(|run| run.publication.as_deref())
+        .is_some_and(|handoff| handoff.state == RunPublicationHandoffState::Failed)
+    {
+        writeln!(out, "\nInspect the failed automatic publication handoff.")?;
     }
     Ok(())
 }

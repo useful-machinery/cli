@@ -34,8 +34,8 @@ fn every_scenario_step_parses_against_the_command_tree() {
     let scenarios = scenarios().expect("scenario fixture");
     assert_eq!(scenarios.len(), 13);
     let steps = || scenarios.iter().flat_map(|scenario| scenario.steps.iter());
-    assert_eq!(steps().count(), 67);
-    assert_eq!(steps().collect::<BTreeSet<_>>().len(), 61);
+    assert_eq!(steps().count(), 66);
+    assert_eq!(steps().collect::<BTreeSet<_>>().len(), 60);
 
     let root = Cli::command();
     for scenario in &scenarios {

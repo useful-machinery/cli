@@ -1,7 +1,6 @@
-//! `useful workflow run publication`: a Cloud run's Publications, which `create`, `list` and
-//! `show` reach through the run `RUN` or `--run RUN` names in Cloud alone in the organization in
-//! effect, reading nothing under the `useful` home. `create` and `show` take the run as `--run`,
-//! since a creation has no existing subject and a Publication is read under its run.
+//! Show and list a Cloud run's Publications in the organization in effect.
+//! `list` takes `RUN` as its positional argument. `show` takes a Publication ID and `--run RUN`.
+//! Both resolve the run in Cloud.
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -11,20 +10,18 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 
 use super::cloud_api::output::redacted_human_url;
-use super::cloud_api::parse_idempotency_key;
 use super::target::{CloudOptions, CloudRunArg, CloudRunOption, InCloud};
 use crate::cli;
 use crate::cli::context::OrgArgs;
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
-    ExistingPublicationTarget, HttpTransportPolicy, Publication, PublicationApi,
-    PublicationFailure, PublicationList, PublicationState,
+    HttpTransportPolicy, Publication, PublicationApi, PublicationFailure, PublicationList,
+    PublicationState,
 };
 use useful_human_auth::Deployment;
 
-pub(super) const ABOUT: &str = "Publish a run's exports and read its publications";
+pub(super) const ABOUT: &str = "Read a run's publications";
 const PATH: &[&str] = &["workflow", "run", "publication"];
-const CREATE: &str = "useful workflow run publication create";
 const LIST: &str = "useful workflow run publication list";
 const SHOW: &str = "useful workflow run publication show";
 
@@ -36,8 +33,6 @@ pub(super) struct Command {
 
 #[derive(Debug, Subcommand)]
 enum PublicationCommand {
-    #[command(about = "Publish a run's export as a branch or pull request")]
-    Create(CreateCommand),
     #[command(about = "List a run's publications")]
     List(ListCommand),
     #[command(about = "Show a publication's state")]
@@ -57,45 +52,6 @@ struct PublicationWaitArgs {
         help = cli::WAIT_TIMEOUT_HELP
     )]
     timeout: Option<Duration>,
-}
-
-#[derive(Debug, Args)]
-struct CreateCommand {
-    #[command(flatten)]
-    run: CloudRunOption,
-
-    #[arg(
-        long,
-        value_name = "NAME",
-        value_parser = parse_export_name,
-        help = "Git branch export name (must be available)"
-    )]
-    export: String,
-
-    #[arg(long, value_name = "NUMBER", value_parser = parse_change_request,
-        help = "Update an existing GitHub pull request instead of opening a new one")]
-    change_request: Option<i64>,
-
-    #[arg(long, requires = "change_request", value_name = "HASH", value_parser = parse_expected_head,
-        help = "Require the existing pull request to have this head commit")]
-    expected_head: Option<String>,
-
-    #[arg(
-        long,
-        value_name = "KEY",
-        value_parser = parse_idempotency_key,
-        help = "Opaque request identity (generated when omitted)"
-    )]
-    idempotency_key: Option<String>,
-
-    #[command(flatten)]
-    wait: PublicationWaitArgs,
-
-    #[command(flatten)]
-    org: OrgArgs,
-
-    #[command(flatten)]
-    options: CloudOptions,
 }
 
 #[derive(Debug, Args)]
@@ -139,7 +95,6 @@ impl Command {
     pub(super) fn execute(self) -> cli::CommandResult {
         match self.command {
             None => cli::print_help(PATH),
-            Some(PublicationCommand::Create(command)) => command.execute(),
             Some(PublicationCommand::Show(command)) => command.execute(),
             Some(PublicationCommand::List(command)) => command.execute(),
         }
@@ -163,290 +118,6 @@ macro_rules! find {
     };
 }
 
-#[derive(Clone)]
-struct CreateRecovery {
-    idempotency_key: String,
-    publication_id: Option<String>,
-}
-
-impl CreateCommand {
-    fn execute(self) -> cli::CommandResult {
-        let cloud = find!(self, CREATE);
-        let idempotency_key = match self.idempotency_key.clone() {
-            Some(key) => key,
-            None => useful_support::generate_idempotency_key()
-                .context("generate Cloud publication request identity")?,
-        };
-        if self.wait.wait {
-            self.execute_waiting(cloud, idempotency_key)
-        } else {
-            self.execute_without_wait(cloud, idempotency_key)
-        }
-    }
-
-    fn execute_without_wait(self, cloud: InCloud, idempotency_key: String) -> cli::CommandResult {
-        let signal_deployment = cloud.deployment.fingerprint().api_url().to_owned();
-        let signal_organization = cloud.organization.clone();
-        let signal_run_id = cloud.run_id.clone();
-        let signal_export = self.export.clone();
-        let signal_json = self.options.json;
-        let operation_key = idempotency_key.clone();
-        cli::execute_mutation_with_signals(
-            "Cloud publication creation",
-            idempotency_key,
-            move |control| self.execute_blocking(&cloud, &operation_key, control),
-            move |signal, snapshot| {
-                cli::report_dispatched_signal(signal, snapshot, |idempotency_key| {
-                    write_unknown(
-                        &signal_deployment,
-                        &signal_organization,
-                        &signal_run_id,
-                        &signal_export,
-                        &idempotency_key,
-                        signal_json,
-                        signal,
-                    )
-                    .map_err(Into::into)
-                })
-            },
-        )
-    }
-
-    fn execute_waiting(self, cloud: InCloud, idempotency_key: String) -> cli::CommandResult {
-        let timeout = self.wait.timeout;
-        let signal_deployment = cloud.deployment.fingerprint().api_url().to_owned();
-        let signal_organization = cloud.organization.clone();
-        let signal_run_id = cloud.run_id.clone();
-        let signal_export = self.export.clone();
-        let signal_json = self.options.json;
-        let timeout_deployment = signal_deployment.clone();
-        let timeout_organization = signal_organization.clone();
-        let timeout_run_id = signal_run_id.clone();
-        let timeout_json = signal_json;
-        let operation_key = idempotency_key.clone();
-        cli::execute_mutation_with_signals_and_deferred_timeout(
-            "Cloud publication creation and observation",
-            CreateRecovery {
-                idempotency_key,
-                publication_id: None,
-            },
-            timeout,
-            move |control, timeout_start| {
-                self.execute_waiting_blocking(&cloud, &operation_key, control, timeout_start)
-            },
-            move |signal, snapshot| {
-                if snapshot.recovery.publication_id.is_some() {
-                    Ok(signal)
-                } else {
-                    cli::report_dispatched_signal(signal, snapshot, |recovery| {
-                        write_unknown(
-                            &signal_deployment,
-                            &signal_organization,
-                            &signal_run_id,
-                            &signal_export,
-                            &recovery.idempotency_key,
-                            signal_json,
-                            signal,
-                        )
-                        .map_err(Into::into)
-                    })
-                }
-            },
-            move |snapshot| {
-                let Some(publication_id) = snapshot.recovery.publication_id else {
-                    return Ok(ExitCode::GeneralFailure);
-                };
-                write_wait_timeout(&WaitOutputContext {
-                    deployment: timeout_deployment,
-                    organization: String::from(&*timeout_organization),
-                    run_id: timeout_run_id,
-                    publication_id,
-                    idempotency_key: Some(snapshot.recovery.idempotency_key),
-                    json: timeout_json,
-                })
-                .map_err(Into::into)
-            },
-        )
-    }
-
-    fn submit(
-        &self,
-        cloud: &InCloud,
-        idempotency_key: &str,
-        begin_dispatch: impl Fn() -> bool,
-    ) -> anyhow::Result<Result<Publication, PublicationFailure>> {
-        let deployment = &cloud.deployment;
-        with_api(
-            deployment,
-            self.options.http.transport_policy(),
-            &self.options.authentication,
-            |api| {
-                api.create(
-                    &cloud.organization,
-                    &cloud.run_id,
-                    &self.export,
-                    self.change_request.map(|number| ExistingPublicationTarget {
-                        number,
-                        expected_head: self.expected_head.as_deref(),
-                    }),
-                    idempotency_key,
-                    &begin_dispatch,
-                )
-            },
-        )
-    }
-
-    fn execute_blocking(
-        self,
-        cloud: &InCloud,
-        idempotency_key: &str,
-        control: &cli::OperationControl<String>,
-    ) -> cli::CommandResult {
-        let deployment = &cloud.deployment;
-        let result = self.submit(cloud, idempotency_key, || control.begin_dispatch());
-        cli::complete_operation(control, || match result {
-            Ok(result) => write_create(
-                &CreateOutputContext {
-                    deployment: deployment.fingerprint().api_url(),
-                    organization: &cloud.organization,
-                    run_id: &cloud.run_id,
-                    export_name: &self.export,
-                    idempotency_key,
-                    authentication: self.options.authentication.kind(),
-                    json: self.options.json,
-                    dispatched: control.dispatched(),
-                },
-                result,
-            )
-            .map_err(Into::into),
-            Err(_) if control.dispatched() => write_unknown(
-                deployment.fingerprint().api_url(),
-                &cloud.organization,
-                &cloud.run_id,
-                &self.export,
-                idempotency_key,
-                self.options.json,
-                ExitCode::GeneralFailure,
-            )
-            .map_err(Into::into),
-            Err(error) => Err(error.into()),
-        })
-    }
-
-    fn execute_waiting_blocking(
-        self,
-        cloud: &InCloud,
-        idempotency_key: &str,
-        control: &cli::OperationControl<CreateRecovery>,
-        timeout_start: &cli::DeferredObservationTimeoutStart,
-    ) -> cli::CommandResult {
-        let deployment = &cloud.deployment;
-        let result = self.submit(cloud, idempotency_key, || control.begin_dispatch());
-        let publication = match result {
-            Ok(Ok(publication)) => publication,
-            Ok(Err(failure)) => {
-                return cli::complete_operation(control, || {
-                    write_create(
-                        &CreateOutputContext {
-                            deployment: deployment.fingerprint().api_url(),
-                            organization: &cloud.organization,
-                            run_id: &cloud.run_id,
-                            export_name: &self.export,
-                            idempotency_key,
-                            authentication: self.options.authentication.kind(),
-                            json: self.options.json,
-                            dispatched: control.dispatched(),
-                        },
-                        Err(failure),
-                    )
-                    .map_err(Into::into)
-                });
-            }
-            Err(_) if control.dispatched() => {
-                return cli::complete_operation(control, || {
-                    write_unknown(
-                        deployment.fingerprint().api_url(),
-                        &cloud.organization,
-                        &cloud.run_id,
-                        &self.export,
-                        idempotency_key,
-                        self.options.json,
-                        ExitCode::GeneralFailure,
-                    )
-                    .map_err(Into::into)
-                });
-            }
-            Err(error) => {
-                return cli::complete_operation(control, || Err(error.into()));
-            }
-        };
-
-        if !control.update_recovery(CreateRecovery {
-            idempotency_key: idempotency_key.to_owned(),
-            publication_id: Some(publication.id.clone()),
-        }) {
-            return Ok(ExitCode::GeneralFailure);
-        }
-        timeout_start.start();
-
-        let publication_id = publication.id.clone();
-        let result = match terminal_publication_state(&publication) {
-            Some(state) => Ok(WaitObservation::Terminal {
-                resource: Box::new(publication),
-                state,
-            }),
-            None => {
-                let clock = cli::SystemObservationClock;
-                let reference = PublicationObservationReference {
-                    organization: &cloud.organization,
-                    run_id: &cloud.run_id,
-                    publication_id: &publication_id,
-                };
-                let transport_policy = self.options.http.transport_policy();
-                wait_for_terminal_publication(
-                    || {
-                        observe_publication(
-                            deployment,
-                            transport_policy,
-                            &self.options.authentication,
-                            reference,
-                        )
-                    },
-                    PublicationObservationFailure::retryable,
-                    self.wait.timeout,
-                    control,
-                    &clock,
-                )
-            }
-        };
-        if !control.begin_completion() {
-            return Ok(ExitCode::GeneralFailure);
-        }
-        let read_context = ReadOutputContext {
-            deployment: deployment.fingerprint().api_url(),
-            organization: &cloud.organization,
-            run_id: &cloud.run_id,
-            publication_id: Some(&publication_id),
-            idempotency_key: Some(idempotency_key),
-            authentication: self.options.authentication.kind(),
-            json: self.options.json,
-        };
-        write_wait_observation(
-            result,
-            &read_context,
-            &WaitOutputContext {
-                deployment: read_context.deployment.to_owned(),
-                organization: read_context.organization.to_owned(),
-                run_id: read_context.run_id.to_owned(),
-                publication_id: publication_id.clone(),
-                idempotency_key: Some(idempotency_key.to_owned()),
-                json: read_context.json,
-            },
-            TerminalPublicationState::exit_code,
-        )
-    }
-}
-
 impl ShowCommand {
     fn output_context(&self, cloud: &InCloud) -> WaitOutputContext {
         WaitOutputContext {
@@ -454,7 +125,6 @@ impl ShowCommand {
             organization: cloud.organization.clone(),
             run_id: cloud.run_id.clone(),
             publication_id: self.publication.clone(),
-            idempotency_key: None,
             json: self.options.json,
         }
     }
@@ -484,7 +154,6 @@ impl ShowCommand {
                         organization: &cloud.organization,
                         run_id: &cloud.run_id,
                         publication_id: Some(&self.publication),
-                        idempotency_key: None,
                         authentication: self.options.authentication.kind(),
                         json: self.options.json,
                     },
@@ -545,11 +214,10 @@ impl ShowCommand {
             organization: &wait_context.organization,
             run_id: &wait_context.run_id,
             publication_id: Some(&wait_context.publication_id),
-            idempotency_key: None,
             authentication: self.options.authentication.kind(),
             json: wait_context.json,
         };
-        write_wait_observation(result, &read_context, &wait_context, |_| ExitCode::Success)
+        write_wait_observation(result, &read_context, &wait_context)
     }
 }
 
@@ -579,7 +247,6 @@ impl ListCommand {
                         organization: &cloud.organization,
                         run_id: &cloud.run_id,
                         publication_id: None,
-                        idempotency_key: None,
                         authentication: self.options.authentication.kind(),
                         json: self.options.json,
                     },
@@ -609,13 +276,6 @@ impl TerminalPublicationState {
         match self {
             Self::Succeeded => "✓ Publication succeeded.",
             Self::Failed => "✗ Publication failed.",
-        }
-    }
-
-    const fn exit_code(self) -> ExitCode {
-        match self {
-            Self::Succeeded => ExitCode::Success,
-            Self::Failed => ExitCode::GeneralFailure,
         }
     }
 }
@@ -693,31 +353,6 @@ fn parse_publication_id(value: &str) -> Result<String, String> {
     }
 }
 
-fn parse_change_request(value: &str) -> Result<i64, String> {
-    let number = value
-        .parse::<i64>()
-        .map_err(|_| "expected a positive pull request number".to_owned())?;
-    if !(1..=9_007_199_254_740_991).contains(&number) {
-        return Err("expected a positive pull request number".to_owned());
-    }
-    Ok(number)
-}
-
-fn parse_expected_head(value: &str) -> Result<String, String> {
-    if !useful_support::is_lowercase_hex(value, 40) {
-        return Err("expected a lowercase 40-character Git commit hash".to_owned());
-    }
-    Ok(value.to_owned())
-}
-
-fn parse_export_name(value: &str) -> Result<String, String> {
-    if useful_support::is_identifier(value) {
-        Ok(value.to_owned())
-    } else {
-        Err("must be a lower-camel identifier of at most 64 ASCII characters".to_owned())
-    }
-}
-
 fn with_api<T>(
     deployment: &Deployment,
     transport_policy: HttpTransportPolicy,
@@ -748,23 +383,11 @@ fn with_api<T>(
     )
 }
 
-struct CreateOutputContext<'a> {
-    deployment: &'a str,
-    organization: &'a str,
-    run_id: &'a str,
-    export_name: &'a str,
-    idempotency_key: &'a str,
-    authentication: cli::PrincipalAuthenticationKind,
-    json: bool,
-    dispatched: bool,
-}
-
 struct ReadOutputContext<'a> {
     deployment: &'a str,
     organization: &'a str,
     run_id: &'a str,
     publication_id: Option<&'a str>,
-    idempotency_key: Option<&'a str>,
     authentication: cli::PrincipalAuthenticationKind,
     json: bool,
 }
@@ -774,39 +397,7 @@ struct WaitOutputContext {
     organization: String,
     run_id: String,
     publication_id: String,
-    idempotency_key: Option<String>,
     json: bool,
-}
-
-fn write_create(
-    context: &CreateOutputContext<'_>,
-    result: Result<Publication, PublicationFailure>,
-) -> anyhow::Result<ExitCode> {
-    match result {
-        Ok(publication) => {
-            if context.json {
-                cli::write_pretty_json(&CreateResult {
-                    schema_version: 1,
-                    deployment: context.deployment,
-                    idempotency_key: context.idempotency_key,
-                    publication: &publication,
-                })
-                .context("write Cloud publication result")?;
-            } else {
-                let mut output = io::stdout().lock();
-                writeln!(output, "✓ Publication accepted.\n")?;
-                write_publication_human(
-                    &mut output,
-                    &publication,
-                    HumanPublicationLayout::Details,
-                )?;
-                writeln!(output, "idempotency key: {}", context.idempotency_key)?;
-                writeln!(output, "deployment: {}", context.deployment)?;
-            }
-            Ok(ExitCode::Success)
-        }
-        Err(failure) => write_failure(context, &failure),
-    }
 }
 
 fn write_show(
@@ -814,13 +405,9 @@ fn write_show(
     result: Result<Publication, PublicationFailure>,
 ) -> anyhow::Result<ExitCode> {
     match result {
-        Ok(publication) => write_publication_result(
-            context,
-            &publication,
-            "found",
-            "✓ Publication found.",
-            ExitCode::Success,
-        ),
+        Ok(publication) => {
+            write_publication_result(context, &publication, "found", "✓ Publication found.")
+        }
         Err(failure) => write_read_failure(context, &failure),
     }
 }
@@ -829,26 +416,18 @@ fn write_wait_terminal(
     context: &ReadOutputContext<'_>,
     publication: &Publication,
     state: TerminalPublicationState,
-    exit_code: ExitCode,
 ) -> anyhow::Result<ExitCode> {
-    write_publication_result(
-        context,
-        publication,
-        state.outcome(),
-        state.heading(),
-        exit_code,
-    )
+    write_publication_result(context, publication, state.outcome(), state.heading())
 }
 
 fn write_wait_observation(
     result: Result<WaitObservation, PublicationObservationFailure>,
     read_context: &ReadOutputContext<'_>,
     wait_context: &WaitOutputContext,
-    terminal_exit: impl Fn(TerminalPublicationState) -> ExitCode,
 ) -> cli::CommandResult {
     match result {
         Ok(WaitObservation::Terminal { resource, state }) => {
-            write_wait_terminal(read_context, &resource, state, terminal_exit(state))
+            write_wait_terminal(read_context, &resource, state)
         }
         Ok(WaitObservation::TimedOut) => write_wait_timeout(wait_context),
         Ok(WaitObservation::Stopped) => Ok(ExitCode::GeneralFailure),
@@ -865,14 +444,12 @@ fn write_publication_result(
     publication: &Publication,
     outcome: &'static str,
     heading: &str,
-    exit_code: ExitCode,
 ) -> anyhow::Result<ExitCode> {
     if context.json {
         cli::write_pretty_json(&PublicationResult {
             schema_version: 1,
             deployment: context.deployment,
             outcome,
-            idempotency_key: context.idempotency_key,
             publication,
         })
         .context("write Cloud publication result")?;
@@ -880,12 +457,9 @@ fn write_publication_result(
         let mut output = io::stdout().lock();
         writeln!(output, "{heading}\n")?;
         write_publication_human(&mut output, publication, HumanPublicationLayout::Details)?;
-        if let Some(idempotency_key) = context.idempotency_key {
-            writeln!(output, "idempotency key: {idempotency_key}")?;
-        }
         writeln!(output, "deployment: {}", context.deployment)?;
     }
-    Ok(exit_code)
+    Ok(ExitCode::Success)
 }
 
 fn write_wait_timeout(context: &WaitOutputContext) -> anyhow::Result<ExitCode> {
@@ -897,22 +471,16 @@ fn write_wait_timeout(context: &WaitOutputContext) -> anyhow::Result<ExitCode> {
             organization_ref: &context.organization,
             run_id: &context.run_id,
             publication_id: Some(&context.publication_id),
-            idempotency_key: context.idempotency_key.as_deref(),
             category: None,
         })
         .context("write Cloud publication timeout")?;
     } else {
         writeln!(
             io::stderr().lock(),
-            "error: Cloud publication observation reached its timeout\n\npublication: {}\nrun: {}\norganization: {}{}\n\nRun the command again with --wait and a longer --timeout, or omit --timeout.",
+            "error: Cloud publication observation reached its timeout\n\npublication: {}\nrun: {}\norganization: {}\n\nRun the command again with --wait and a longer --timeout, or omit --timeout.",
             context.publication_id,
             context.run_id,
-            context.organization,
-            context
-                .idempotency_key
-                .as_ref()
-                .map(|key| format!("\nidempotency key: {key}"))
-                .unwrap_or_default()
+            context.organization
         )?;
     }
     Ok(ExitCode::GeneralFailure)
@@ -1080,102 +648,6 @@ fn enum_text(value: &impl Serialize) -> anyhow::Result<String> {
     }
 }
 
-fn write_failure(
-    context: &CreateOutputContext<'_>,
-    failure: &PublicationFailure,
-) -> anyhow::Result<ExitCode> {
-    let (outcome, category, human, class) = match failure {
-        PublicationFailure::Unauthenticated => (
-            "unauthenticated",
-            None,
-            context
-                .authentication
-                .rejected_error(if context.dispatched {
-                    "error: Cloud publication access requires sign-in\n\nSign in first, then retry with the same --idempotency-key:\n  useful account login"
-                } else {
-                    "error: Cloud publication access requires sign-in\n\nSign in first:\n  useful account login"
-                })
-                .to_owned(),
-            OutcomeClass::Unauthenticated,
-        ),
-        PublicationFailure::Forbidden => (
-            "forbidden",
-            None,
-            "error: Cloud publication operation is not permitted for this account\n\nAsk an organization owner to check your access.".to_owned(),
-            OutcomeClass::Forbidden,
-        ),
-        PublicationFailure::InvalidInput => (
-            "invalid_input",
-            None,
-            format!("error: Cloud publication input rejected by {}\n\nCheck the organization, run, export, and idempotency key, then try again.", context.deployment),
-            OutcomeClass::GeneralFailure,
-        ),
-        PublicationFailure::NotFound => (
-            "not_found",
-            None,
-            "error: Cloud publication parent run not found or unavailable\n\nCheck the organization and run identifier, then try again.".to_owned(),
-            OutcomeClass::GeneralFailure,
-        ),
-        PublicationFailure::Conflict => (
-            "conflict",
-            None,
-            "error: Cloud publication request conflicts with current state\n\nCheck the run, export, repository binding, and idempotency key before trying again.".to_owned(),
-            OutcomeClass::GeneralFailure,
-        ),
-        PublicationFailure::Gone => (
-            "gone",
-            None,
-            "error: Cloud publication artifact is no longer available\n\nCreate a new run to produce another publishable export.".to_owned(),
-            OutcomeClass::GeneralFailure,
-        ),
-        PublicationFailure::Unreachable(category) => (
-            "unreachable",
-            Some(category.as_str()),
-            if context.dispatched {
-                format!("error: contact Cloud publication API at {}: {}\n\nRetry with the same --idempotency-key after network access is restored.", context.deployment, category.as_str())
-            } else {
-                format!("error: contact Cloud publication API at {}: {}\n\nTry again after network access is restored.", context.deployment, category.as_str())
-            },
-            cli::unreachable_outcome_class(*category),
-        ),
-        PublicationFailure::Interrupted => (
-            "interrupted",
-            None,
-            "error: Cloud publication creation was interrupted\n\nRetry with the same --idempotency-key to resolve the request.".to_owned(),
-            OutcomeClass::Interrupted,
-        ),
-        PublicationFailure::Protocol { .. } => (
-            "invalid_response",
-            None,
-            "error: Cloud publication API response does not match the public contract\n\nRetry with the same --idempotency-key later.".to_owned(),
-            OutcomeClass::Protocol,
-        ),
-    };
-    let human = if context.dispatched {
-        with_recovery_key(human, context.idempotency_key)
-    } else {
-        human
-    };
-    if context.json {
-        cli::write_pretty_json(&FailureResult {
-            schema_version: 1,
-            deployment: context.deployment,
-            outcome,
-            organization_ref: context.organization,
-            run_id: context.run_id,
-            export_name: context.export_name,
-            idempotency_key: context.idempotency_key,
-            category,
-        })
-        .context("write Cloud publication failure")?;
-    } else {
-        writeln!(io::stderr().lock(), "{human}")?;
-    }
-    Ok(class.exit_code())
-}
-
-// Read failures intentionally omit creation-only retry coordinates. Keeping this projection
-// separate prevents a show or list error from implying that a mutation may have committed.
 fn write_read_failure(
     context: &ReadOutputContext<'_>,
     failure: &PublicationFailure,
@@ -1225,25 +697,13 @@ fn write_read_failure(
             ),
             cli::unreachable_outcome_class(*category),
         ),
-        PublicationFailure::Interrupted => (
-            "interrupted",
-            None,
-            "error: Cloud publication read was interrupted\n\nRun the command again.".to_owned(),
-            OutcomeClass::Interrupted,
-        ),
-        PublicationFailure::Conflict
-        | PublicationFailure::Gone
-        | PublicationFailure::Protocol { .. } => (
+        PublicationFailure::Protocol { .. } => (
             "invalid_response",
             None,
             "error: Cloud publication API response does not match the public contract\n\nTry again later."
                 .to_owned(),
             OutcomeClass::Protocol,
         ),
-    };
-    let human = match context.idempotency_key {
-        Some(idempotency_key) => with_recovery_key(human, idempotency_key),
-        None => human,
     };
     if context.json {
         cli::write_pretty_json(&cli::ObservationResult {
@@ -1253,7 +713,6 @@ fn write_read_failure(
             organization_ref: context.organization,
             run_id: context.run_id,
             publication_id: context.publication_id,
-            idempotency_key: context.idempotency_key,
             category,
         })
         .context("write Cloud publication failure")?;
@@ -1263,91 +722,13 @@ fn write_read_failure(
     Ok(class.exit_code())
 }
 
-fn with_recovery_key(human: String, idempotency_key: &str) -> String {
-    if let Some((diagnostic, remedy)) = human.split_once("\n\n") {
-        format!("{diagnostic}\nidempotency key: {idempotency_key}\n\n{remedy}")
-    } else {
-        format!("{human}\nidempotency key: {idempotency_key}")
-    }
-}
-
-fn write_unknown(
-    deployment: &str,
-    organization: &str,
-    run_id: &str,
-    export_name: &str,
-    idempotency_key: &str,
-    json: bool,
-    exit_code: ExitCode,
-) -> anyhow::Result<ExitCode> {
-    if json {
-        cli::write_pretty_json(&UnknownResult {
-            schema_version: 1,
-            deployment,
-            outcome: "unknown",
-            organization_ref: organization,
-            run_id,
-            export_name,
-            idempotency_key,
-            commitment: "unknown",
-        })
-        .context("write unresolved Cloud publication result")?;
-    } else {
-        writeln!(
-            io::stderr().lock(),
-            "error: publication acceptance is unknown\n\nrun: {run_id}\nexport: {export_name}\norganization: {organization}\nidempotency key: {idempotency_key}\ncommitment: unknown\n\nRetry with the same --idempotency-key to resolve the request."
-        )?;
-    }
-    Ok(exit_code)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateResult<'a> {
-    schema_version: u8,
-    deployment: &'a str,
-    idempotency_key: &'a str,
-    publication: &'a Publication,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicationResult<'a> {
     schema_version: u8,
     deployment: &'a str,
     outcome: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    idempotency_key: Option<&'a str>,
     publication: &'a Publication,
-}
-
-// Publication failures keep their run/export/key recovery coordinates explicit; sharing the
-// shorter artifact failure envelope would make retry ambiguity invisible.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FailureResult<'a> {
-    schema_version: u8,
-    deployment: &'a str,
-    outcome: &'static str,
-    organization_ref: &'a str,
-    run_id: &'a str,
-    export_name: &'a str,
-    idempotency_key: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    category: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UnknownResult<'a> {
-    schema_version: u8,
-    deployment: &'a str,
-    outcome: &'static str,
-    organization_ref: &'a str,
-    run_id: &'a str,
-    export_name: &'a str,
-    idempotency_key: &'a str,
-    commitment: &'static str,
 }
 
 #[cfg(test)]
@@ -1358,7 +739,6 @@ mod tests {
 
     use super::*;
     use crate::cli::observation_test_support::ControlledObservationClock as ControlledClock;
-    use clap::Parser;
 
     struct ScriptedObservationApi {
         responses: RefCell<VecDeque<Result<Publication, PublicationFailure>>>,
@@ -1425,42 +805,6 @@ mod tests {
             &crate::cli::BlockingObservationControl::new(),
             clock,
         )
-    }
-
-    #[test]
-    fn existing_request_flags_require_an_export_and_number() {
-        const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
-        let publication = |extras: &[&str]| {
-            let mut args = vec![
-                "useful",
-                "workflow",
-                "run",
-                "publication",
-                "create",
-                "--run",
-                "run_01k0z6r1w8f4jy2m7q9v3x5abc",
-                "--export",
-                "changes",
-            ];
-            args.extend_from_slice(extras);
-            crate::cli::Cli::try_parse_from(args).is_ok()
-        };
-        assert!(publication(&[]));
-        assert!(publication(&[
-            "--change-request",
-            "42",
-            "--expected-head",
-            HASH
-        ]));
-        assert!(!publication(&["--expected-head", HASH]));
-        assert!(!publication(&["--change-request", "0"]));
-        assert!(!publication(&["--change-request", "9007199254740992"]));
-        assert!(!publication(&[
-            "--change-request",
-            "42",
-            "--expected-head",
-            "ABC"
-        ]));
     }
 
     #[test]

@@ -197,8 +197,7 @@ pub use projects::{
 };
 pub use provider_http::{ProviderRequestError, ProviderResponse, provider_get, provider_post_json};
 pub use publications::{
-    ExistingPublicationTarget, Publication, PublicationApi, PublicationFailure, PublicationList,
-    PublicationState,
+    Publication, PublicationApi, PublicationFailure, PublicationList, PublicationState,
 };
 pub use resource::{LifecycleAction, ResourceFailure};
 pub use run_inputs::{

@@ -17,23 +17,6 @@ use crate::generated::{apis::ResponseContent, models};
 use reqwest;
 use serde::{Deserialize, Serialize, de::Error as _};
 
-/// struct for typed errors of method [`create_publication`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum CreatePublicationError {
-    Status400(models::Problem),
-    Status401(models::Problem),
-    Status403(models::Problem),
-    Status404(models::Problem),
-    Status409(models::Problem),
-    Status410(models::Problem),
-    Status413(models::Problem),
-    Status415(models::Problem),
-    Status500(models::Problem),
-    Status503(models::Problem),
-    UnknownValue(serde_json::Value),
-}
-
 /// struct for typed errors of method [`get_publication`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -56,76 +39,6 @@ pub enum ListPublicationsError {
     Status404(models::Problem),
     Status500(models::Problem),
     UnknownValue(serde_json::Value),
-}
-
-/// Reauthorizes the parent run, resolves its current publication target, and snapshots the selected export without reading artifact bytes or contacting the provider. Exact Idempotency-Key replay returns the same current Publication beneath the same run. A new request for a run with no source returns 409 `run-not-publishable` in any run state. For a succeeded run with a source whose project now has no repository, it returns 409 `publication-target-mismatch` before checking for an artifact set. Both refusals carry the reason project-repository-not-bound.  Problem types: 409 `change-request-unavailable`, `export-not-publishable`, `target-head-changed`.
-pub fn create_publication(
-    configuration: &configuration::Configuration,
-    organization_ref: &str,
-    run_id: &str,
-    idempotency_key: &str,
-    create_publication_request: models::CreatePublicationRequest,
-) -> Result<models::Publication, Error<CreatePublicationError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_path_organization_ref = organization_ref;
-    let p_path_run_id = run_id;
-    let p_header_idempotency_key = idempotency_key;
-    let p_body_create_publication_request = create_publication_request;
-
-    let uri_str = format!(
-        "{}/v1/organizations/{organizationRef}/runs/{runId}/publications",
-        configuration.base_path,
-        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref),
-        runId = crate::generated::apis::urlencode(p_path_run_id)
-    );
-    let mut req_builder = configuration
-        .client
-        .request(reqwest::Method::POST, &uri_str);
-
-    if let Some(ref user_agent) = configuration.user_agent {
-        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
-    }
-    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
-    if let Some(ref token) = configuration.bearer_access_token {
-        req_builder = req_builder.bearer_auth(token.to_owned());
-    };
-    req_builder = req_builder.json(&p_body_create_publication_request);
-
-    let req = req_builder.build()?;
-    let resp = configuration.client.execute(req)?;
-
-    let status = resp.status();
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream");
-    let content_type = super::ContentType::from(content_type);
-
-    if !status.is_client_error() && !status.is_server_error() {
-        let content = resp.text()?;
-        match content_type {
-            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => {
-                return Err(Error::from(serde_json::Error::custom(
-                    "Received `text/plain` content type response that cannot be converted to `models::Publication`",
-                )));
-            }
-            ContentType::Unsupported(unknown_type) => {
-                return Err(Error::from(serde_json::Error::custom(format!(
-                    "Received `{unknown_type}` content type response that cannot be converted to `models::Publication`"
-                ))));
-            }
-        }
-    } else {
-        let content = resp.text()?;
-        let entity: Option<CreatePublicationError> = serde_json::from_str(&content).ok();
-        Err(Error::ResponseError(ResponseContent {
-            status,
-            content,
-            entity,
-        }))
-    }
 }
 
 pub fn get_publication(

@@ -16,10 +16,7 @@ fn publication_failure(failure: PublicationFailure) -> RunFailure {
         PublicationFailure::Forbidden => RunFailure::Forbidden,
         PublicationFailure::InvalidInput => RunFailure::InvalidInput,
         PublicationFailure::NotFound => RunFailure::NotFound,
-        PublicationFailure::Conflict => RunFailure::Conflict,
-        PublicationFailure::Gone => RunFailure::Gone,
         PublicationFailure::Unreachable(category) => RunFailure::Unreachable(category),
-        PublicationFailure::Interrupted => RunFailure::Interrupted,
         PublicationFailure::Protocol {
             credential_rejected,
         } => RunFailure::Protocol {

@@ -44,8 +44,6 @@ pub mod create_project_request;
 pub use self::create_project_request::CreateProjectRequest;
 pub mod create_provider_credential_session_request;
 pub use self::create_provider_credential_session_request::CreateProviderCredentialSessionRequest;
-pub mod create_publication_request;
-pub use self::create_publication_request::CreatePublicationRequest;
 pub mod create_run_input_set_request;
 pub use self::create_run_input_set_request::CreateRunInputSetRequest;
 pub mod create_run_request;

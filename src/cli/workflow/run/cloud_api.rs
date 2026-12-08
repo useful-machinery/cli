@@ -99,9 +99,8 @@ pub(in crate::cli) struct Cancellation {
     pub(in crate::cli) options: RunOptions,
 }
 
-/// An opaque request identity a caller reuses to reconcile an uncertain Cloud request: 1 to 255
-/// visible ASCII characters (`workflow run cancel --idempotency-key`, `workflow run publication
-/// create --idempotency-key`).
+/// The opaque request identity a caller reuses to reconcile an uncertain Cloud cancellation.
+/// It must contain 1 to 255 visible ASCII characters.
 pub(in crate::cli) fn parse_idempotency_key(value: &str) -> Result<String, String> {
     if (1..=255).contains(&value.len()) && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte)) {
         Ok(value.to_owned())

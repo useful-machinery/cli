@@ -639,8 +639,6 @@ struct ObservationResult<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     publication_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    idempotency_key: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'static str>,
 }
 
@@ -2667,7 +2665,7 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!((commands.len(), expected.len() - commands.len()), (160, 37));
+        assert_eq!((commands.len(), expected.len() - commands.len()), (159, 37));
         let root = Cli::command();
         let visible = commands
             .iter()
@@ -2681,7 +2679,7 @@ mod tests {
                 })
             })
             .count();
-        assert_eq!(visible, 158);
+        assert_eq!(visible, 157);
     }
 
     #[test]
@@ -3835,7 +3833,7 @@ mod tests {
                 vec!["useful", "artifact", "list", "acme", RUN],
                 InvalidSubcommand,
             ),
-            // A run's publications are created and read under `workflow run`, the run named
+            // A run's publications are read under `workflow run`, the run named
             // by `RUN` or `--run`.
             (
                 vec!["useful", "publication", "list", "acme", RUN],
@@ -3862,7 +3860,7 @@ mod tests {
                     "--export",
                     "review",
                 ],
-                MissingRequiredArgument,
+                InvalidSubcommand,
             ),
             // `answer`, `approve` and `hand-back` find their run under the home and then in
             // Cloud, and take no `--cloud`.
