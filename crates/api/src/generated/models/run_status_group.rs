@@ -48,10 +48,12 @@ pub enum Bucket {
     Attention,
     #[serde(rename = "active")]
     Active,
-    #[serde(rename = "failedOrHeld")]
-    FailedOrHeld,
+    #[serde(rename = "failed")]
+    Failed,
     #[serde(rename = "queued")]
     Queued,
+    #[serde(rename = "cancelled")]
+    Cancelled,
     #[serde(rename = "succeeded")]
     Succeeded,
 }
