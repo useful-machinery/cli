@@ -625,9 +625,9 @@
       "area": "harness-adapters",
       "status": "settled",
       "coveredBy": [
-        "tests/cli/runner_login_check.rs"
+        "tests/cli/runner_agent_login_setup.rs"
       ],
-      "uncovered": "The 60 s login-check bound and direct adapter calls without a login variable stay in crate tests."
+      "uncovered": "The 60 s login-check bound, direct adapter calls without a login variable, and the exhausted answer stay in crate tests. The process suite reaches only a refused declaration."
     },
     {
       "path": "crates/execution/src/workflow/mirror",

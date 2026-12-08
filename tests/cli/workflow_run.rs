@@ -3281,7 +3281,14 @@ fn codex_native_failure_is_attributed_without_value_publication_or_fallback() {
     assert_eq!(terminal["wait"]["kind"], "credential");
     assert_eq!(
         terminal["wait"]["payload"]["credential"],
-        serde_json::json!({"provider": "codex", "reason": "refused", "repairers": ["host"]})
+        serde_json::json!({
+            "requirements": [{
+                "provider": "codex",
+                "reason": "refused",
+                "repairers": ["host"],
+                "met": false,
+            }],
+        })
     );
     let result = result_json(&destination);
     assert_eq!(result["outcome"], "waiting");

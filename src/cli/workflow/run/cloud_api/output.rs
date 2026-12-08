@@ -714,29 +714,103 @@ pub(crate) fn write_rejection(out: &mut impl Write, run: &Run) -> io::Result<()>
 /// The credential facts and repair actions under the local or Cloud run's wait line.
 pub(crate) fn write_credential_wait(
     out: &mut impl Write,
-    facts: &CredentialFacts,
+    requirements: &[CredentialFacts],
+    provided: impl Fn(&CredentialFacts) -> bool,
     member: Option<&str>,
     runner: Option<&str>,
     run: &str,
     local: bool,
 ) -> io::Result<()> {
-    use CredentialRepairer::{Host, Member, Org};
-    use CredentialWaitReason::{Exhausted, Missing};
-
-    let summary = credential_wait_summary(facts, member);
+    let summary_requirements: Vec<_> = requirements
+        .iter()
+        .filter(|facts| !provided(facts))
+        .cloned()
+        .collect();
+    let summary = credential_wait_summary(&summary_requirements, member);
     // Hold the shared summary's placeholder retry until after the repair actions.
     let summary = summary
-        .strip_suffix(" Run `useful workflow run retry RUN` to retry now.")
-        .unwrap_or(&summary);
-    writeln!(out, "  credential: {}", visible_text(summary))?;
+        .strip_suffix("Run `useful workflow run retry RUN` to retry now.")
+        .unwrap_or(&summary)
+        .trim_end();
+    if summary.is_empty() {
+        writeln!(out, "  credential:")?;
+    } else {
+        writeln!(out, "  credential: {}", visible_text(summary))?;
+    }
     let runner = runner.map(visible_text);
     if let Some(runner) = &runner {
         writeln!(out, "    reported by runner: {runner}")?;
     }
 
+    let mut has_reset = false;
+    for facts in requirements {
+        let state = if facts.met {
+            CredentialWaitDisplayState::Met
+        } else if provided(facts) {
+            CredentialWaitDisplayState::Provided
+        } else if let Some(reason) = facts.reason {
+            CredentialWaitDisplayState::Unmet(reason)
+        } else {
+            continue;
+        };
+        match state {
+            CredentialWaitDisplayState::Met => {
+                writeln!(out, "    {} met.", visible_text(&facts.subject_name()))?;
+            }
+            CredentialWaitDisplayState::Provided => {
+                writeln!(out, "    {} provided.", visible_text(&facts.subject_name()))?;
+            }
+            CredentialWaitDisplayState::Unmet(reason) => {
+                write_credential_wait_actions(out, facts, reason, runner.as_deref())?;
+                has_reset |= reason == CredentialWaitReason::Exhausted && facts.resets_at.is_some();
+            }
+        }
+    }
+    let run = visible_text(run);
+    if has_reset {
+        if local {
+            let when = if requirements.len() == 1 {
+                "After the reset"
+            } else {
+                "After the resets and any remaining repairs"
+            };
+            writeln!(
+                out,
+                "    {when}, continue with `useful workflow run resume {run}`."
+            )?;
+        } else if requirements.len() == 1 {
+            writeln!(out, "    The run resumes automatically at that time.")?;
+        } else {
+            writeln!(
+                out,
+                "    The run resumes automatically once its remaining credentials are provided or reset."
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "    Rerun the step now with `useful workflow run retry {run}`."
+    )
+}
+
+enum CredentialWaitDisplayState {
+    Met,
+    Provided,
+    Unmet(CredentialWaitReason),
+}
+
+fn write_credential_wait_actions(
+    out: &mut impl Write,
+    facts: &CredentialFacts,
+    reason: CredentialWaitReason,
+    runner: Option<&str>,
+) -> io::Result<()> {
+    use CredentialRepairer::{Host, Member, Org};
+    use CredentialWaitReason::{Exhausted, Missing};
+
     if let Some(secret) = facts.secret.as_deref() {
         let secret = visible_text(secret);
-        let verb = if facts.reason == Missing {
+        let verb = if reason == Missing {
             "connect"
         } else {
             "reconnect"
@@ -757,9 +831,9 @@ pub(crate) fn write_credential_wait(
     } else if let Some(provider) = facts.provider {
         let provider_name = provider.as_str();
         let provider = visible_text(provider_name);
-        let runner = runner.as_deref().unwrap_or("RUNNER");
+        let runner = runner.unwrap_or("RUNNER");
         for repairer in &facts.repairers {
-            match (repairer, facts.reason) {
+            match (repairer, reason) {
                 (Member, Missing) if matches!(provider_name, "claude_code" | "codex") => writeln!(
                     out,
                     "    useful account credential connect {provider} --runner {runner}"
@@ -794,21 +868,7 @@ pub(crate) fn write_credential_wait(
             }
         }
     }
-    let run = visible_text(run);
-    if facts.reason == Exhausted && facts.resets_at.is_some() {
-        if local {
-            writeln!(
-                out,
-                "    After the reset, continue with `useful workflow run resume {run}`."
-            )?;
-        } else {
-            writeln!(out, "    The run resumes automatically at that time.")?;
-        }
-    }
-    writeln!(
-        out,
-        "    Rerun the step now with `useful workflow run retry {run}`."
-    )
+    Ok(())
 }
 
 /// A runner-reported scalar as the run commands print it, normalized for the terminal so a

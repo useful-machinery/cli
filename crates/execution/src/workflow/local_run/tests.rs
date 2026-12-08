@@ -839,6 +839,14 @@ async fn execute_with_stops(
     admitted: AdmittedWorkflow,
     run: &InitialLocalRun,
 ) -> crate::workflow::runtime::RunOutcome {
+    execute_with_child_dispatcher(admitted, run, StoppingChildDispatcher).await
+}
+
+async fn execute_with_child_dispatcher(
+    admitted: AdmittedWorkflow,
+    run: &InitialLocalRun,
+    dispatcher: impl crate::workflow::step_runtime::ChildRunDispatcher,
+) -> crate::workflow::runtime::RunOutcome {
     let artifacts = ArtifactStaging::create(admitted.execution(), run.private_directory()).unwrap();
     let inputs =
         crate::workflow::input::InputStaging::create(admitted.execution(), run.private_directory())
@@ -851,7 +859,7 @@ async fn execute_with_stops(
         &diagnostics,
         crate::workflow::step_runtime::AgentExecution::disabled(),
         crate::workflow::step_runtime::ChildRuns::Enabled {
-            dispatcher: StoppingChildDispatcher,
+            dispatcher,
             controls: crate::workflow::step_runtime::ControlContext::default(),
         },
         crate::workflow::test_support::step_clock::TestClock,
@@ -2809,6 +2817,214 @@ fn a_successor_imports_the_predecessors_attempts_and_relocates_their_definitions
     );
     drop(pending);
     assert_eq!(acquired(&predecessor_path).imported_prior(), None);
+}
+
+#[derive(Clone)]
+struct CompletedDesignChild {
+    parent: ChildRunParent,
+    directory: PathBuf,
+}
+
+impl crate::workflow::step_runtime::ChildRunDispatcher for CompletedDesignChild {
+    async fn run(
+        &self,
+        request: crate::workflow::step_runtime::ChildRunRequest,
+        mut control: crate::workflow::step_runtime::ChildRunControl,
+    ) -> crate::workflow::step_runtime::ChildRunOutcome {
+        assert_eq!(request.step, "design");
+        self.parent
+            .record_stage_child(&request.step, request.item, &self.directory)
+            .unwrap();
+        control.report_started(self.directory.clone());
+        crate::workflow::step_runtime::ChildRunOutcome::Exited {
+            outcome: "succeeded".to_owned(),
+            exports: BTreeMap::new(),
+            interruption: None,
+            failure: None,
+        }
+    }
+
+    async fn stop_before(&self, step: &str) -> bool {
+        step == "build"
+    }
+}
+
+struct SuccessorStageChildrenFixture {
+    successor_path: PathBuf,
+    successor_id: String,
+    child_path: PathBuf,
+    child_before_upgrade: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    _writable_trees: [WritableTreeCopyOnDrop; 4],
+    _fixture: AdmittedFixture,
+}
+
+async fn successor_with_imported_design_child() -> SuccessorStageChildrenFixture {
+    let child_workflow = r#"schemaVersion: 1
+steps:
+  prepare:
+    kind: cmd
+    workspace: {type: new}
+    command: {argv: [sh, -ec, 'printf evidence > kept']}
+"#;
+    let (root_workflow, _) = EDGE_ROOT_WORKFLOW.split_once("exports:").unwrap();
+    let fixture = AdmittedFixture::from_tree(
+        root_workflow,
+        &[
+            ("design.yaml", child_workflow, 0o644),
+            ("build.yaml", child_workflow, 0o644),
+        ],
+    );
+    let predecessor_path = fixture.run_path("predecessor");
+    let predecessor_writable = WritableTreeCopyOnDrop(predecessor_path.clone());
+    let predecessor_record = tree_record(&fixture, Some((HOME_DEFINITION.to_owned(), 1)));
+    let predecessor = InitialLocalRun::create_with_record(
+        &predecessor_path,
+        &fixture.admitted,
+        Some(&predecessor_record),
+    )
+    .unwrap();
+    let parent = predecessor.child_run_parent().unwrap();
+    let child_record =
+        WorkflowRunRecord::child_of(&predecessor_record, "design", "design.yaml", None);
+    let child_admitted = fixture.admit_child(&predecessor.tree_copy_directory(), "design.yaml");
+    let child = parent
+        .create_child("design", None, &child_admitted, &child_record, false)
+        .unwrap();
+    let child_path = child.run_directory().to_owned();
+    let child_writable = WritableTreeCopyOnDrop(child_path.clone());
+    // Retain the settled child's workspace before the parent observes its outcome.
+    child.step_workspaces().establish("prepare").unwrap();
+    fs::write(child_path.join("workspaces/prepare/kept"), b"evidence").unwrap();
+    settle_as_succeeded(&child);
+    child
+        .state
+        .update(|state| {
+            let attempt = current_attempt_mut(state)?;
+            let prepare = &mut attempt.progress.steps[0];
+            prepare.started_at.clone_from(&attempt.started_at);
+            prepare.settled_at.clone_from(&attempt.settled_at);
+            Ok(())
+        })
+        .unwrap();
+    child
+        .update_run_record(RunState::Exited, 1, Some("succeeded"))
+        .unwrap();
+    drop(child);
+    fs::write(child_path.join(".private/excluded"), b"private").unwrap();
+    fs::create_dir(child_path.join(MIRROR_DIRECTORY)).unwrap();
+    fs::write(child_path.join("mirror/excluded"), b"mirror").unwrap();
+    let child_before_upgrade = durable_tree(&child_path);
+
+    let outcome = execute_with_child_dispatcher(
+        fixture.admitted.clone(),
+        &predecessor,
+        CompletedDesignChild {
+            parent,
+            directory: child_path.clone(),
+        },
+    )
+    .await;
+    let crate::workflow::runtime::RunOutcome::Waiting { wait } = outcome else {
+        panic!("the predecessor should wait before build: {outcome:?}");
+    };
+    let payload = json!({"by": "saeed", "payload": {"before": "build"}});
+    let wait = WaitRecord::entered(
+        &wait,
+        None,
+        payload.as_object().unwrap().clone(),
+        useful_support::utc_now(),
+        &ResolvedInputs::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    predecessor.record_wait(&wait).unwrap();
+    predecessor
+        .update_run_record(RunState::Waiting, 1, None)
+        .unwrap();
+    drop(predecessor);
+
+    let successor_path = fixture.run_path("successor");
+    let successor_writable = WritableTreeCopyOnDrop(successor_path.clone());
+    let record = successor_record(&fixture, &predecessor_record, 1);
+    let pending = acquired(&predecessor_path);
+    InitialLocalRun::create_successor(
+        &successor_path,
+        &fixture.admitted,
+        &record,
+        &pending,
+        SuccessorCarry::Continue,
+    )
+    .unwrap();
+    let copy_writable = WritableTreeCopyOnDrop(successor_path.join("children/design/000001"));
+    SuccessorStageChildrenFixture {
+        successor_path,
+        successor_id: record.id,
+        child_path,
+        child_before_upgrade,
+        _writable_trees: [
+            predecessor_writable,
+            child_writable,
+            successor_writable,
+            copy_writable,
+        ],
+        _fixture: fixture,
+    }
+}
+
+#[tokio::test]
+async fn a_successor_imports_the_predecessors_stage_children_without_their_workspaces() {
+    let fixture = successor_with_imported_design_child().await;
+    let copy = fixture.successor_path.join("children/design/000001");
+    assert!(copy.join(RUN_RECORD_FILE).is_file());
+    assert!(copy.join(STATE_FILE).is_file());
+    assert!(copy.join(ATTEMPTS_DIRECTORY).is_dir());
+    assert!(copy.join(WORKFLOW_DIRECTORY).is_dir());
+    assert!(fs::read(copy.join(LOCK_FILE)).unwrap().is_empty());
+    assert!(directory_names(&copy.join(PRIVATE_DIRECTORY)).is_empty());
+    assert!(!copy.join(WORKSPACES_DIRECTORY).exists());
+    assert!(!copy.join(MIRROR_DIRECTORY).exists());
+
+    let mut expected_child =
+        read_run_record(&open_directory_path(&fixture.child_path).unwrap()).unwrap();
+    expected_child
+        .parent
+        .as_mut()
+        .unwrap()
+        .run
+        .clone_from(&fixture.successor_id);
+    assert_eq!(
+        read_run_record(&open_directory_path(&copy).unwrap()).unwrap(),
+        expected_child
+    );
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.successor_path.join(STATE_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(
+        state["stageWalk"]["visits"][0]["children"],
+        json!([{"ordinal": 1}])
+    );
+    acquired(&fixture.successor_path)
+        .verify_locked_history()
+        .unwrap();
+    assert_eq!(
+        durable_tree(&fixture.child_path),
+        fixture.child_before_upgrade
+    );
+}
+
+#[tokio::test]
+async fn a_successor_reads_imported_stage_history_from_the_copied_child() {
+    let fixture = successor_with_imported_design_child().await;
+    let history = stage_history(&fixture.successor_path, false, None).unwrap();
+    let design = history
+        .0
+        .iter()
+        .find(|visit| visit.step == "design")
+        .unwrap();
+    assert_eq!(
+        (design.established, design.used_workspace),
+        (true, Some(false))
+    );
 }
 
 // The control recorded on the predecessor that resolved an imported attempt's wait still

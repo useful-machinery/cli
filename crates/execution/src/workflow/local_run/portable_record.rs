@@ -201,6 +201,7 @@ pub(super) fn create_with_authority(
                 entries: Vec::new(),
             };
             walk_run(&root, &target, "", children, &mut writer)?;
+            CopyRecord::finish(&target)?;
             let (bytes, file_count, total_bytes) = encode_manifest(&record.id, writer.entries)?;
             write_manifest(stage, &bytes)?;
             Ok((file_count, total_bytes))
@@ -211,6 +212,39 @@ pub(super) fn create_with_authority(
         file_count,
         total_bytes,
     })
+}
+
+/// Copy the selected children while holding their source locks. Only the stage children
+/// link to the successor because nested parents keep their original run IDs.
+pub(super) fn stage_successor_children(
+    source: &OwnedFd,
+    target: &OwnedFd,
+    predecessor_id: &str,
+    successor_id: &str,
+) -> RecordResult<bool> {
+    let mut locks = Vec::new();
+    let Some(children) = selected_children(source, &mut |child| {
+        lock_run(child, &mut locks, &SystemLocalRecoveryAuthority, false).map(drop)
+    })?
+    else {
+        return Ok(false);
+    };
+    let mut writer = StageChildImport {
+        predecessor_id,
+        successor_id,
+    };
+    walk_children(
+        *children,
+        &StagedDirectory {
+            root: dup(target).map_err(|e| file_error(target, ".", "duplicate", e))?,
+            mode: directory_mode(target)?,
+        },
+        CHILDREN_DIRECTORY,
+        CHILDREN_DIRECTORY,
+        true,
+        &mut writer,
+    )?;
+    Ok(true)
 }
 
 fn write_manifest(stage: &OwnedFd, bytes: &[u8]) -> RecordResult<()> {
@@ -557,6 +591,17 @@ trait RecordSink {
         input: File,
         metadata: &Metadata,
     ) -> RecordResult<()>;
+    fn carry_run_entry(&self, _name: &str) -> bool {
+        true
+    }
+    fn finish_child_run(
+        &mut self,
+        _directory: &Self::Directory,
+        _path: &str,
+        _direct: bool,
+    ) -> RecordResult<()> {
+        Ok(())
+    }
     fn finish(directory: &Self::Directory) -> RecordResult<()>;
 }
 
@@ -616,6 +661,79 @@ impl RecordSink for CopyRecord {
     }
 }
 
+struct StageChildImport<'a> {
+    predecessor_id: &'a str,
+    successor_id: &'a str,
+}
+
+struct StagedDirectory {
+    root: OwnedFd,
+    mode: rustix::fs::RawMode,
+}
+
+impl RecordSink for StageChildImport<'_> {
+    type Directory = StagedDirectory;
+
+    fn directory(
+        &mut self,
+        parent: &Self::Directory,
+        name: &str,
+        _path: &str,
+        mode: rustix::fs::RawMode,
+    ) -> RecordResult<Self::Directory> {
+        mkdir(&parent.root, name)?;
+        Ok(StagedDirectory {
+            root: open_directory_at(&parent.root, name)?,
+            mode,
+        })
+    }
+
+    fn file(
+        &mut self,
+        parent: &Self::Directory,
+        name: &str,
+        path: &str,
+        input: File,
+        _metadata: &Metadata,
+    ) -> RecordResult<()> {
+        let stat = fstat(&input).map_err(|e| PortableRecordError::io(Path::new(path), e))?;
+        let mode = Mode::from_raw_mode(stat.st_mode & 0o777);
+        Ok(copy_run_file(input, &parent.root, name, mode)?)
+    }
+
+    fn carry_run_entry(&self, name: &str) -> bool {
+        name != MIRROR_DIRECTORY
+    }
+
+    fn finish_child_run(
+        &mut self,
+        directory: &Self::Directory,
+        path: &str,
+        direct: bool,
+    ) -> RecordResult<()> {
+        let root = &directory.root;
+        let path = Path::new(path);
+        prepare_restored_run(root, path)?;
+        if direct {
+            let mut record = read_run_record(root)?;
+            let link = record
+                .parent
+                .as_mut()
+                .filter(|link| link.run == self.predecessor_id)
+                .ok_or_else(|| invalid_entry(root, RUN_RECORD_FILE))?;
+            link.run = self.successor_id.to_owned();
+            write_run_record(root, &record)?;
+        }
+        validate_restored_run(root, path, None)
+    }
+
+    fn finish(directory: &Self::Directory) -> RecordResult<()> {
+        fchmod(&directory.root, Mode::from_raw_mode(directory.mode))
+            .map_err(|e| file_error(&directory.root, ".", "set permissions", e))?;
+        Ok(sync_directory(&directory.root)?)
+    }
+}
+
 fn walk_run<S: RecordSink>(
     root: &OwnedFd,
     target: &S::Directory,
@@ -627,6 +745,7 @@ fn walk_run<S: RecordSink>(
         let name = entry_name(root, name)?;
         match name.as_str() {
             LOCK_FILE | PRIVATE_DIRECTORY | CHILDREN_DIRECTORY | WORKSPACES_DIRECTORY => continue,
+            name if !sink.carry_run_entry(name) => continue,
             _ => walk_carried(
                 root,
                 target,
@@ -647,10 +766,10 @@ fn walk_run<S: RecordSink>(
             target,
             CHILDREN_DIRECTORY,
             &child_path(path, CHILDREN_DIRECTORY),
+            false,
             sink,
         )?;
     }
-    S::finish(target)?;
     Ok(())
 }
 
@@ -659,19 +778,29 @@ fn walk_children<S: RecordSink>(
     target: &S::Directory,
     name: &str,
     path: &str,
+    direct: bool,
     sink: &mut S,
 ) -> RecordResult<()> {
     let target = sink.directory(target, name, path, directory_mode(&source.root)?)?;
     match source.contents {
-        ChildContents::Run(children) => walk_run(&source.root, &target, path, children, sink),
+        ChildContents::Run(children) => {
+            walk_run(&source.root, &target, path, children, sink)?;
+            sink.finish_child_run(&target, path, direct)?;
+        }
         ChildContents::Group(children) => {
             for (name, source) in children {
-                walk_children(source, &target, &name, &child_path(path, &name), sink)?;
+                walk_children(
+                    source,
+                    &target,
+                    &name,
+                    &child_path(path, &name),
+                    direct,
+                    sink,
+                )?;
             }
-            S::finish(&target)?;
-            Ok(())
         }
     }
+    S::finish(&target)
 }
 
 #[derive(Clone, Copy)]
@@ -1338,12 +1467,17 @@ fn restore_directory(
     }
     refuse_extra(names, &path)?;
     if matches!(location, RestoreLocation::Run) {
-        create_file(target, LOCK_FILE, Mode::RUSR | Mode::WUSR)?
-            .sync_all()
-            .map_err(|e| PortableRecordError::io(&path.join(LOCK_FILE), e))?;
-        mkdir(target, PRIVATE_DIRECTORY)?;
+        prepare_restored_run(target, &path)?;
         validate_restored_run(target, &path, relative.is_empty().then_some(root_record))?;
     }
+    Ok(())
+}
+
+fn prepare_restored_run(root: &OwnedFd, path: &Path) -> RecordResult<()> {
+    create_file(root, LOCK_FILE, Mode::RUSR | Mode::WUSR)?
+        .sync_all()
+        .map_err(|e| PortableRecordError::io(&path.join(LOCK_FILE), e))?;
+    mkdir(root, PRIVATE_DIRECTORY)?;
     Ok(())
 }
 

@@ -27,8 +27,8 @@ use useful_execution::{
 use useful_runner_protocol::{
     TreeExit, TreeExport, TreeProgressCredentialSubject, TreeProgressFailedChild,
     TreeProgressFailedChildRole, TreeProgressFailedChildState, TreeProgressWaitAccepts,
-    TreeProgressWaitCredential, TreeProgressWaitQuestion, TreeProgressWaitQuestions,
-    TreeProgressWaitRelease, TreeStepObservation,
+    TreeProgressWaitCredential, TreeProgressWaitCredentialRequirement, TreeProgressWaitQuestion,
+    TreeProgressWaitQuestions, TreeProgressWaitRelease, TreeStepObservation,
 };
 use useful_support::{is_diagnostic_slug, is_identifier};
 
@@ -254,23 +254,31 @@ pub(in crate::service) fn read_wait(run_directory: &Path) -> Option<TreeWait> {
 /// The credential facts in a wait's payload, once the engine's reader and Cloud both
 /// admit them. Use the validated payload's spellings for the reason and repairers.
 fn reported_credential(payload: &Map<String, Value>) -> Option<TreeProgressWaitCredential> {
-    let facts = wait_credential(payload)?;
-    let subject = match facts.provider.as_ref() {
-        Some(provider) => TreeProgressCredentialSubject::Provider(provider.as_str()),
-        None => TreeProgressCredentialSubject::Secret(facts.secret.as_deref()?),
-    };
-    let record = &payload["credential"];
-    let repairers = record["repairers"]
-        .as_array()?
-        .iter()
-        .map(Value::as_str)
+    let requirements = wait_credential(payload)?
+        .into_iter()
+        .map(|facts| {
+            let subject = match facts.provider.as_ref() {
+                Some(provider) => TreeProgressCredentialSubject::Provider(provider.as_str()),
+                None => TreeProgressCredentialSubject::Secret(facts.secret.as_deref()?),
+            };
+            if facts.met {
+                return TreeProgressWaitCredentialRequirement::met(subject);
+            }
+            let record = serde_json::to_value(&facts).ok()?;
+            let repairers = record["repairers"]
+                .as_array()?
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()?;
+            TreeProgressWaitCredentialRequirement::unmet(
+                subject,
+                record["reason"].as_str()?,
+                &repairers,
+                facts.resets_at.as_deref(),
+            )
+        })
         .collect::<Option<Vec<_>>>()?;
-    TreeProgressWaitCredential::new(
-        subject,
-        record["reason"].as_str()?,
-        &repairers,
-        facts.resets_at.as_deref(),
-    )
+    TreeProgressWaitCredential::new(requirements)
 }
 
 /// The literal subscription Cloud can route from a resolved wait rule.

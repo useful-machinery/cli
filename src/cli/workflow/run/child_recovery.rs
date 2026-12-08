@@ -802,22 +802,40 @@ pub(super) async fn rebuild_stage_workspace(
     output: (&useful_execution::PresentationConfig, ExecutionLeaf),
 ) -> Result<(String, LocalStageWorkspaceRebuild), Unprepared> {
     let workspace = format!("{}/{}", creator.child.step, creator.step);
-    let Some((mut pending, mut child_admitted)) =
+    let imported = parent.stage_workspace_creator_is_imported(&creator, from);
+    let prepared = if imported {
+        prepare_retained_workspace_rebuild(
+            &creator,
+            admitted.execution().root(),
+            cancellation,
+            output,
+            |pending| parent.owns_stage_workspace_creator(&creator, pending),
+        )
+        .await?
+    } else {
         prepare_stage_workspace_rebuild(parent, admitted, &creator.child, cancellation, output)
             .await?
-    else {
+    };
+    let Some((mut pending, mut child_admitted)) = prepared else {
         return Ok((workspace, LocalStageWorkspaceRebuild::NotRun));
     };
     let mut ancestors = Vec::new();
-    for child in &creator.nested {
-        let Some((next, next_admitted)) =
-            prepare_stage_workspace_rebuild(&pending, &child_admitted, child, cancellation, output)
-                .await?
-        else {
-            return Ok((workspace, LocalStageWorkspaceRebuild::NotRun));
-        };
-        ancestors.push(std::mem::replace(&mut pending, next));
-        child_admitted = next_admitted;
+    if !imported {
+        for child in &creator.nested {
+            let Some((next, next_admitted)) = prepare_stage_workspace_rebuild(
+                &pending,
+                &child_admitted,
+                child,
+                cancellation,
+                output,
+            )
+            .await?
+            else {
+                return Ok((workspace, LocalStageWorkspaceRebuild::NotRun));
+            };
+            ancestors.push(std::mem::replace(&mut pending, next));
+            child_admitted = next_admitted;
+        }
     }
     let point = if pending.workspace_rebuild_binds_point(&creator.step) {
         let settled = parent
@@ -851,40 +869,103 @@ pub(super) async fn rebuild_inherited_workspace(
     output: (&useful_execution::PresentationConfig, ExecutionLeaf),
 ) -> Result<(String, LocalStageWorkspaceRebuild), Unprepared> {
     let workspace = format!("{}/{}", creator.child.step, creator.step);
-    let not_run = || (workspace.clone(), LocalStageWorkspaceRebuild::NotRun);
-    let directory = creator
-        .nested
-        .last()
-        .unwrap_or(&creator.child)
-        .directory
-        .clone();
+    let Some((pending, admitted)) = prepare_retained_workspace_rebuild(
+        &creator,
+        execution_root,
+        cancellation,
+        output,
+        |pending| inherited.owns_rebuild_creator(&creator, pending),
+    )
+    .await?
+    else {
+        return Ok((workspace, LocalStageWorkspaceRebuild::NotRun));
+    };
+    let point = if pending.workspace_rebuild_binds_point(&creator.step) {
+        match child
+            .last_inherited_starting_workspace_point(selection.0, selection.1)
+            .map_err(Unprepared::Diagnosed)?
+        {
+            Some(point) => point,
+            None => inherited
+                .last_preceding_workspace_point(&creator)
+                .map_err(Unprepared::Diagnosed)?
+                .flatten(),
+        }
+    } else {
+        None
+    };
+    let result =
+        run_stage_workspace_rebuild(child, creator, pending, admitted, point, cancellation).await?;
+    Ok((workspace, result))
+}
+
+/// Rebuilds a successor's incoming workspace from the copied creator's own definition.
+pub(super) async fn rebuild_imported_stage_workspace(
+    parent: &mut PendingLocalContinuation,
+    creator: StageWorkspaceCreator,
+    from: &[String],
+    execution_root: &Path,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+) -> Result<(String, LocalStageWorkspaceRebuild), Unprepared> {
+    let workspace = format!("{}/{}", creator.child.step, creator.step);
+    let Some((pending, admitted)) = prepare_retained_workspace_rebuild(
+        &creator,
+        execution_root,
+        cancellation,
+        output,
+        |pending| parent.owns_stage_workspace_creator(&creator, pending),
+    )
+    .await?
+    else {
+        return Ok((workspace, LocalStageWorkspaceRebuild::NotRun));
+    };
+    let point = if pending.workspace_rebuild_binds_point(&creator.step) {
+        parent
+            .last_settled_stage_workspace_point(&creator, from)
+            .map_err(Unprepared::Diagnosed)?
+            .flatten()
+    } else {
+        None
+    };
+    let result =
+        run_stage_workspace_rebuild(parent, creator, pending, admitted, point, cancellation)
+            .await?;
+    Ok((workspace, result))
+}
+
+async fn prepare_retained_workspace_rebuild(
+    creator: &StageWorkspaceCreator,
+    execution_root: &Path,
+    cancellation: &CancellationSource,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+    owns_creator: impl FnOnce(&PendingLocalContinuation) -> Result<bool, LocalRunDirectoryError>,
+) -> Result<Option<(Box<PendingLocalContinuation>, AdmittedWorkflow)>, Unprepared> {
+    let directory = creator.creating_directory().to_owned();
     let mut pending = match blocking_operation(move || {
         PendingLocalContinuation::acquire_completed_child_replay(&directory)
     })
     .await
     {
         Ok(LocalContinuationOpen::Acquired(pending)) => pending,
-        Ok(LocalContinuationOpen::Rejected(_)) => return Ok(not_run()),
+        Ok(LocalContinuationOpen::Rejected(_)) => return Ok(None),
         Err(BlockingOperationError::Operation(error)) => return Err(Unprepared::Diagnosed(error)),
         Err(BlockingOperationError::WorkerUnavailable) => {
             return Err(Unprepared::Failed("open the workspace creator's run"));
         }
     };
-    if !inherited
-        .owns_rebuild_creator(&creator, &pending)
-        .map_err(Unprepared::Diagnosed)?
-    {
-        return Ok(not_run());
+    if !owns_creator(&pending).map_err(Unprepared::Diagnosed)? {
+        return Ok(None);
     }
     let Some(from) = pending
         .select_completed_child_replay()
         .await
         .map_err(Unprepared::Diagnosed)?
     else {
-        return Ok(not_run());
+        return Ok(None);
     };
     let Some(verified) = pending.verify_tree_copy() else {
-        return Ok(not_run());
+        return Ok(None);
     };
     let tree = match verified {
         Ok(tree) => tree,
@@ -908,23 +989,7 @@ pub(super) async fn rebuild_inherited_workspace(
         output,
     )
     .await?;
-    let point = if pending.workspace_rebuild_binds_point(&creator.step) {
-        match child
-            .last_inherited_starting_workspace_point(selection.0, selection.1)
-            .map_err(Unprepared::Diagnosed)?
-        {
-            Some(point) => point,
-            None => inherited
-                .last_preceding_workspace_point(&creator)
-                .map_err(Unprepared::Diagnosed)?
-                .flatten(),
-        }
-    } else {
-        None
-    };
-    let result =
-        run_stage_workspace_rebuild(child, creator, pending, admitted, point, cancellation).await?;
-    Ok((workspace, result))
+    Ok(Some((pending, admitted)))
 }
 
 async fn run_stage_workspace_rebuild(

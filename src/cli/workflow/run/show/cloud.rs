@@ -5,6 +5,7 @@
 //! two seconds, each observed state on standard error, until it and its hand-off are final.
 //! Nothing under the `useful` home is read or written.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -636,18 +637,34 @@ fn write_claim(out: &mut impl Write, report: &Report, run: &Value) -> io::Result
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CredentialWait {
-    #[serde(deserialize_with = "Option::deserialize")]
-    provider: Option<IntegrationProvider>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    secret: Option<String>,
-    reason: CredentialWaitReason,
-    repairers: Vec<CredentialRepairer>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    resets_at: Option<String>,
+    requirements: Vec<CredentialWaitRequirement>,
     #[serde(deserialize_with = "Option::deserialize")]
     member: Option<CredentialWaitMember>,
     #[serde(deserialize_with = "Option::deserialize")]
     runner: Option<CredentialWaitRunner>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialWaitRequirement {
+    #[serde(deserialize_with = "Option::deserialize")]
+    provider: Option<IntegrationProvider>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    secret: Option<String>,
+    state: CredentialWaitRequirementState,
+    #[serde(deserialize_with = "Option::deserialize")]
+    reason: Option<CredentialWaitReason>,
+    repairers: Vec<CredentialRepairer>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    resets_at: Option<String>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CredentialWaitRequirementState {
+    Met,
+    Provided,
+    Unmet,
 }
 
 #[derive(Deserialize)]
@@ -702,11 +719,7 @@ fn write_progress(out: &mut impl Write, run: &Value) -> io::Result<()> {
     }
     if wait["kind"] == "credential"
         && let Ok(CredentialWait {
-            provider,
-            secret,
-            reason,
-            repairers,
-            resets_at,
+            requirements,
             member,
             runner,
         }) = CredentialWait::deserialize(&wait["credential"])
@@ -723,15 +736,26 @@ fn write_progress(out: &mut impl Write, run: &Value) -> io::Result<()> {
         let runner = runner
             .as_ref()
             .map(|runner| runner.name.as_deref().unwrap_or(&runner.id));
+        let provided: HashSet<_> = requirements
+            .iter()
+            .filter(|requirement| requirement.state == CredentialWaitRequirementState::Provided)
+            .map(|requirement| (requirement.provider, requirement.secret.as_deref()))
+            .collect();
+        let facts: Vec<_> = requirements
+            .iter()
+            .map(|requirement| CredentialFacts {
+                provider: requirement.provider,
+                secret: requirement.secret.clone(),
+                met: requirement.state == CredentialWaitRequirementState::Met,
+                reason: requirement.reason,
+                repairers: requirement.repairers.clone(),
+                resets_at: requirement.resets_at.clone(),
+            })
+            .collect();
         cloud_api::write_credential_wait(
             out,
-            &CredentialFacts {
-                provider,
-                secret,
-                reason,
-                repairers,
-                resets_at,
-            },
+            &facts,
+            |facts| provided.contains(&(facts.provider, facts.secret.as_deref())),
             member,
             runner,
             run["id"].as_str().unwrap_or("RUN"),

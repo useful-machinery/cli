@@ -14,7 +14,7 @@
         "payload": {
           "cloudWaits": 1,
           "credentialMode": 1,
-          "credentialRoutes": 7,
+          "credentialRoutes": 8,
           "heldAssignments": [],
           "holdsWaitingRuns": 1,
           "isolatesSteps": 1,

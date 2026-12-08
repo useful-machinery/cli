@@ -26,6 +26,8 @@ use super::runner_enrollment::{
 use super::runner_status::ServeStatusFixture;
 use super::sign_in::{CodexDeviceProgram, DeviceOutcome};
 use super::workflow_run::fixture_path_with_host_tools;
+#[cfg(target_os = "linux")]
+use super::workflow_status::wait_for_process_group_quiescence;
 
 const LOGIN: &str = "/v1/runner/credentials/login";
 const STATUS: &str = "/v1/runner/credentials/status";
@@ -1016,7 +1018,22 @@ fn bedrock_declaration_checks_use_only_its_credentials_on_the_startup_schedule_a
 
     let launches = claude.launches();
     assert_eq!(launches.len(), 2);
+    let work_root = runner.fixture.work_root();
     for launch in launches {
+        let check_working_dir = Path::new(&launch.process.cwd);
+        let check_dir = check_working_dir.parent().unwrap();
+        assert!(!check_working_dir.starts_with(&work_root));
+        assert!(
+            !check_working_dir.try_exists().unwrap(),
+            "login check left its working directory {check_working_dir:?}"
+        );
+        assert!(
+            !check_dir.try_exists().unwrap(),
+            "login check left its temporary directory {check_dir:?}"
+        );
+        #[cfg(target_os = "linux")]
+        wait_for_process_group_quiescence(launch.process.process_group);
+
         for (name, expected) in [
             (BEDROCK_SELECTOR, None),
             ("CLAUDE_CODE_USE_MANTLE", Some("enabled")),

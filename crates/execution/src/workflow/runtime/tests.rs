@@ -11,6 +11,7 @@ use crate::workflow::admission::{
 };
 use crate::workflow::resolution;
 use crate::workflow::test_support::ReductionBuilder;
+use crate::workflow::wait::CredentialWaitReason;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TestDeadline {
@@ -8909,10 +8910,14 @@ fn a_credential_wait_does_not_stop_a_running_sibling() {
         Occurrence::CredentialWaitEntered {
             step: "waiting".to_owned(),
             action: waiting,
-            subject: CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
-            reason: CredentialWaitReason::Exhausted,
-            resets_at: Some(4_102_444_800),
-            no_member: false,
+            requirements: vec![CredentialWaitRequirement::unmet(
+                CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
+                CredentialFailure {
+                    reason: CredentialWaitReason::Exhausted,
+                    resets_at: Some(4_102_444_800),
+                },
+                false,
+            )],
         },
     );
     assert!(reduction.occurrence_accepted);
@@ -8939,13 +8944,15 @@ fn a_credential_wait_does_not_stop_a_running_sibling() {
     assert!(matches!(
         wait.credential.as_deref(),
         Some(EnteredCredentialWait {
-            subject: CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
-            failure: CredentialFailure {
-                reason: CredentialWaitReason::Exhausted,
-                resets_at: Some(4_102_444_800)
-            },
+            requirements,
             origin: CredentialWaitOrigin::Unstarted,
-            no_member: false,
-        })
+        }) if requirements.as_slice() == [CredentialWaitRequirement::unmet(
+            CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
+            CredentialFailure {
+                reason: CredentialWaitReason::Exhausted,
+                resets_at: Some(4_102_444_800),
+            },
+            false,
+        )]
     ));
 }

@@ -2888,7 +2888,7 @@ async fn entered_wait_record(
     {
         Some(carried) => carried,
         None => {
-            let no_member = wait.credential_provider().is_some()
+            let no_member = wait.unmet_credential_providers().next().is_some()
                 && admitted.execution().run_has_no_member().await;
             let record = local_wait_record(wait, admitted, execution, run, dispatcher, no_member)?;
             let releases_runner = wait.releases_runner() || record.credential_releases_runner();
@@ -2954,12 +2954,19 @@ fn local_wait_record(
         });
     let execution_context = admitted.execution();
     let credential_context = CredentialWaitContext {
-        requirement: wait
-            .credential_provider()
-            .and_then(|provider| admitted.node_credential_requirement(wait.step(), provider)),
-        secret_side: wait
-            .credential_secret()
-            .and_then(|key| execution_context.secret_requirement().get(key).copied()),
+        requirements: wait
+            .unmet_credential_providers()
+            .filter_map(|provider| admitted.node_credential_requirement(wait.step(), provider))
+            .collect(),
+        secret_sides: wait
+            .unmet_credential_secrets()
+            .filter_map(|key| {
+                execution_context
+                    .secret_requirement()
+                    .get(key)
+                    .map(|side| (key.to_owned(), *side))
+            })
+            .collect(),
         has_step_credential_resolver: execution_context.has_step_credential_resolver(),
         cloud_credential_mode: super::mirror::offered_names_only(),
         no_member,

@@ -485,10 +485,11 @@ struct Admission {
 
 /// What follows the successor's creation.
 enum Next {
-    /// `upgrade --from`: its first own attempt continues from `from` in `execution_root`.
+    /// `upgrade --from`: its first own attempt continues from `from`, with an optional
+    /// operator-supplied execution root.
     Continue {
         from: String,
-        execution_root: PathBuf,
+        execution_root: Option<PathBuf>,
         restarted_element: Option<RestartedElement>,
     },
     /// `upgrade`: it carries `wait` and is reported.
@@ -547,7 +548,7 @@ async fn precheck(
         }
     };
     let mut inputs = pending.candidate_inputs(&workflow);
-    let (starts, next) = match request {
+    let (starts, next, mut misses) = match request {
         SuccessorRequest::Restart {
             from,
             input_text,
@@ -565,8 +566,6 @@ async fn precheck(
             for (name, value) in input_text {
                 inputs.insert(name, ResolvedInput::Text(Arc::from(value)));
             }
-            let execution_root =
-                execution_root.unwrap_or_else(|| pending.prior_execution_root().to_owned());
             let restarted_element = RestartedElement::of(&predecessor.wait, &from);
             (
                 vec![vec![from.clone()]],
@@ -575,6 +574,7 @@ async fn precheck(
                     execution_root,
                     restarted_element,
                 },
+                Vec::new(),
             )
         }
         SuccessorRequest::Upgrade => {
@@ -601,22 +601,51 @@ async fn precheck(
                     .context("resolve the run's carried state against the current revision")
                     .into())
             })?;
-            if !misses.is_empty() {
-                return Err(rejection_exit(
-                    continuation_output(config.clone(), leaf, pending.run_directory())
-                        .render_successor_refusals(&misses, &predecessor.record.id),
-                ));
-            }
             let starts = std::iter::once(pending.wait_restart(&wait.then))
                 .chain(wait.on_hand_back.clone().map(|step| vec![step]))
                 .collect();
-            (starts, Next::Report { wait })
+            (starts, Next::Report { wait }, misses)
         }
     };
     let execution_root = match &next {
-        Next::Continue { execution_root, .. } => execution_root.clone(),
-        Next::Report { .. } => pending.prior_execution_root().to_owned(),
+        Next::Continue { execution_root, .. } => execution_root.as_deref(),
+        Next::Report { .. } => None,
     };
+    if execution_root.is_none() {
+        let wait = match &next {
+            Next::Report { wait } => Some(wait),
+            Next::Continue { .. } => None,
+        };
+        for from in &starts {
+            let miss = pending
+                .successor_workspace_miss(&workflow, from, wait, &predecessor.record.id)
+                .map_err(|error| {
+                    Err(anyhow::Error::new(error)
+                        .context("resolve the successor's incoming workspace")
+                        .into())
+                })?;
+            if let Some(miss) = miss
+                && !misses.contains(&miss)
+            {
+                misses.push(miss);
+            }
+        }
+    }
+    let layout_misses = pending
+        .successor_child_layout_misses(&workflow)
+        .map_err(|error| {
+            Err(anyhow::Error::new(error)
+                .context("check the layout of the successor's copied child runs")
+                .into())
+        })?;
+    misses.extend(layout_misses);
+    if !misses.is_empty() {
+        return Err(rejection_exit(
+            continuation_output(config.clone(), leaf, pending.run_directory())
+                .render_successor_refusals(&misses, &predecessor.record.id),
+        ));
+    }
+    let execution_root = execution_root.unwrap_or_else(|| pending.prior_execution_root());
     let digest = tree_digest(&tree);
     // Each start is admitted on its own, as the continuation that resolves the wait would
     // be; the first admission is the successor's. Its own continuation admits it again and
@@ -627,7 +656,7 @@ async fn precheck(
             workflow: &workflow,
             from,
             inputs: inputs.clone(),
-            execution_root: execution_root.clone(),
+            execution_root: execution_root.to_owned(),
             tree: Some(tree.clone()),
         };
         match admit_continuation(pending, candidate, cancellation, (config, leaf)).await {
@@ -747,7 +776,7 @@ fn create_and_supersede(
                 run_directory: successor,
                 from_steps: vec![from],
                 workflow: None,
-                execution_root: Some(execution_root),
+                execution_root,
                 handover: false,
                 leaf: ExecutionLeaf::Restart,
                 edge: None,

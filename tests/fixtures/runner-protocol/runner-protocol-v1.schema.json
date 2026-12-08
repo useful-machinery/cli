@@ -1159,7 +1159,7 @@
                 "holdsWaitingRuns": {"const": 1},
                 "isolatesSteps": {"const": 1},
                 "credentialMode": {"const": 1},
-                "credentialRoutes": {"const": 7},
+                "credentialRoutes": {"const": 8},
                 "heldAssignments": {
                   "type": "array",
                   "maxItems": 1024,
@@ -1421,16 +1421,37 @@
     "TreeProgressWaitCredential": {
       "type": "object", "additionalProperties": false,
       "properties": {
+        "requirements": {
+          "type": "array", "minItems": 1, "maxItems": 69,
+          "items": {"$ref": "#/$defs/TreeProgressWaitCredentialRequirement"},
+          "contains": {"properties": {"met": {"const": false}}, "required": ["met"]}
+        }
+      },
+      "required": ["requirements"]
+    },
+    "TreeProgressWaitCredentialRequirement": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
         "provider": {"$ref": "#/$defs/diagnosticProviderId"},
         "secret": {"$ref": "#/$defs/TreeProgressWaitSecretKey"},
+        "met": {"type": "boolean"},
         "reason": {"$ref": "#/$defs/TreeProgressWaitCredentialReason"},
         "repairers": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": {"$ref": "#/$defs/TreeProgressWaitCredentialRepairer"}},
         "resetsAt": {"$ref": "#/$defs/utcTimestamp"}
       },
-      "required": ["reason", "repairers"],
+      "required": ["met"],
       "oneOf": [{"required": ["provider"]}, {"required": ["secret"]}],
-      "if": {"properties": {"reason": {"const": "exhausted"}}, "required": ["reason"]},
-      "else": {"not": {"required": ["resetsAt"]}}
+      "allOf": [
+        {
+          "if": {"properties": {"met": {"const": true}}},
+          "then": {"not": {"anyOf": [{"required": ["reason"]}, {"required": ["repairers"]}, {"required": ["resetsAt"]}]}},
+          "else": {"required": ["reason", "repairers"]}
+        },
+        {
+          "if": {"properties": {"reason": {"const": "exhausted"}}, "required": ["reason"]},
+          "else": {"not": {"required": ["resetsAt"]}}
+        }
+      ]
     },
     "TreeProgressWaitSecretKey": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$"},
     "TreeProgressWaitCredentialReason": {"enum": ["missing", "expired", "refused", "exhausted", "scope_missing", "unverified_authority"]},

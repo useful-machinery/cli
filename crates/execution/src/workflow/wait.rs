@@ -10,7 +10,7 @@
 //! writes the wait record into the run directory.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,8 @@ use super::local_run::{
     open_run_root, read_regular_file, sync_directory, write_new_immutable_file,
 };
 use super::runtime::{
-    CredentialWaitOrigin, CredentialWaitSubject, EnteredWait, StepState, step_outputs,
+    CredentialWaitOrigin, CredentialWaitRequirement, CredentialWaitStatus, CredentialWaitSubject,
+    EnteredWait, StepState, step_outputs,
 };
 use super::schema_common::{is_identifier, is_prefixed_ulid, parse_canonical_utc_timestamp};
 use super::tree_copy::file_locator;
@@ -67,7 +68,8 @@ pub(crate) const CREDENTIAL_RESET: &str = "credential.reset";
 /// The step credential resolver can satisfy the requirement.
 pub(crate) const CREDENTIAL_USABLE: &str = "credential.usable";
 /// Local probe data adjacent to the credential facts reported to Cloud.
-const CREDENTIAL_REQUIREMENT: &str = "_credentialRequirement";
+const CREDENTIAL_REQUIREMENTS: &str = "_credentialRequirements";
+const RETAINED_CREDENTIAL_REQUIREMENT: &str = "_credentialRequirement";
 const FAILED_CREDENTIAL: &str = "_failedCredential";
 const RUN_ID_PREFIX: &str = "run_";
 const CONTROL_PREFIX: &str = "control.";
@@ -235,7 +237,7 @@ pub fn wait_failed_child(payload: &Map<String, Value>) -> Option<FailedChild> {
     FailedChild::deserialize(payload.get("failedChild")?).ok()
 }
 
-/// The safe facts about the credential a run is waiting for.
+/// The safe facts about one credential requirement of a waiting step.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CredentialFacts {
@@ -243,10 +245,23 @@ pub struct CredentialFacts {
     pub provider: Option<IntegrationProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    pub reason: CredentialWaitReason,
+    pub met: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CredentialWaitReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repairers: Vec<CredentialRepairer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
+}
+
+impl CredentialFacts {
+    pub fn subject_name(&self) -> String {
+        match (self.provider, self.secret.as_deref()) {
+            (Some(provider), None) => format!("{} credential", provider.as_str()),
+            (None, Some(secret)) => format!("secret `{secret}`"),
+            _ => "credential".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -270,13 +285,34 @@ pub enum CredentialRepairer {
 
 /// The credential wait's reason, repairers and retry action, with the run's member named
 /// when known.
-pub fn credential_wait_summary(facts: &CredentialFacts, member_name: Option<&str>) -> String {
-    let subject = match (facts.provider, facts.secret.as_deref()) {
-        (Some(provider), None) => format!("{} credential", provider.as_str()),
-        (None, Some(secret)) => format!("secret `{secret}`"),
-        _ => "credential".to_owned(),
-    };
-    let reason = match facts.reason {
+pub fn credential_wait_summary(
+    requirements: &[CredentialFacts],
+    member_name: Option<&str>,
+) -> String {
+    let mut statuses: Vec<_> = requirements
+        .iter()
+        .filter_map(|facts| {
+            let reason = facts.reason?;
+            Some(unmet_credential_summary(facts, reason, member_name))
+        })
+        .collect();
+    statuses.extend(
+        requirements
+            .iter()
+            .filter(|facts| facts.met)
+            .map(|facts| format!("{} met.", facts.subject_name())),
+    );
+    statuses.push("Run `useful workflow run retry RUN` to retry now.".to_owned());
+    statuses.join(" ")
+}
+
+fn unmet_credential_summary(
+    facts: &CredentialFacts,
+    reason: CredentialWaitReason,
+    member_name: Option<&str>,
+) -> String {
+    let subject = facts.subject_name();
+    let reason = match reason {
         CredentialWaitReason::Missing => "missing",
         CredentialWaitReason::Expired => "expired",
         CredentialWaitReason::Refused => "refused",
@@ -298,19 +334,16 @@ pub fn credential_wait_summary(facts: &CredentialFacts, member_name: Option<&str
         })
         .collect::<Vec<_>>()
         .join(" or ");
-    format!(
-        "{subject} {reason}{reset}. It can be repaired by {repairers}. \
-         Run `useful workflow run retry RUN` to retry now."
-    )
+    format!("{subject} {reason}{reset}. It can be repaired by {repairers}.")
 }
 
 /// The admitted credential sources used to identify who can repair a credential wait.
 #[derive(Clone, Debug, Default)]
 pub struct CredentialWaitContext {
-    /// The requirement that the runner resolved before the step could start.
-    pub requirement: Option<StepCredentialRequirement>,
-    /// The side declared for the secret the step is waiting for.
-    pub secret_side: Option<IntegrationAs>,
+    /// The unmet providers the runner resolved before the step could start.
+    pub requirements: Vec<StepCredentialRequirement>,
+    /// The declared sides of the unmet secrets.
+    pub secret_sides: BTreeMap<String, IntegrationAs>,
     pub has_step_credential_resolver: bool,
     pub cloud_credential_mode: bool,
     pub no_member: bool,
@@ -345,8 +378,42 @@ fn credential_side_repairers(side: IntegrationAs) -> &'static [CredentialRepaire
 }
 
 /// The valid credential facts in a wait record's payload.
-pub fn wait_credential(payload: &Map<String, Value>) -> Option<CredentialFacts> {
+pub fn wait_credential(payload: &Map<String, Value>) -> Option<Vec<CredentialFacts>> {
     let value = payload.get("credential")?;
+    let Some(requirements) = value.get("requirements") else {
+        // A retained wait from before credential lists described a single unmet subject.
+        let mut retained = value.as_object()?.clone();
+        if retained
+            .insert("met".to_owned(), Value::Bool(false))
+            .is_some()
+        {
+            return None;
+        }
+        return credential_requirement(&Value::Object(retained)).map(|facts| vec![facts]);
+    };
+    let requirements = requirements.as_array()?;
+    if value.as_object()?.len() != 1 || !(1..=69).contains(&requirements.len()) {
+        return None;
+    }
+    let mut subjects = BTreeSet::new();
+    let mut facts = Vec::with_capacity(requirements.len());
+    let mut secret_count = 0;
+    for value in requirements {
+        let requirement = credential_requirement(value)?;
+        secret_count += usize::from(requirement.secret.is_some());
+        if secret_count > 64 || !subjects.insert((requirement.provider, requirement.secret.clone()))
+        {
+            return None;
+        }
+        facts.push(requirement);
+    }
+    facts
+        .iter()
+        .any(|requirement| !requirement.met)
+        .then_some(facts)
+}
+
+fn credential_requirement(value: &Value) -> Option<CredentialFacts> {
     let facts = CredentialFacts::deserialize(value).ok()?;
     let valid_subject = match (facts.provider, facts.secret.as_deref()) {
         (Some(_), None) => value.get("secret").is_none(),
@@ -357,6 +424,16 @@ pub fn wait_credential(payload: &Map<String, Value>) -> Option<CredentialFacts> 
         }
         _ => false,
     };
+    if !valid_subject {
+        return None;
+    }
+    if facts.met {
+        return ["reason", "repairers", "resetsAt"]
+            .iter()
+            .all(|field| value.get(field).is_none())
+            .then_some(facts);
+    }
+    let reason = facts.reason?;
     let valid_repairers = (1..=3).contains(&facts.repairers.len())
         && facts
             .repairers
@@ -366,7 +443,7 @@ pub fn wait_credential(payload: &Map<String, Value>) -> Option<CredentialFacts> 
     let valid_reset = match value.get("resetsAt") {
         None => true,
         Some(_) => {
-            facts.reason == CredentialWaitReason::Exhausted
+            reason == CredentialWaitReason::Exhausted
                 && facts
                     .resets_at
                     .as_deref()
@@ -374,7 +451,7 @@ pub fn wait_credential(payload: &Map<String, Value>) -> Option<CredentialFacts> 
                     .is_some()
         }
     };
-    (valid_subject && valid_repairers && valid_reset).then_some(facts)
+    (valid_repairers && valid_reset).then_some(facts)
 }
 
 /// One `controls/<NNNN>-<event>.json`.
@@ -565,54 +642,72 @@ pub fn observe_credential_condition(
     now: OffsetDateTime,
     resolver: Option<&dyn StepCredentialResolver>,
 ) -> Vec<ExternalEvent> {
-    let Some(facts) = wait.credential() else {
+    let Some(credentials) = wait.credential() else {
         return Vec::new();
     };
-    let reset_passed = facts.reason == CredentialWaitReason::Exhausted
-        && facts
+    let retained = wait.payload["credential"].get("requirements").is_none();
+    let requirements = if retained {
+        wait.payload
+            .get(RETAINED_CREDENTIAL_REQUIREMENT)
+            .and_then(|value| StepCredentialRequirement::deserialize(value).ok())
+            .into_iter()
+            .collect()
+    } else {
+        wait.payload
+            .get(CREDENTIAL_REQUIREMENTS)
+            .and_then(|value| Vec::<StepCredentialRequirement>::deserialize(value).ok())
+            .unwrap_or_default()
+    };
+    let mut event = None;
+    for facts in credentials.iter().filter(|facts| !facts.met) {
+        let reset_passed = facts
             .resets_at
             .as_deref()
             .and_then(parse_canonical_utc_timestamp)
             .is_some_and(|reset| reset <= now);
-    let event = if reset_passed {
-        CREDENTIAL_RESET
-    } else {
-        let Some(resolver) = resolver else {
-            return Vec::new();
-        };
-        let usable = if let Some(key) = facts.secret.as_deref() {
-            use CredentialRepairer::{Member, Org};
-
-            let side = match facts.repairers.as_slice() {
-                [Member] => IntegrationAs::Member,
-                [Org] => IntegrationAs::Org,
-                [Member, Org] | [Org, Member] => IntegrationAs::Any,
-                _ => return Vec::new(),
-            };
-            resolver.probe_secret(key, side)
-        } else {
-            let requirement = wait
-                .payload
-                .get(CREDENTIAL_REQUIREMENT)
-                .and_then(|value| StepCredentialRequirement::deserialize(value).ok())
-                .filter(|requirement| Some(requirement.provider) == facts.provider);
-            let Some(requirement) = requirement else {
+        if !reset_passed {
+            let Some(resolver) = resolver else {
                 return Vec::new();
             };
-            match wait.payload.get(FAILED_CREDENTIAL) {
-                None => resolver.probe(&requirement),
-                Some(value) => {
-                    let Ok(failed) = FailedStepCredential::deserialize(value) else {
-                        return Vec::new();
-                    };
-                    resolver.probe_repair(&requirement, &failed)
+            let usable = if let Some(key) = facts.secret.as_deref() {
+                use CredentialRepairer::{Member, Org};
+
+                let side = match facts.repairers.as_slice() {
+                    [Member] => IntegrationAs::Member,
+                    [Org] => IntegrationAs::Org,
+                    [Member, Org] | [Org, Member] => IntegrationAs::Any,
+                    _ => return Vec::new(),
+                };
+                resolver.probe_secret(key, side)
+            } else {
+                let Some(requirement) = requirements
+                    .iter()
+                    .find(|requirement| Some(requirement.provider) == facts.provider)
+                else {
+                    return Vec::new();
+                };
+                match wait.payload.get(FAILED_CREDENTIAL) {
+                    None => resolver.probe(requirement),
+                    Some(value) => {
+                        let Ok(failed) = FailedStepCredential::deserialize(value) else {
+                            return Vec::new();
+                        };
+                        resolver.probe_repair(requirement, &failed)
+                    }
                 }
+            };
+            if !matches!(usable, Ok(true)) {
+                return Vec::new();
             }
-        };
-        if !matches!(usable, Ok(true)) {
-            return Vec::new();
         }
-        CREDENTIAL_USABLE
+        event = Some(if reset_passed && credentials.len() == 1 {
+            CREDENTIAL_RESET
+        } else {
+            CREDENTIAL_USABLE
+        });
+    }
+    let Some(event) = event else {
+        return Vec::new();
     };
     vec![ExternalEvent {
         source: CREDENTIAL_SOURCE.to_owned(),
@@ -850,16 +945,18 @@ impl WaitRecord {
     }
 
     /// The credential facts, as `wait_credential` reads them from the payload.
-    pub fn credential(&self) -> Option<CredentialFacts> {
+    pub fn credential(&self) -> Option<Vec<CredentialFacts>> {
         wait_credential(&self.payload)
     }
 
     /// Whether this credential wait can request release because no host can repair it.
     pub fn credential_releases_runner(&self) -> bool {
         self.kind == WaitKind::Credential
-            && self
-                .credential()
-                .is_some_and(|facts| !facts.repairers.contains(&CredentialRepairer::Host))
+            && self.credential().is_some_and(|facts| {
+                facts
+                    .iter()
+                    .all(|requirement| !requirement.repairers.contains(&CredentialRepairer::Host))
+            })
     }
 
     /// The fan-out step and one-based element the wait is at, read from `step` as
@@ -1214,64 +1311,96 @@ pub fn wait_payload(
         payload.insert("summary".to_owned(), Value::String(summary));
     }
     if let Some(credential) = wait.credential.as_deref() {
-        let failure = credential.failure;
-        let (provider, secret, repairers) = match &credential.subject {
-            CredentialWaitSubject::Provider(provider) => {
-                let requirement = credential_context
-                    .requirement
-                    .filter(|requirement| requirement.provider == *provider);
-                let repairers = credential_repairers(
-                    requirement
-                        .as_ref()
-                        .map_or(IntegrationAs::Any, |requirement| requirement.side),
-                    credential_context.has_step_credential_resolver,
-                    credential_context.cloud_credential_mode,
-                );
-                if let Some(requirement) = requirement {
-                    payload.insert(
-                        CREDENTIAL_REQUIREMENT.to_owned(),
-                        serde_json::json!(requirement),
-                    );
-                }
-                (Some(*provider), None, repairers)
-            }
-            CredentialWaitSubject::Secret(key) => (
-                None,
-                Some(key.clone()),
-                credential_context
-                    .secret_side
-                    .map_or(&[][..], credential_side_repairers),
-            ),
-        };
-        let mut repairers = repairers.to_vec();
-        if matches!(
+        let host_failure = matches!(
             &credential.origin,
             CredentialWaitOrigin::Failed(Some(FailedStepCredential {
                 identity: StepCredentialIdentity::HostDeclaration { .. },
                 ..
             }))
-        ) && !repairers.contains(&CredentialRepairer::Host)
-        {
-            repairers.push(CredentialRepairer::Host);
-        }
-        if (credential.no_member || credential_context.no_member) && repairers.len() > 1 {
-            repairers.retain(|repairer| *repairer != CredentialRepairer::Member);
-        }
-        let facts = CredentialFacts {
-            provider,
-            secret,
-            reason: failure.reason,
-            repairers,
-            resets_at: failure.resets_at.and_then(reset_timestamp),
-        };
+        );
+        let mut requirements = Vec::new();
+        let facts: Vec<_> = credential
+            .requirements
+            .iter()
+            .map(|requirement| {
+                let (facts, provider_requirement) =
+                    credential_wait_facts(requirement, &credential_context, host_failure);
+                requirements.extend(provider_requirement);
+                facts
+            })
+            .collect();
         let summary = credential_wait_summary(&facts, None);
+        if !requirements.is_empty() {
+            payload.insert(
+                CREDENTIAL_REQUIREMENTS.to_owned(),
+                serde_json::json!(requirements),
+            );
+        }
         if let CredentialWaitOrigin::Failed(pick) = &credential.origin {
             payload.insert(FAILED_CREDENTIAL.to_owned(), serde_json::json!(pick));
         }
-        payload.insert("credential".to_owned(), serde_json::json!(facts));
+        payload.insert(
+            "credential".to_owned(),
+            serde_json::json!({"requirements": facts}),
+        );
         payload.insert("summary".to_owned(), Value::String(summary));
     }
     payload
+}
+
+fn credential_wait_facts<'a>(
+    requirement: &CredentialWaitRequirement,
+    context: &'a CredentialWaitContext,
+    host_failure: bool,
+) -> (CredentialFacts, Option<&'a StepCredentialRequirement>) {
+    let (provider, secret) = match &requirement.subject {
+        CredentialWaitSubject::Provider(provider) => (Some(*provider), None),
+        CredentialWaitSubject::Secret(key) => (None, Some(key.clone())),
+    };
+    let mut facts = CredentialFacts {
+        provider,
+        secret,
+        met: true,
+        reason: None,
+        repairers: Vec::new(),
+        resets_at: None,
+    };
+    let CredentialWaitStatus::Unmet { failure, no_member } = requirement.status else {
+        return (facts, None);
+    };
+    let provider_requirement = provider.and_then(|provider| {
+        context
+            .requirements
+            .iter()
+            .find(|requirement| requirement.provider == provider)
+    });
+    facts.repairers = match &requirement.subject {
+        CredentialWaitSubject::Provider(_) => credential_repairers(
+            provider_requirement.map_or(IntegrationAs::Any, |requirement| requirement.side),
+            context.has_step_credential_resolver,
+            context.cloud_credential_mode,
+        ),
+        CredentialWaitSubject::Secret(key) => context
+            .secret_sides
+            .get(key)
+            .copied()
+            .map_or(&[][..], credential_side_repairers),
+    }
+    .to_vec();
+    if host_failure && !facts.repairers.contains(&CredentialRepairer::Host) {
+        facts.repairers.push(CredentialRepairer::Host);
+    }
+    if (no_member || context.no_member) && facts.repairers.len() > 1 {
+        facts
+            .repairers
+            .retain(|repairer| *repairer != CredentialRepairer::Member);
+    }
+    facts.met = false;
+    facts.reason = Some(failure.reason);
+    if failure.reason == CredentialWaitReason::Exhausted {
+        facts.resets_at = failure.resets_at.and_then(reset_timestamp);
+    }
+    (facts, provider_requirement)
 }
 
 /// A control as a wait's payload names it: its `by`, `at` and, when it carries one,

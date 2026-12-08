@@ -2965,7 +2965,8 @@ fn a_credential_wait_names_a_failed_step_only_in_result_metadata() {
     use crate::workflow::document::{IntegrationProvider, WaitKind, WaitRunner};
     use crate::workflow::evidence::NonExecutionDetail;
     use crate::workflow::runtime::{
-        CredentialWaitOrigin, CredentialWaitSubject, EnteredCredentialWait, EnteredWait,
+        CredentialWaitOrigin, CredentialWaitRequirement, CredentialWaitSubject,
+        EnteredCredentialWait, EnteredWait,
     };
 
     let fixture = PublicationFixture::new();
@@ -2982,13 +2983,15 @@ fn a_credential_wait_names_a_failed_step_only_in_result_metadata() {
             rule: None,
             interrupted: None,
             credential: Some(Box::new(EnteredCredentialWait {
-                subject: CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
-                failure: CredentialFailure {
-                    reason: CredentialFailureReason::Refused,
-                    resets_at: None,
-                },
+                requirements: vec![CredentialWaitRequirement::unmet(
+                    CredentialWaitSubject::Provider(IntegrationProvider::ClaudeCode),
+                    CredentialFailure {
+                        reason: CredentialFailureReason::Refused,
+                        resets_at: None,
+                    },
+                    false,
+                )],
                 origin: CredentialWaitOrigin::Failed(None),
-                no_member: false,
             })),
             kept: None,
             counted: false,

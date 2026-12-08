@@ -35,7 +35,6 @@ use super::validated::{
 };
 use super::validation::CHILD_OUTCOME_OUTPUT;
 use super::value::CapturedValue;
-use super::wait::CredentialWaitReason;
 use super::workspace_point;
 
 pub(crate) trait ConditionOutput {
@@ -543,18 +542,39 @@ impl EnteredWait {
         self.interrupted.as_ref()
     }
 
-    pub fn credential_provider(&self) -> Option<IntegrationProvider> {
-        match &self.credential.as_deref()?.subject {
-            CredentialWaitSubject::Provider(provider) => Some(*provider),
-            CredentialWaitSubject::Secret(_) => None,
-        }
+    pub fn unmet_credential_providers(&self) -> impl Iterator<Item = IntegrationProvider> + '_ {
+        self.credential
+            .iter()
+            .flat_map(|wait| &wait.requirements)
+            .filter_map(
+                |requirement| match (&requirement.subject, requirement.status) {
+                    (
+                        CredentialWaitSubject::Provider(provider),
+                        CredentialWaitStatus::Unmet { .. },
+                    ) => Some(*provider),
+                    _ => None,
+                },
+            )
     }
 
-    pub fn credential_secret(&self) -> Option<&str> {
-        match &self.credential.as_deref()?.subject {
-            CredentialWaitSubject::Provider(_) => None,
-            CredentialWaitSubject::Secret(key) => Some(key),
-        }
+    pub fn unmet_credential_secrets(&self) -> impl Iterator<Item = &str> + '_ {
+        self.credential
+            .iter()
+            .flat_map(|wait| &wait.requirements)
+            .filter_map(
+                |requirement| match (&requirement.subject, requirement.status) {
+                    (CredentialWaitSubject::Secret(key), CredentialWaitStatus::Unmet { .. }) => {
+                        Some(key.as_str())
+                    }
+                    _ => None,
+                },
+            )
+    }
+
+    pub(crate) fn is_failed_credential_wait(&self) -> bool {
+        self.credential
+            .as_ref()
+            .is_some_and(|wait| matches!(wait.origin, CredentialWaitOrigin::Failed(_)))
     }
 
     /// The interruption's reason when the attempt kept the wait it continued from instead
@@ -1645,10 +1665,7 @@ pub(crate) enum Occurrence<Provisional, Cause, Output, Deadline> {
     CredentialWaitEntered {
         step: String,
         action: ActionId,
-        subject: CredentialWaitSubject,
-        reason: CredentialWaitReason,
-        resets_at: Option<u64>,
-        no_member: bool,
+        requirements: Vec<CredentialWaitRequirement>,
     },
 }
 
@@ -2433,10 +2450,7 @@ where
         Occurrence::CredentialWaitEntered {
             step,
             action,
-            subject,
-            reason,
-            resets_at,
-            no_member,
+            requirements,
         } => {
             let state = &reduction.state;
             // A step still starting when another step's credential wait ended the attempt
@@ -2460,10 +2474,8 @@ where
                 credential_wait(
                     &step,
                     EnteredCredentialWait {
-                        subject,
-                        failure: CredentialFailure { reason, resets_at },
+                        requirements,
                         origin: CredentialWaitOrigin::Unstarted,
-                        no_member,
                     },
                 )
             });
@@ -2573,10 +2585,36 @@ fn attempt_is_open<Cause, Output, Deadline>(state: &RuntimeState<Cause, Output, 
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EnteredCredentialWait {
-    pub(crate) subject: CredentialWaitSubject,
-    pub(crate) failure: CredentialFailure,
+    pub(crate) requirements: Vec<CredentialWaitRequirement>,
     pub(crate) origin: CredentialWaitOrigin,
-    pub(crate) no_member: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CredentialWaitRequirement {
+    pub(crate) subject: CredentialWaitSubject,
+    pub(crate) status: CredentialWaitStatus,
+}
+
+impl CredentialWaitRequirement {
+    pub(crate) fn unmet(
+        subject: CredentialWaitSubject,
+        failure: CredentialFailure,
+        no_member: bool,
+    ) -> Self {
+        Self {
+            subject,
+            status: CredentialWaitStatus::Unmet { failure, no_member },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CredentialWaitStatus {
+    Met,
+    Unmet {
+        failure: CredentialFailure,
+        no_member: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3532,10 +3570,12 @@ where
             detail.clone(),
             failure_kind,
             EnteredCredentialWait {
-                subject: CredentialWaitSubject::Provider(provider),
-                failure: credential_failure,
+                requirements: vec![CredentialWaitRequirement::unmet(
+                    CredentialWaitSubject::Provider(provider),
+                    credential_failure,
+                    false,
+                )],
                 origin: CredentialWaitOrigin::Failed(cause.failed_step_credential().cloned()),
-                no_member: false,
             },
         ) {
             if let Some(runtime) = reduction.state.steps.get_mut(&step) {

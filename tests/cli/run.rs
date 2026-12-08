@@ -2300,12 +2300,14 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
     let wait = &mut body["workflowProgress"]["wait"];
     wait["kind"] = serde_json::json!("credential");
     wait["credential"] = serde_json::json!({
-        "provider": "linear", "secret": null, "reason": "missing", "repairers": ["member"], "resetsAt": null,
+        "requirements": [{"provider": "linear", "secret": null, "state": "unmet", "reason": "missing",
+                          "repairers": ["member"], "resetsAt": null}],
         "member": null, "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
     });
     let mut exhausted = body.clone();
-    exhausted["workflowProgress"]["wait"]["credential"]["reason"] = serde_json::json!("exhausted");
-    exhausted["workflowProgress"]["wait"]["credential"]["resetsAt"] = serde_json::json!(resets_at);
+    let requirement = &mut exhausted["workflowProgress"]["wait"]["credential"]["requirements"][0];
+    requirement["reason"] = serde_json::json!("exhausted");
+    requirement["resetsAt"] = serde_json::json!(resets_at);
     body["actor"] = serde_json::json!({"kind": "member", "requesterPrincipalId": principal});
 
     // The organization's command is printed only in a form `useful org credential connect`
@@ -2317,9 +2319,9 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
         ("codex", None),
     ] {
         let mut either = body.clone();
-        let credential = &mut either["workflowProgress"]["wait"]["credential"];
-        credential["provider"] = serde_json::json!(provider);
-        credential["repairers"] = serde_json::json!(["member", "org"]);
+        let requirement = &mut either["workflowProgress"]["wait"]["credential"]["requirements"][0];
+        requirement["provider"] = serde_json::json!(provider);
+        requirement["repairers"] = serde_json::json!(["member", "org"]);
         let report = run_show_plain(either);
         let member_command = match provider {
             "claude_code" | "codex" => {
@@ -2372,14 +2374,65 @@ fn run_show_names_a_credential_wait_and_how_to_repair_it() {
 }
 
 #[test]
+fn run_show_names_every_credential_requirement_and_actions_for_the_unmet_one() {
+    let mut body = waiting_for_repair(run_body(), serde_json::json!(["build"]));
+    let wait = &mut body["workflowProgress"]["wait"];
+    wait["kind"] = serde_json::json!("credential");
+    wait["credential"] = serde_json::json!({
+        "requirements": [
+            {"provider": "github", "secret": null, "state": "met", "reason": null,
+             "repairers": [], "resetsAt": null},
+            {"provider": "linear", "secret": null, "state": "unmet", "reason": "missing",
+             "repairers": ["member"], "resetsAt": null},
+            {"provider": null, "secret": "DEPLOY_KEY", "state": "provided", "reason": "missing",
+             "repairers": ["member", "org"], "resetsAt": null},
+        ],
+        "member": null,
+        "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
+    });
+
+    let report = run_show_plain(body);
+    for expected in [
+        "github credential met",
+        "linear credential missing",
+        "`DEPLOY_KEY` provided",
+    ] {
+        assert!(
+            report.contains(expected),
+            "missing {expected:?} in {report}"
+        );
+    }
+    assert!(!report.contains("`DEPLOY_KEY` missing"), "{report}");
+
+    let actions: Vec<_> = report
+        .lines()
+        .filter(|line| line.contains("useful") && line.contains(" credential "))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        actions,
+        ["useful account credential connect linear"],
+        "{report}"
+    );
+    assert_eq!(
+        report
+            .matches(&format!("useful workflow run retry {RUN_ID}"))
+            .count(),
+        1,
+        "{report}"
+    );
+}
+
+#[test]
 fn run_show_names_a_secret_wait_and_how_to_repair_it() {
     for (reason, action) in [("missing", "connect"), ("expired", "reconnect")] {
         let mut body = waiting_for_repair(run_body(), serde_json::json!(["build"]));
         let wait = &mut body["workflowProgress"]["wait"];
         wait["kind"] = serde_json::json!("credential");
         wait["credential"] = serde_json::json!({
-            "provider": null, "secret": "DEPLOY_KEY", "reason": reason, "repairers": ["member", "org"],
-            "resetsAt": null, "member": null, "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
+            "requirements": [{"provider": null, "secret": "DEPLOY_KEY", "state": "unmet", "reason": reason,
+                              "repairers": ["member", "org"], "resetsAt": null}],
+            "member": null, "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
         });
 
         let report = run_show_plain(body);
@@ -2412,7 +2465,8 @@ fn run_show_names_the_member_and_runner_for_a_claude_code_sign_in() {
     let wait = &mut body["workflowProgress"]["wait"];
     wait["kind"] = serde_json::json!("credential");
     wait["credential"] = serde_json::json!({
-        "provider": "claude_code", "secret": null, "reason": "missing", "repairers": ["member"], "resetsAt": null,
+        "requirements": [{"provider": "claude_code", "secret": null, "state": "unmet", "reason": "missing",
+                          "repairers": ["member"], "resetsAt": null}],
         "member": {"principalId": principal_id, "displayName": "Bob"},
         "runner": {"id": runner_id, "name": "build-1"},
     });
@@ -2430,7 +2484,8 @@ fn run_show_names_the_member_and_runner_for_a_claude_code_sign_in() {
     assert!(!progress.contains("authorize"), "{report}");
 
     for reason in ["expired", "refused"] {
-        body["workflowProgress"]["wait"]["credential"]["reason"] = serde_json::json!(reason);
+        body["workflowProgress"]["wait"]["credential"]["requirements"][0]["reason"] =
+            serde_json::json!(reason);
         let report = run_show_plain(body.clone());
         assert!(
             report.contains("useful account credential reconnect claude_code --runner build-1"),
@@ -2439,7 +2494,7 @@ fn run_show_names_the_member_and_runner_for_a_claude_code_sign_in() {
     }
 
     let credential = &mut body["workflowProgress"]["wait"]["credential"];
-    credential["reason"] = serde_json::json!("missing");
+    credential["requirements"][0]["reason"] = serde_json::json!("missing");
     credential["member"]["displayName"] = serde_json::Value::Null;
     credential["runner"]["name"] = serde_json::Value::Null;
     let report = run_show_plain(body.clone());
@@ -2472,7 +2527,8 @@ fn run_show_names_the_member_and_runner_for_a_codex_sign_in() {
         let wait = &mut body["workflowProgress"]["wait"];
         wait["kind"] = serde_json::json!("credential");
         wait["credential"] = serde_json::json!({
-            "provider": "codex", "secret": null, "reason": reason, "repairers": ["member"], "resetsAt": null,
+            "requirements": [{"provider": "codex", "secret": null, "state": "unmet", "reason": reason,
+                              "repairers": ["member"], "resetsAt": null}],
             "member": {"principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abc", "displayName": "Bob"},
             "runner": {"id": "rnr_00000000000000000000000001", "name": "build-1"},
         });

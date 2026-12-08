@@ -2925,9 +2925,19 @@ fn an_upgrade_carries_a_nested_wait_and_starts_its_nested_run_afresh() {
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     let record = run_record(&successor);
     assert_eq!(record["outcome"], "landed", "{record}");
-    // The successor's element 2 ran a fresh nested run from its entry; element 1 did not run.
-    assert_eq!(ordinals_of(&successor.join("children/outer")), ["000002"]);
-    let fresh = nested_run(&successor, 2);
+    // Element 1 kept its imported run. Element 2 started a fresh nested run after its copy.
+    assert_eq!(
+        ordinals_of(&successor.join("children/outer")),
+        ["000001", "000002"]
+    );
+    let second_element = successor.join("children/outer/000002");
+    assert_eq!(ordinals_of(&second_element), ["000001", "000002"]);
+    assert_eq!(attempt_count(&second_element.join("000001")), 1);
+    assert_eq!(
+        run_record(&second_element.join("000001"))["state"],
+        "waiting"
+    );
+    let fresh = second_element.join("000002");
     assert_eq!(attempt_count(&fresh), 1);
     assert_eq!(run_record(&fresh)["outcome"], "checked");
     assert_eq!(
@@ -2966,7 +2976,10 @@ fn an_upgrade_replays_a_nested_answer_at_another_step() {
     ));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(run_record(&successor)["outcome"], "landed");
-    assert_eq!(attempt_count(&nested_run(&successor, 2)), 2);
+    let second_element = successor.join("children/outer/000002");
+    assert_eq!(ordinals_of(&second_element), ["000001", "000002"]);
+    assert_eq!(attempt_count(&second_element.join("000001")), 1);
+    assert_eq!(attempt_count(&second_element.join("000002")), 2);
     assert_eq!(
         fs::read_to_string(bundle.execution_root().join("stages.log")).unwrap(),
         "prepareChange a\napplyDecision a\nprepareChange b\nprepareChange b\napplyDecision b\nfinish -\n"
@@ -3031,18 +3044,25 @@ fn an_upgrade_carries_a_nested_host_wait_and_starts_its_nested_run_afresh() {
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(terminal["result"]["continuation"]["reason"], "host");
     assert_eq!(run_record(&successor)["outcome"], "landed");
-    // The successor ran a fresh nested run and stage; the predecessor's are as they were.
-    assert_eq!(ordinals_of(&successor.join("children/outer")), ["000001"]);
-    let fresh = successor.join("children/outer/000001");
+    // The successor ran a fresh nested run and stage after the imported run.
+    let outer = successor.join("children/outer");
+    assert_eq!(ordinals_of(&outer), ["000001", "000002"]);
+    let imported = outer.join("000001");
+    let imported_record = run_record(&imported);
+    assert_eq!(imported_record["edges"], counted);
+    assert_eq!(
+        run_record(&imported.join("children/build/000001"))["parent"]["run"],
+        imported_record["id"]
+    );
+    let fresh = outer.join("000002");
     assert_eq!(attempt_count(&fresh), 1);
     assert_eq!(attempt_count(&fresh.join("children/build/000001")), 1);
     assert_eq!(attempt_count(&predecessor_nested), 1);
     assert_eq!(run_record(&predecessor_nested)["edges"], counted);
 }
 
-// A successor waiting in a carried wait it imported holds no nested run, its predecessor's
-// `payload.child` naming a directory it never had; withdrawing it ends it `withdrawn` and
-// removes its wait record all the same.
+// Withdrawing a successor on a carried wait ends it `withdrawn`, removes its wait record
+// and leaves the imported nested run as evidence.
 #[test]
 fn withdrawing_a_successor_ends_a_carried_wait_it_imported() {
     let (bundle, home, predecessor) = published_run_waiting_in_a_carried_answer();
@@ -3058,7 +3078,9 @@ fn withdrawing_a_successor_ends_a_carried_wait_it_imported() {
     assert_eq!(document["outcome"], "upgraded", "{document}");
     let successor = std::path::PathBuf::from(document["runDirectory"].as_str().unwrap());
     assert_eq!(run_record(&successor)["state"], "waiting");
-    assert!(!successor.join("children").exists());
+    let imported = nested_run(&successor, 2);
+    let imported_record = run_record(&imported);
+    assert_eq!(imported_record["state"], "waiting");
 
     let output = super::workflow_run_control::run_control(Some(&home), "cancel", &successor, &[]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -3066,6 +3088,8 @@ fn withdrawing_a_successor_ends_a_carried_wait_it_imported() {
     assert_eq!(record["state"], "exited", "{record}");
     assert_eq!(record["outcome"], "withdrawn", "{record}");
     assert!(!successor.join("wait.json").exists());
+    assert_eq!(run_record(&imported), imported_record);
+    assert_eq!(attempt_count(&imported), 1);
     assert_eq!(attempt_count(&nested_run(&predecessor, 2)), 1);
 }
 

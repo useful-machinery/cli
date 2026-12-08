@@ -1,4 +1,4 @@
-use std::{fmt, sync::OnceLock};
+use std::{collections::HashSet, fmt, sync::OnceLock};
 
 use jsonschema::Validator;
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ pub const MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const MAXIMUM_TERMINAL_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const PROTOCOL_VERSION: i64 = 1;
 const PAYLOAD_VERSION: i64 = 1;
-const CREDENTIAL_ROUTES_VERSION: i64 = 7;
+const CREDENTIAL_ROUTES_VERSION: i64 = 8;
 const RUNNER_TO_CLOUD: &str = "runner_to_cloud";
 const CLOUD_TO_RUNNER: &str = "cloud_to_runner";
 
@@ -89,8 +89,9 @@ pub enum RunnerFrame {
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
-        /// Advertises `credentialRoutes: 7`: this runner uses sign-ins by run actor for assignments
-        /// and asks for stored secrets and coding-agent API keys over the secret route.
+        /// Advertises `credentialRoutes: 8`: this runner uses sign-ins by run actor for assignments,
+        /// asks for stored secrets and coding-agent API keys over the secret route and reports
+        /// each requirement of a waiting step.
         credential_routes: bool,
         /// Advertises support for a registration mode in the welcome and during the session.
         registration_mode: bool,
@@ -430,40 +431,75 @@ pub struct TreeProgressWait {
 }
 
 /// The provider or secret key a credential wait is waiting for.
+#[derive(Eq, Hash, PartialEq)]
 pub enum TreeProgressCredentialSubject<'a> {
     Provider(&'a str),
     Secret(&'a str),
 }
 
-/// The reported subject, reason, repairers and optional limit reset of a credential wait.
+/// The ordered credential requirements of a waiting step.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TreeProgressWaitCredential {
+    requirements: Vec<TreeProgressWaitCredentialRequirement>,
+}
+
+impl TreeProgressWaitCredential {
+    /// The list names each subject once and contains at least one unmet requirement.
+    pub fn new(requirements: Vec<TreeProgressWaitCredentialRequirement>) -> Option<Self> {
+        if !(1..=69).contains(&requirements.len()) || requirements.iter().all(|entry| entry.met) {
+            return None;
+        }
+        let mut subjects = HashSet::with_capacity(requirements.len());
+        for entry in &requirements {
+            if !subjects.insert((&entry.provider, &entry.secret)) {
+                return None;
+            }
+        }
+        Some(Self { requirements })
+    }
+}
+
+/// A provider or secret and the safe facts about its availability to the waiting step.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TreeProgressWaitCredentialRequirement {
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<generated::DiagnosticProviderId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     secret: Option<generated::TreeProgressWaitSecretKey>,
-    reason: generated::TreeProgressWaitCredentialReason,
+    met: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<generated::TreeProgressWaitCredentialReason>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     repairers: Vec<generated::TreeProgressWaitCredentialRepairer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resets_at: Option<generated::UtcTimestamp>,
 }
 
-impl TreeProgressWaitCredential {
+impl TreeProgressWaitCredentialRequirement {
+    /// A met requirement carries only its subject and status.
+    pub fn met(subject: TreeProgressCredentialSubject<'_>) -> Option<Self> {
+        let (provider, secret) = parse_credential_subject(subject)?;
+        Some(Self {
+            provider,
+            secret,
+            met: true,
+            reason: None,
+            repairers: Vec::new(),
+            resets_at: None,
+        })
+    }
+
     /// Builds the facts Cloud admits. Repairers are distinct and kept in their supplied
     /// order. An optional reset time is allowed with the `exhausted` reason.
-    pub fn new(
+    pub fn unmet(
         subject: TreeProgressCredentialSubject<'_>,
         reason: &str,
         repairers: &[&str],
         resets_at: Option<&str>,
     ) -> Option<Self> {
-        let (provider, secret) = match subject {
-            TreeProgressCredentialSubject::Provider(provider) => {
-                (Some(provider.parse().ok()?), None)
-            }
-            TreeProgressCredentialSubject::Secret(secret) => (None, Some(secret.parse().ok()?)),
-        };
+        let (provider, secret) = parse_credential_subject(subject)?;
         let reason = reason.parse().ok()?;
         if !(1..=3).contains(&repairers.len())
             || (resets_at.is_some()
@@ -480,14 +516,30 @@ impl TreeProgressWaitCredential {
             parsed_repairers.push(repairer);
         }
         let resets_at = resets_at.map(str::parse).transpose().ok()?;
+        if let Some(resets_at) = &resets_at {
+            validate_timestamp(resets_at).ok()?;
+        }
         Some(Self {
             provider,
             secret,
-            reason,
+            met: false,
+            reason: Some(reason),
             repairers: parsed_repairers,
             resets_at,
         })
     }
+}
+
+fn parse_credential_subject(
+    subject: TreeProgressCredentialSubject<'_>,
+) -> Option<(
+    Option<generated::DiagnosticProviderId>,
+    Option<generated::TreeProgressWaitSecretKey>,
+)> {
+    Some(match subject {
+        TreeProgressCredentialSubject::Provider(provider) => (Some(provider.parse().ok()?), None),
+        TreeProgressCredentialSubject::Secret(secret) => (None, Some(secret.parse().ok()?)),
+    })
 }
 
 /// The Cloud run exit a wait accepts.
@@ -2471,6 +2523,9 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
                 .map_err(|_| DecodeError::InvalidFrame("reportedAt"))?;
             if let Some(wait) = &frame.payload.wait {
                 validate_timestamp(&wait.since).map_err(|_| DecodeError::InvalidFrame("since"))?;
+                if let Some(credential) = &wait.credential {
+                    validate_credential_requirements(credential)?;
+                }
             }
             validated_runner_frame!(frame)
         }
@@ -3800,6 +3855,33 @@ fn validate_timestamp(timestamp: &generated::UtcTimestamp) -> Result<String, Dec
         return Err(DecodeError::InvalidFrame("sentAt"));
     }
     Ok(value)
+}
+
+fn validate_credential_requirements(
+    credential: &generated::TreeProgressWaitCredential,
+) -> Result<(), DecodeError> {
+    use generated::TreeProgressWaitCredentialRequirement::{Variant0, Variant1};
+
+    let mut subjects = HashSet::with_capacity(credential.requirements.len());
+    for requirement in &credential.requirements {
+        let (subject, resets_at) = match requirement {
+            Variant0 {
+                provider,
+                resets_at,
+                ..
+            } => (TreeProgressCredentialSubject::Provider(provider), resets_at),
+            Variant1 {
+                secret, resets_at, ..
+            } => (TreeProgressCredentialSubject::Secret(secret), resets_at),
+        };
+        if !subjects.insert(subject) {
+            return Err(DecodeError::InvalidFrame("credential.requirements"));
+        }
+        if let Some(resets_at) = resets_at {
+            validate_timestamp(resets_at).map_err(|_| DecodeError::InvalidFrame("resetsAt"))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5303,6 +5385,30 @@ mod tests {
     }
 
     #[test]
+    fn tree_progress_validates_every_credential_requirement() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/runner-protocol/v1");
+        let valid =
+            std::fs::read(root.join("valid/tree-progress-waiting-credential-requirements.json"))
+                .unwrap();
+        assert!(matches!(decode_frame(&valid), Ok(ValidatedFrame::Runner)));
+        for (group, name) in [
+            ("invalid", "empty-requirements"),
+            ("invalid", "all-met"),
+            ("invalid", "met-with-reason"),
+            ("runtime-invalid", "repeated-subject"),
+            ("runtime-invalid", "invalid-reset"),
+        ] {
+            let bytes = std::fs::read(
+                root.join(group)
+                    .join(format!("tree-progress-credential-{name}.json")),
+            )
+            .unwrap();
+            assert!(decode_frame(&bytes).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
     fn tree_progress_wait_writes_credential_facts_when_present() {
         let encoded_wait = |frame: &RunnerFrame| {
             let encoded = encode_runner_frame(frame).expect("the frame encodes");
@@ -5317,15 +5423,15 @@ mod tests {
         let RunnerFrame::TreeProgress { progress, .. } = &mut waiting else {
             panic!("expected a tree progress frame");
         };
-        progress.wait.as_mut().unwrap().credential = Some(
-            TreeProgressWaitCredential::new(
+        progress.wait.as_mut().unwrap().credential = TreeProgressWaitCredential::new(vec![
+            TreeProgressWaitCredentialRequirement::unmet(
                 TreeProgressCredentialSubject::Provider("claude_code"),
                 "exhausted",
                 &["member", "org"],
                 Some("2026-07-23T05:00:00Z"),
             )
             .expect("the credential facts are admitted"),
-        );
+        ]);
         assert_eq!(
             encoded_wait(&waiting),
             valid_runner_fixture("tree-progress-waiting-credential.json")["payload"]["wait"]
@@ -5334,15 +5440,15 @@ mod tests {
         let RunnerFrame::TreeProgress { progress, .. } = &mut waiting else {
             panic!("expected a tree progress frame");
         };
-        progress.wait.as_mut().unwrap().credential = Some(
-            TreeProgressWaitCredential::new(
+        progress.wait.as_mut().unwrap().credential = TreeProgressWaitCredential::new(vec![
+            TreeProgressWaitCredentialRequirement::unmet(
                 TreeProgressCredentialSubject::Secret("DEPLOY_KEY"),
                 "missing",
                 &["org"],
                 None,
             )
             .expect("the secret credential facts are admitted"),
-        );
+        ]);
         assert_eq!(
             encoded_wait(&waiting),
             valid_runner_fixture("tree-progress-waiting-secret-credential.json")["payload"]["wait"]
@@ -5371,7 +5477,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                TreeProgressWaitCredential::new(
+                TreeProgressWaitCredentialRequirement::unmet(
                     TreeProgressCredentialSubject::Provider(provider),
                     reason,
                     repairers,
@@ -5381,7 +5487,7 @@ mod tests {
             );
         }
         assert_eq!(
-            TreeProgressWaitCredential::new(
+            TreeProgressWaitCredentialRequirement::unmet(
                 TreeProgressCredentialSubject::Secret("DEPLOY-KEY"),
                 "missing",
                 &["org"],
@@ -5389,6 +5495,14 @@ mod tests {
             ),
             None
         );
+        let subject = || TreeProgressCredentialSubject::Provider("linear");
+        let met = TreeProgressWaitCredentialRequirement::met(subject()).unwrap();
+        let unmet =
+            TreeProgressWaitCredentialRequirement::unmet(subject(), "missing", &["org"], None)
+                .unwrap();
+        assert_eq!(TreeProgressWaitCredential::new(Vec::new()), None);
+        assert_eq!(TreeProgressWaitCredential::new(vec![met.clone()]), None);
+        assert_eq!(TreeProgressWaitCredential::new(vec![met, unmet]), None);
     }
 
     /// The failed child of the given values, which the test expects admitted.

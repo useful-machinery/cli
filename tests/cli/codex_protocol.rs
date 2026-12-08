@@ -241,9 +241,16 @@ impl Replay {
         let report: Value = serde_json::from_slice(&self.output.stdout).unwrap();
         let wait = &report["wait"];
         assert_eq!(wait["kind"], "credential", "{wait}");
-        let credential = &wait["payload"]["credential"];
-        assert_eq!(credential["provider"], "codex", "{wait}");
-        assert_eq!(credential["reason"], reason, "{wait}");
+        assert_eq!(
+            wait["payload"]["credential"]["requirements"],
+            json!([{
+                "provider": "codex",
+                "reason": reason,
+                "repairers": ["host"],
+                "met": false,
+            }]),
+            "{wait}"
+        );
         self.assert_step_failure("harness_failed", "execution", Some(&diagnostic));
         self.assert_rejection(None);
     }

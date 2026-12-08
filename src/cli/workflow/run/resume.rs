@@ -717,10 +717,68 @@ pub(super) async fn continue_selected_run(
     if automatic_replay && !uses_adopted_root {
         let candidate = workflow.clone();
         let requested = from.clone();
-        let (locked, workspace) = tokio::task::spawn_blocking(move || {
-            let workspace = if definition_replaced
-                && pending.replacement_displaces_start(&candidate, &requested)
+        let (locked, displaced, creator) = tokio::task::spawn_blocking(move || {
+            let displaced =
+                definition_replaced && pending.replacement_displaces_start(&candidate, &requested);
+            let creator = if displaced {
+                Ok(None)
+            } else {
+                pending.imported_stage_workspace_creator(&candidate, &requested)
+            };
+            (pending, displaced, creator)
+        })
+        .await
+        .map_err(anyhow::Error::new)?;
+        pending = locked;
+        let creator = match creator {
+            Ok(creator) => creator,
+            Err(error) => return diagnose_continuation(pending, &signal_task, error),
+        };
+        if let Some(creator) = creator {
+            let creating_stage = creator.child.step.clone();
+            match super::child_recovery::rebuild_imported_stage_workspace(
+                &mut pending,
+                creator,
+                &from,
+                &execution_root,
+                &cancellation,
+                (&config, leaf),
+            )
+            .await
             {
+                Ok((_, LocalStageWorkspaceRebuild::Rebuilt)) => {}
+                Ok((
+                    workspace,
+                    LocalStageWorkspaceRebuild::Replay | LocalStageWorkspaceRebuild::NotRun,
+                )) => {
+                    return reject_imported_workspace_rebuild(
+                        pending,
+                        &signal_task,
+                        (&config, leaf),
+                        &workspace,
+                        &creating_stage,
+                    );
+                }
+                Ok((_, LocalStageWorkspaceRebuild::Interrupted)) => {
+                    return interrupt_before_attempt(pending, &signal_task, &cancellation).await;
+                }
+                Ok((workspace, LocalStageWorkspaceRebuild::Refused(cause))) => {
+                    let (code, message) = workspace_rebuild_refusal(
+                        cause,
+                        &format!("The workspace rebuild for `{workspace}`"),
+                    );
+                    let result = refusal(&config, leaf, &pending, code, &message);
+                    return reject_continuation(pending, &signal_task, result);
+                }
+                Err(error) => {
+                    return reject_unprepared(pending, &signal_task, &config, leaf, error);
+                }
+            }
+        }
+        let candidate = workflow.clone();
+        let requested = from.clone();
+        let (locked, workspace) = tokio::task::spawn_blocking(move || {
+            let workspace = if displaced {
                 RetainedWorkspace::Unavailable
             } else {
                 pending.retained_workspace(&candidate, &requested)
@@ -974,6 +1032,9 @@ pub(super) async fn continue_selected_run(
             Err(error) => return reject_unprepared(pending, &signal_task, &config, leaf, error),
         };
         if let Some(creator) = stage_creator.take() {
+            let imported_stage = (automatic_replay
+                && pending.stage_workspace_creator_is_imported(&creator, &from))
+            .then(|| creator.child.step.clone());
             match super::child_recovery::rebuild_stage_workspace(
                 &mut pending,
                 &admitted,
@@ -987,10 +1048,19 @@ pub(super) async fn continue_selected_run(
             {
                 Ok((_, LocalStageWorkspaceRebuild::Rebuilt)) => {}
                 Ok((
-                    _,
+                    workspace,
                     LocalStageWorkspaceRebuild::Replay | LocalStageWorkspaceRebuild::NotRun,
                 )) => {
                     drop(child_recovery);
+                    if let Some(creating_stage) = imported_stage {
+                        return reject_imported_workspace_rebuild(
+                            pending,
+                            &signal_task,
+                            (&config, leaf),
+                            &workspace,
+                            &creating_stage,
+                        );
+                    }
                     pending.clear_stage_workspace_rebuilt();
                     continue;
                 }
@@ -1284,6 +1354,30 @@ fn reject_inherited_workspace(
         &pending,
         EXECUTION_ROOT_UNAVAILABLE,
         INHERITED_WORKSPACE_REMEDY,
+    );
+    reject_continuation(pending, signal_task, result)
+}
+
+fn reject_imported_workspace_rebuild(
+    pending: PendingLocalContinuation,
+    signal_task: &super::create::SignalObservation,
+    output: (&useful_execution::PresentationConfig, ExecutionLeaf),
+    workspace: &str,
+    creating_stage: &str,
+) -> super::super::super::CommandResult {
+    let run = match pending.record() {
+        Ok(Some(record)) => record.id,
+        Ok(None) => normalize_terminal_path(pending.run_directory()),
+        Err(error) => return diagnose_continuation(pending, signal_task, error),
+    };
+    let result = refusal(
+        output.0,
+        output.1,
+        &pending,
+        EXECUTION_ROOT_UNAVAILABLE,
+        &format!(
+            "The workspace rebuild for `{workspace}` did not restore the required workspace. Retry from the creating stage with `{RETRY_COMMAND} {run} --from {creating_stage}`."
+        ),
     );
     reject_continuation(pending, signal_task, result)
 }

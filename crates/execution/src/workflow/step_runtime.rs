@@ -69,9 +69,10 @@ use super::recovery::{
     parse_recovery_decision, recovery_definition, recovery_handler_cwd,
 };
 use super::runtime::{
-    Action, ActionId, ActionInput, ChildEnding, ChildInterruption, CredentialWaitSubject,
-    FOR_EACH_INPUT, FailurePhase, ProvisionalStepResources, RecoveryDecision, RecoveryRoundNumber,
-    RecoveryRoundRecord, RequestedAction, TargetExecutionNumber, later_step,
+    Action, ActionId, ActionInput, ChildEnding, ChildInterruption, CredentialWaitRequirement,
+    CredentialWaitStatus, CredentialWaitSubject, FOR_EACH_INPUT, FailurePhase,
+    ProvisionalStepResources, RecoveryDecision, RecoveryRoundNumber, RecoveryRoundRecord,
+    RequestedAction, TargetExecutionNumber, later_step,
 };
 use super::start_gate::{START_GATE_REREAD, StartGateReading, StepStartGate};
 use super::step_workspace::{ChildWorkspace, workspace_root};
@@ -1784,7 +1785,7 @@ where
                 .await?;
                 return Ok(None);
             }
-            let unmet = outcomes
+            let requirements: Vec<_> = outcomes
                 .providers
                 .iter()
                 .map(|(&provider, &outcome)| (CredentialWaitSubject::Provider(provider), outcome))
@@ -1794,17 +1795,29 @@ where
                         .into_iter()
                         .map(|(key, outcome)| (CredentialWaitSubject::Secret(key), outcome)),
                 )
-                .find_map(|(subject, outcome)| match outcome {
+                .filter_map(|(subject, outcome)| match outcome {
+                    StepCredentialOutcome::Met => Some(CredentialWaitRequirement {
+                        subject,
+                        status: CredentialWaitStatus::Met,
+                    }),
                     StepCredentialOutcome::Unmet {
                         reason,
                         resets_at,
                         no_member,
-                    } => Some((subject, CredentialFailure { reason, resets_at }, no_member)),
-                    _ => None,
-                });
-            if let Some((subject, failure, no_member)) = unmet {
+                    } => Some(CredentialWaitRequirement::unmet(
+                        subject,
+                        CredentialFailure { reason, resets_at },
+                        no_member,
+                    )),
+                    StepCredentialOutcome::Unavailable | StepCredentialOutcome::Unanswered => None,
+                })
+                .collect();
+            if requirements
+                .iter()
+                .any(|requirement| matches!(requirement.status, CredentialWaitStatus::Unmet { .. }))
+            {
                 let stopped = self
-                    .settle_credential_wait(step, action, subject, failure, no_member)
+                    .settle_credential_wait(step, action, requirements)
                     .await;
                 if matches!(&stopped, Ok(false)) {
                     return Ok(Some(environment));
@@ -1850,9 +1863,7 @@ where
         &self,
         step: &str,
         action: ActionId,
-        subject: CredentialWaitSubject,
-        failure: CredentialFailure,
-        no_member: bool,
+        requirements: Vec<CredentialWaitRequirement>,
     ) -> Result<bool, StepRuntimeError> {
         match self.with_work(|work| work.completion_status(action)) {
             CompletionClaim::Lifecycle => {}
@@ -1862,14 +1873,8 @@ where
             }
             CompletionClaim::Gone => return Ok(true),
         }
-        let occurrence = DriverOccurrence::credential_wait_entered(
-            step.to_owned(),
-            action,
-            subject,
-            failure.reason,
-            failure.resets_at,
-            no_member,
-        );
+        let occurrence =
+            DriverOccurrence::credential_wait_entered(step.to_owned(), action, requirements);
         match self.occurrences.send_acknowledged(occurrence).await {
             Ok(DriverOccurrenceAcceptance::Accepted(finalization)) => {
                 self.with_work(|work| work.abandon(action));

@@ -3197,7 +3197,7 @@ fn build_result_with_provenance(
     };
     let credential_wait_step = match &run.outcome {
         RunOutcome::Waiting { wait }
-            if wait.credential_provider().is_some()
+            if wait.is_failed_credential_wait()
                 && run.steps.iter().any(|step| {
                     step.id == wait.step() && matches!(step.state, StepState::Failed { .. })
                 }) =>

@@ -58,7 +58,8 @@ use useful_runner_protocol::{
     ContinuationOffer, ExecutionSpecInvalidReason, MAXIMUM_ORDINARY_FRAME_BYTES,
     RunControlApplication, RunControlOutcome, RunControlSkip, RunnerEnvelope, RunnerFrame,
     RunnerUnableReason, SourceDisplayRepositoryV1RunnerProjection, TreeExit, TreeExport,
-    TreeProgressCredentialSubject, TriggerDelivery, TriggerDeliveryAction,
+    TreeProgressCredentialSubject, TreeProgressWaitCredential,
+    TreeProgressWaitCredentialRequirement, TriggerDelivery, TriggerDeliveryAction,
     TriggerDeliveryApplication, TriggerDeliveryOutcome, TriggerIssueObservation, ValidationFacts,
     WorkflowTreeV1RunnerProjection, decode_cloud_frame, encode_runner_frame,
 };
@@ -1660,12 +1661,15 @@ fn cloud_credential_wait_fixture(
 }
 
 async fn wait_for_missing_credential(fixture: &mut Fixture, provider: &str, repairers: &[&str]) {
-    let expected = useful_runner_protocol::TreeProgressWaitCredential::new(
-        TreeProgressCredentialSubject::Provider(provider),
-        "missing",
-        repairers,
-        None,
-    )
+    let expected = TreeProgressWaitCredential::new(vec![
+        TreeProgressWaitCredentialRequirement::unmet(
+            TreeProgressCredentialSubject::Provider(provider),
+            "missing",
+            repairers,
+            None,
+        )
+        .unwrap(),
+    ])
     .unwrap();
     wait_for_reports(&mut fixture.manager, |reports| {
         reports.iter().any(|report| {
@@ -1702,6 +1706,65 @@ async fn a_cloud_run_whose_tree_calls_for_a_provider_it_holds_starts_with_what_c
     assert!(!environment.contains(&format!("GH_TOKEN={SERVICE_GH_TOKEN}")));
 
     assert!(issued.cloud.credential_pick_reports().is_empty());
+}
+
+#[tokio::test]
+async fn tree_progress_reports_every_credential_requirement() {
+    use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
+    use crate::control_protocol::AgentLoginProvider;
+    use crate::service::test_support::FakeGrantToken;
+    use useful_execution::IntegrationAs;
+
+    let (mut fixture, issued) = cloud_credential_wait_fixture(&[TreeFile {
+        path: "workflow.yaml",
+        bytes: br#"schemaVersion: 1
+name: build
+requires:
+  integrations: {github: {as: org}, linear: {as: member}}
+  secrets: {DEPLOY_KEY: {as: org}}
+steps:
+  build:
+    kind: cmd
+    command: {argv: ["true"]}
+"#,
+        executable: false,
+    }]);
+    issued.cloud.answer_grant_token_at(
+        AgentLoginProvider::Github,
+        IntegrationAs::Org,
+        FakeGrantToken::Fail(GrantTokenFailure::Refused(GrantTokenRefusal::Revoked)),
+    );
+    issued.cloud.answer_grant_token_at(
+        AgentLoginProvider::Linear,
+        IntegrationAs::Member,
+        FakeGrantToken::Issue(3),
+    );
+    assert_eq!(
+        prepare_offered(&mut fixture.manager, &fixture.offer).await,
+        None
+    );
+    start_offered(&mut fixture.manager, &fixture.offer).spawn();
+    wait_for_reports(&mut fixture.manager, |reports| {
+        reports.iter().any(|report| {
+            matches!(report, ExecutionReport::TreeProgress { progress, .. }
+                if progress.wait.as_ref().is_some_and(|wait| wait.kind == "credential"))
+                || report.is_terminal()
+        })
+    })
+    .await;
+    let reports = queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id);
+    let (wait, _) = reported_waits(&reports, &fixture.offer)
+        .into_iter()
+        .find(|(wait, _)| wait["kind"] == "credential")
+        .expect("credential wait reported");
+    assert_eq!(
+        wait["credential"],
+        json!({"requirements": [
+            {"provider": "github", "met": false, "reason": "missing", "repairers": ["org"]},
+            {"provider": "linear", "met": true},
+            {"secret": "DEPLOY_KEY", "met": false, "reason": "missing", "repairers": ["org"]},
+        ]}),
+    );
 }
 
 #[tokio::test]
@@ -3289,7 +3352,7 @@ async fn host_wait_is_evaluated_at_once_and_each_interval_until_it_continues() {
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
 }
 
-const CREDENTIAL_WAIT_FACTS: &str = r#"{"provider":"codex","reason":"exhausted","repairers":["member","host"],"resetsAt":"2026-07-23T00:05:00Z"}"#;
+const CREDENTIAL_WAIT_FACTS: &str = r#"{"requirements":[{"provider":"codex","met":false,"reason":"exhausted","repairers":["member","host"],"resetsAt":"2026-07-23T00:05:00Z"}]}"#;
 
 fn credential_wait_fixture(resumes: &str) -> Fixture {
     let payload = format!(r#"{{"credential":{CREDENTIAL_WAIT_FACTS}}}"#);
@@ -3368,7 +3431,7 @@ fn credential_wait_is_unreadable_until_its_facts_are_valid() {
 
     let facts: Value = serde_json::from_str(CREDENTIAL_WAIT_FACTS).unwrap();
     record["payload"]["credential"] = facts.clone();
-    record["payload"]["credential"]["repairers"] = json!(["member", "member"]);
+    record["payload"]["credential"]["requirements"][0]["repairers"] = json!(["member", "member"]);
     fs::write(&path, record.to_string()).unwrap();
     assert!(super::records::read_wait(directory.path()).is_none());
 
@@ -11818,12 +11881,15 @@ async fn a_tree_records_claude_login_use_against_the_generation_the_step_receive
         }
         start_offered(&mut fixture.manager, &fixture.offer).spawn();
         if waits {
-            let expected = useful_runner_protocol::TreeProgressWaitCredential::new(
-                TreeProgressCredentialSubject::Provider("claude_code"),
-                "exhausted",
-                &["member", "org"],
-                Some("2100-01-01T00:00:00Z"),
-            )
+            let expected = TreeProgressWaitCredential::new(vec![
+                TreeProgressWaitCredentialRequirement::unmet(
+                    TreeProgressCredentialSubject::Provider("claude_code"),
+                    "exhausted",
+                    &["member", "org"],
+                    Some("2100-01-01T00:00:00Z"),
+                )
+                .unwrap(),
+            ])
             .unwrap();
             let reported_wait = std::cell::OnceCell::new();
             wait_for_reports(&mut fixture.manager, |reports| {

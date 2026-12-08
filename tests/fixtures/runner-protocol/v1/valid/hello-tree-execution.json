@@ -9,7 +9,7 @@
   "type": "hello",
   "payloadVersion": 1,
   "payload": {
-    "credentialRoutes": 7,
+    "credentialRoutes": 8,
     "runnerVersion": "0.2.0",
     "treeExecution": 1
   }

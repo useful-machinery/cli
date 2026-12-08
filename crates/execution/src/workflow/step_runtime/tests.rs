@@ -8027,14 +8027,64 @@ async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
                 CredentialWaitContext::default(),
             ))
             .unwrap();
-            assert_eq!((facts.provider, facts.reason), (Some(provider), reason));
-            assert_eq!(facts.resets_at.as_deref(), expected_reset);
+            assert_eq!(
+                (facts[0].provider, facts[0].reason),
+                (Some(provider), Some(reason))
+            );
+            assert_eq!(facts[0].resets_at.as_deref(), expected_reset);
             assert!(not_reached_step(&result, "task"));
             assert!(!marker.exists());
             assert!(dispatcher.0.lock().unwrap().is_empty());
             assert_eq!(requests.try_recv().unwrap().step, "task");
             assert!(requests.try_recv().is_err());
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn credential_wait_lists_every_answered_requirement_of_the_unlaunched_step() {
+    use crate::workflow::admission::StepCredentialOutcome;
+    use crate::workflow::document::IntegrationProvider::{Github, Linear};
+    use crate::workflow::wait::{CredentialWaitContext, CredentialWaitReason, wait_payload};
+
+    with_watchdog(async {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = SECRET_CREDENTIAL_WORKFLOW.replace("    github: {}", "    github: {}\n    linear: {}");
+        let unmet = StepCredentialOutcome::unmet(CredentialWaitReason::Missing);
+        let mut answer = credential_answer(Github, unmet, &[]);
+        answer.outcomes.insert(Linear, StepCredentialOutcome::Met);
+        answer.secret_outcomes.insert("DEPLOY_KEY".to_owned(), unmet);
+        let (admitted, _, _) =
+            admit_credential_fixture(temporary.path(), &source, Github, [answer], false);
+        let marker = admitted.execution().root().join("marker");
+        let result = execute_with_children(admitted, ChildRuns::Disabled).await;
+        let WorkflowState::Waiting { wait } = &result.state.workflow else {
+            panic!("the run did not wait: {:?}", result.state.workflow);
+        };
+        let payload = wait_payload(
+            wait,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            CredentialWaitContext {
+                secret_sides: BTreeMap::from([("DEPLOY_KEY".to_owned(), crate::workflow::document::IntegrationAs::Any)]),
+                has_step_credential_resolver: true,
+                cloud_credential_mode: true,
+                ..CredentialWaitContext::default()
+            },
+        );
+        assert_eq!(
+            payload["credential"],
+            serde_json::json!({"requirements": [
+                {"provider": "github", "met": false, "reason": "missing", "repairers": ["member", "org"]},
+                {"provider": "linear", "met": true},
+                {"secret": "DEPLOY_KEY", "met": false, "reason": "missing", "repairers": ["member", "org"]},
+            ]}),
+        );
+        assert!(not_reached_step(&result, "task"));
+        assert!(!marker.exists());
     })
     .await;
 }
@@ -8140,15 +8190,15 @@ async fn an_unmet_requirement_without_a_member_lists_the_remaining_repairers() {
                 None,
                 None,
                 CredentialWaitContext {
-                    requirement: Some(requirement.clone()),
-                    secret_side: None,
+                    requirements: vec![requirement.clone()],
+                    secret_sides: BTreeMap::new(),
                     has_step_credential_resolver: true,
                     cloud_credential_mode,
                     no_member: false,
                 },
             ))
             .unwrap();
-            assert_eq!(facts.repairers, repairers);
+            assert_eq!(facts[0].repairers, repairers);
         }
         assert!(not_reached_step(&result, "task"));
     })
@@ -8222,9 +8272,7 @@ async fn an_unmet_secret_holds_the_step_and_releases_the_runner() {
                     None,
                     None,
                     CredentialWaitContext {
-                        secret_side: wait
-                            .credential_secret()
-                            .and_then(|key| required_secrets.get(key).copied()),
+                        secret_sides: required_secrets.clone(),
                         has_step_credential_resolver: true,
                         cloud_credential_mode,
                         ..CredentialWaitContext::default()
@@ -8241,9 +8289,12 @@ async fn an_unmet_secret_holds_the_step_and_releases_the_runner() {
                 .unwrap();
                 assert_eq!(
                     record.payload["credential"],
-                    serde_json::json!({"secret": "DEPLOY_KEY", "reason": "missing", "repairers": repairers}),
+                    serde_json::json!({"requirements": [
+                        {"provider": "github", "met": true},
+                        {"secret": "DEPLOY_KEY", "met": false, "reason": "missing", "repairers": repairers},
+                    ]}),
                 );
-                assert!(!record.payload.contains_key("_credentialRequirement"));
+                assert!(!record.payload.contains_key("_credentialRequirements"));
                 assert!(record.credential_releases_runner());
             }
             assert!(not_reached_step(&result, "task"));

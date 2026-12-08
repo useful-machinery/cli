@@ -280,6 +280,7 @@ pub enum LocalRunDirectoryError {
     ControlEventInvalid,
     RunEventInvalid,
     MirrorWriteInvalid,
+    SuccessorChildImport(Box<PortableRecordError>),
     /// No run under the `useful` home has the id: `run_not_found`.
     RunNotFound,
     /// A parent's commit refused because one of its child runs failed to commit its own
@@ -411,6 +412,9 @@ impl fmt::Display for LocalRunDirectoryError {
                 operation,
                 source,
             } => write!(formatter, "{operation} {}: {source}", safe_path(path)),
+            Self::SuccessorChildImport(source) => {
+                write!(formatter, "import successor child runs: {source}")
+            }
             Self::ChildCommitFailed(ChildCommitFailure {
                 text: Some(text), ..
             }) => formatter.write_str(text),
@@ -440,6 +444,7 @@ impl std::error::Error for LocalRunDirectoryError {
             Self::File { source, .. } => Some(source),
             Self::StateFile { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
+            Self::SuccessorChildImport(source) => Some(source),
             Self::Artifact { source, .. } => Some(source),
             _ => None,
         }
@@ -1932,9 +1937,8 @@ pub enum SuccessorCarry {
     Wait,
 }
 
-/// One piece of a waiting run's carried state that does not resolve against another
-/// workflow: `code` is `position_unresolved`, `wait_target_unresolved`, `outcome_unrouted`
-/// or `items_unresolved`, and `message` names the step and the outcome or element.
+/// One piece of a waiting run's state that does not resolve for a successor. The message
+/// names the position, wait target, outcome, element, workspace or child layout in conflict.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CarryMiss {
     pub code: &'static str,
@@ -2599,6 +2603,40 @@ impl PendingLocalContinuation {
         Ok(misses)
     }
 
+    /// A successor copies plain child runs into the same directories that a fan-out stage
+    /// uses for its elements. Check the directories directly to include children that no
+    /// completed visit recorded.
+    pub fn successor_child_layout_misses(
+        &self,
+        workflow: &ResolvedWorkflow,
+    ) -> Result<Vec<CarryMiss>, LocalRunDirectoryError> {
+        let Some(children) = open_optional_directory(&self.root, CHILDREN_DIRECTORY)? else {
+            return Ok(Vec::new());
+        };
+        let mut misses = Vec::new();
+        for (id, step) in &workflow.definition.steps {
+            if !matches!(step, super::validated::ValidatedStep::Workflow(step) if step.for_each.is_some())
+            {
+                continue;
+            }
+            let Some(directory) = open_optional_directory(&children, id)? else {
+                continue;
+            };
+            if step_child_entries(&directory, |_| Ok(()))?
+                .into_iter()
+                .any(|(_, _, entry)| matches!(entry, StepChildEntry::Child(())))
+            {
+                misses.push(CarryMiss {
+                    code: "child_layout_conflict",
+                    message: format!(
+                        "Step `{id}` would place fan-out items in directories occupied by copied child runs. Give the fan-out stage a distinct id."
+                    ),
+                });
+            }
+        }
+        Ok(misses)
+    }
+
     /// The edge the prior attempt took when it ended `continued`; `None` for any
     /// other prior attempt.
     pub fn continued_edge(&self) -> Option<&super::publication::ContinuationEdgeV1> {
@@ -2857,8 +2895,7 @@ impl PendingLocalContinuation {
             }
             return RetainedWorkspace::Unavailable;
         };
-        let tree = self.tree_copy().map(|(path, _)| path);
-        if super::continuation::stage_needs_incoming(&workflow.definition, step, tree.as_deref()) {
+        if self.stage_needs_incoming_workspace(workflow, step) {
             match self.checkout_at(Some(range.boundary), self.prior_execution_root()) {
                 Ok(Some(path)) if path != self.prior_execution_root() => (),
                 Ok(Some(_)) if original => (),
@@ -2872,6 +2909,11 @@ impl PendingLocalContinuation {
                 needs_starting_source: false,
             }
         }
+    }
+
+    fn stage_needs_incoming_workspace(&self, workflow: &ResolvedWorkflow, step: &str) -> bool {
+        let tree = self.tree_copy().map(|(path, _)| path);
+        super::continuation::stage_needs_incoming(&workflow.definition, step, tree.as_deref())
     }
 
     /// A changed definition can remove an earlier writer from the selected workspace.
@@ -4892,6 +4934,7 @@ impl LocalAttemptOwner {
                 stage_successor_import(
                     predecessor,
                     &predecessor_id,
+                    &record.id,
                     carry == SuccessorCarry::Wait,
                     &staging,
                 )
@@ -5809,6 +5852,7 @@ fn create_with_observer(
             }
             Ok(StagedRunContent {
                 state,
+                children: false,
                 controls: false,
                 events: false,
                 wait: false,
@@ -5857,9 +5901,10 @@ struct RunStaging<'a> {
 }
 
 /// What one kind of run stages beyond the shared layout: its `state.json`, whether it holds
-/// `controls/`, `events/` and a root `wait.json`, and what its creator keeps of the staging.
+/// `children/`, `controls/`, `events/` and a root `wait.json`, and what its creator keeps.
 struct StagedRunContent<Kept> {
     state: LocalRunStateV2,
+    children: bool,
     controls: bool,
     events: bool,
     wait: bool,
@@ -5997,12 +6042,14 @@ fn publish_run_directory<Kept>(
 
 /// Stages a successor's import of the waiting run `predecessor` holds: its `attempts/` copied
 /// entire, its root `workflow/` copied under the first attempt that ran under it, its
-/// `controls/` and `events/` copied when present, its root `wait.json` copied when `wait` carries it,
-/// and the state of its attempts re-located and marked imported from `predecessor_id` under a
-/// fresh state identity.
+/// `controls/` and `events/` copied when present, its root `wait.json` copied when `wait` carries
+/// it, and its durable child records copied with the stage children relinked to `successor_id`.
+/// The state of its attempts is re-located and marked imported from `predecessor_id` under a fresh
+/// state identity.
 fn stage_successor_import(
     predecessor: &PendingLocalContinuation,
     predecessor_id: &str,
+    successor_id: &str,
     wait: bool,
     staging: &RunStaging<'_>,
 ) -> Result<StagedRunContent<()>, LocalRunDirectoryError> {
@@ -6029,6 +6076,13 @@ fn stage_successor_import(
     if wait {
         copy_entry(&predecessor.root, WAIT_RECORD_FILE, staging.root)?;
     }
+    let children = portable_record::stage_successor_children(
+        &predecessor.root,
+        staging.root,
+        predecessor_id,
+        successor_id,
+    )
+    .map_err(|source| LocalRunDirectoryError::SuccessorChildImport(Box::new(source)))?;
     Ok(StagedRunContent {
         state: LocalRunStateV2 {
             schema_version: 2,
@@ -6043,6 +6097,7 @@ fn stage_successor_import(
             attempts,
             diagnostics: predecessor.state.diagnostics.clone(),
         },
+        children,
         controls,
         events,
         wait,
@@ -6115,7 +6170,7 @@ fn copy_entry(from: &OwnedFd, name: &str, to: &OwnedFd) -> Result<(), LocalRunDi
             sync_directory(&copy)
         }
         FileType::RegularFile => {
-            let mut source = openat(
+            let source = openat(
                 from,
                 name,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -6123,17 +6178,25 @@ fn copy_entry(from: &OwnedFd, name: &str, to: &OwnedFd) -> Result<(), LocalRunDi
             )
             .map(File::from)
             .map_err(|source| file_error(from, name, "open", source))?;
-            let mut copy = create_file(to, name, Mode::RUSR | Mode::WUSR)?;
-            io::copy(&mut source, &mut copy)
-                .and_then(|_| copy.sync_all())
-                .map_err(|source| file_error(to, name, "copy", source))?;
-            fchmod(&copy, mode)
-                .map_err(|source| file_error(to, name, "set permissions", source))?;
-            copy.sync_all()
-                .map_err(|source| file_error(to, name, "sync", source))
+            copy_run_file(source, to, name, mode)
         }
         _ => Err(LocalRunDirectoryError::StateInvalid),
     }
+}
+
+fn copy_run_file(
+    mut source: File,
+    to: &OwnedFd,
+    name: &str,
+    mode: Mode,
+) -> Result<(), LocalRunDirectoryError> {
+    let mut copy = create_file(to, name, Mode::RUSR | Mode::WUSR)?;
+    io::copy(&mut source, &mut copy)
+        .and_then(|_| copy.sync_all())
+        .map_err(|source| file_error(to, name, "copy", source))?;
+    fchmod(&copy, mode).map_err(|source| file_error(to, name, "set permissions", source))?;
+    copy.sync_all()
+        .map_err(|source| file_error(to, name, "sync", source))
 }
 
 /// Creates the child run directory `children/<step>/<NNNNNN>/`, or for fan-out element
@@ -8502,6 +8565,9 @@ fn verify_initial_staging<Kept>(
     let mut expected_entries = run_root_entries();
     if expected_record.is_some() {
         expected_entries.insert(RUN_RECORD_FILE.as_bytes().to_vec());
+    }
+    if content.children {
+        expected_entries.insert(CHILDREN_DIRECTORY.as_bytes().to_vec());
     }
     if content.controls {
         expected_entries.insert(CONTROLS_DIRECTORY.as_bytes().to_vec());

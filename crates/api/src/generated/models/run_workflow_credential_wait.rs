@@ -17,20 +17,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunWorkflowCredentialWait {
-    /// The integration provider whose credential the run waits for, or null for a secret wait.
-    #[serde(rename = "provider", deserialize_with = "Option::deserialize")]
-    pub provider: Option<String>,
-    /// The required secret's key, or null for a provider wait.
-    #[serde(rename = "secret", deserialize_with = "Option::deserialize")]
-    pub secret: Option<String>,
-    #[serde(rename = "reason")]
-    pub reason: Reason,
-    /// The sides that could repair the credential, in the runner's order.
-    #[serde(rename = "repairers")]
-    pub repairers: Vec<models::RunWorkflowCredentialRepairer>,
-    /// When an exhausted credential resets, or null when the runner reported no reset.
-    #[serde(rename = "resetsAt", deserialize_with = "Option::deserialize")]
-    pub resets_at: Option<String>,
+    /// Credentials the step requires, ordered by provider ID and then by secret key.
+    #[serde(rename = "requirements")]
+    pub requirements: Vec<models::RunWorkflowCredentialRequirement>,
     /// The run's member actor, or null when the recorded wait has no member.
     #[serde(rename = "member", deserialize_with = "Option::deserialize")]
     pub member: Option<Box<models::RunWorkflowCredentialWaitMember>>,
@@ -41,43 +30,14 @@ pub struct RunWorkflowCredentialWait {
 
 impl RunWorkflowCredentialWait {
     pub fn new(
-        provider: Option<String>,
-        secret: Option<String>,
-        reason: Reason,
-        repairers: Vec<models::RunWorkflowCredentialRepairer>,
-        resets_at: Option<String>,
+        requirements: Vec<models::RunWorkflowCredentialRequirement>,
         member: Option<models::RunWorkflowCredentialWaitMember>,
         runner: Option<models::RunWorkflowCredentialWaitRunner>,
     ) -> RunWorkflowCredentialWait {
         RunWorkflowCredentialWait {
-            provider,
-            secret,
-            reason,
-            repairers,
-            resets_at,
+            requirements,
             member: member.map(Box::new),
             runner: runner.map(Box::new),
         }
-    }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-pub enum Reason {
-    #[serde(rename = "missing")]
-    RunWorkflowCredentialWaitMissing,
-    #[serde(rename = "expired")]
-    RunWorkflowCredentialWaitExpired,
-    #[serde(rename = "refused")]
-    RunWorkflowCredentialWaitRefused,
-    #[serde(rename = "exhausted")]
-    RunWorkflowCredentialWaitExhausted,
-    #[serde(rename = "scope_missing")]
-    RunWorkflowCredentialWaitScopeMissing,
-    #[serde(rename = "unverified_authority")]
-    RunWorkflowCredentialWaitUnverifiedAuthority,
-}
-
-impl Default for Reason {
-    fn default() -> Reason {
-        Self::RunWorkflowCredentialWaitMissing
     }
 }

@@ -10,11 +10,11 @@ use tokio::sync::{mpsc, oneshot};
 use super::admission::{AdmittedWorkflow, CancellationOperation};
 use super::evidence::NodeFailureSource;
 use super::runtime::{
-    self, ActionId, CancellationRequest, ConditionOutput, CredentialWaitSubject, Occurrence,
-    OutputSet, RecoveryDecision, RecoveryDecisionKind, RecoveryRoundNumber, Reduction,
-    RequestedAction, RuntimeState, TransitionEvent, WorkflowState,
+    self, ActionId, CancellationRequest, ConditionOutput, CredentialWaitRequirement,
+    CredentialWaitStatus, CredentialWaitSubject, Occurrence, OutputSet, RecoveryDecision,
+    RecoveryDecisionKind, RecoveryRoundNumber, Reduction, RequestedAction, RuntimeState,
+    TransitionEvent, WorkflowState,
 };
-use super::wait::CredentialWaitReason;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct OccurrenceOrdinal(u64);
@@ -221,29 +221,35 @@ where
         Occurrence::CredentialWaitEntered {
             step,
             action,
-            subject,
-            reason,
-            resets_at,
-            no_member,
+            requirements,
         } => {
             digest.write_tag(12);
             write_step_action(&mut digest, step, *action);
-            match subject {
-                CredentialWaitSubject::Provider(provider) => {
-                    digest.write_tag(0);
-                    digest.write_bytes(provider.as_str().as_bytes());
+            digest.write_u64(requirements.len() as u64);
+            for requirement in requirements {
+                match &requirement.subject {
+                    CredentialWaitSubject::Provider(provider) => {
+                        digest.write_tag(0);
+                        digest.write_bytes(provider.as_str().as_bytes());
+                    }
+                    CredentialWaitSubject::Secret(key) => {
+                        digest.write_tag(1);
+                        digest.write_bytes(key.as_bytes());
+                    }
                 }
-                CredentialWaitSubject::Secret(key) => {
-                    digest.write_tag(1);
-                    digest.write_bytes(key.as_bytes());
+                match requirement.status {
+                    CredentialWaitStatus::Met => digest.write_tag(0),
+                    CredentialWaitStatus::Unmet { failure, no_member } => {
+                        digest.write_tag(1);
+                        digest.write_debug(&failure.reason);
+                        digest.write_tag(u8::from(failure.resets_at.is_some()));
+                        if let Some(resets_at) = failure.resets_at {
+                            digest.write_u64(resets_at);
+                        }
+                        digest.write_tag(u8::from(no_member));
+                    }
                 }
             }
-            digest.write_debug(reason);
-            digest.write_tag(u8::from(resets_at.is_some()));
-            if let Some(resets_at) = resets_at {
-                digest.write_u64(*resets_at);
-            }
-            digest.write_tag(u8::from(*no_member));
         }
         Occurrence::CancellationOperationRequested { deadline, .. }
         | Occurrence::OrdinaryCancellationOperationRequested { deadline, .. }
@@ -438,18 +444,12 @@ where
     pub(crate) fn credential_wait_entered(
         step: String,
         action: ActionId,
-        subject: CredentialWaitSubject,
-        reason: CredentialWaitReason,
-        resets_at: Option<u64>,
-        no_member: bool,
+        requirements: Vec<CredentialWaitRequirement>,
     ) -> Self {
         Self::new(Occurrence::CredentialWaitEntered {
             step,
             action,
-            subject,
-            reason,
-            resets_at,
-            no_member,
+            requirements,
         })
     }
 }
@@ -574,17 +574,11 @@ impl<Provisional, Cause, Output> DriverOccurrence<Provisional, Cause, Output> {
             Occurrence::CredentialWaitEntered {
                 step,
                 action,
-                subject,
-                reason,
-                resets_at,
-                no_member,
+                requirements,
             } => Occurrence::CredentialWaitEntered {
                 step,
                 action,
-                subject,
-                reason,
-                resets_at,
-                no_member,
+                requirements,
             },
             Occurrence::CancellationOperationRequested {
                 operation: _,

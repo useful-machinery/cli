@@ -7,7 +7,8 @@ use crate::workflow::admission::{
 use crate::workflow::agent::{CredentialFailure, CredentialFailureReason};
 use crate::workflow::document::{IntegrationProvider, WaitKind};
 use crate::workflow::runtime::{
-    CredentialWaitOrigin, CredentialWaitSubject, EnteredCredentialWait, EnteredWait,
+    CredentialWaitOrigin, CredentialWaitRequirement, CredentialWaitStatus, CredentialWaitSubject,
+    EnteredCredentialWait, EnteredWait,
 };
 
 #[tokio::test]
@@ -813,10 +814,14 @@ async fn a_coding_agent_reports_credential_failures_to_the_step_resolver() {
                         matches!(&outcome, RunOutcome::Waiting { wait }
                             if matches!(wait.credential.as_deref(),
                                 Some(EnteredCredentialWait {
-                                    subject: CredentialWaitSubject::Provider(picked_provider),
+                                    requirements,
                                     origin: CredentialWaitOrigin::Failed(Some(pick)),
-                                    ..
-                                }) if *picked_provider == provider && pick.identity == test_key_identity())),
+                                }) if matches!(requirements.as_slice(), [
+                                    CredentialWaitRequirement {
+                                        subject: CredentialWaitSubject::Provider(picked_provider),
+                                        status: CredentialWaitStatus::Unmet { .. },
+                                    }
+                                ] if *picked_provider == provider) && pick.identity == test_key_identity())),
                         "{kind} {class}: {outcome:?}"
                     ),
                 }
@@ -937,14 +942,18 @@ async fn a_codex_step_that_received_its_login_reports_only_acceptance_or_refusal
             } if matches!(
                 credential.as_deref(),
                 Some(EnteredCredentialWait {
+                    requirements,
+                    origin: CredentialWaitOrigin::Failed(None),
+                }) if matches!(requirements.as_slice(), [CredentialWaitRequirement {
                     subject: CredentialWaitSubject::Provider(IntegrationProvider::Codex),
-                    failure: CredentialFailure {
-                        reason: CredentialFailureReason::Refused,
+                    status: CredentialWaitStatus::Unmet {
+                        failure: CredentialFailure {
+                            reason: CredentialFailureReason::Refused,
+                            ..
+                        },
                         ..
                     },
-                    origin: CredentialWaitOrigin::Failed(None),
-                    ..
-                })
+                }])
             )
         ));
         assert_eq!(

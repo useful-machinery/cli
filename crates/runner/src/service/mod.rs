@@ -6803,7 +6803,7 @@ mod tests {
                 first_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(first_hello["payload"]["credentialRoutes"], 7);
+            assert_eq!(first_hello["payload"]["credentialRoutes"], 8);
             let first_sequence = first_hello["sequence"]
                 .as_u64()
                 .expect("first opening sequence");
@@ -6856,7 +6856,7 @@ mod tests {
                 second_hello["payload"]["runnerVersion"],
                 crate::telemetry::TEST_SERVICE_VERSION
             );
-            assert_eq!(second_hello["payload"]["credentialRoutes"], 7);
+            assert_eq!(second_hello["payload"]["credentialRoutes"], 8);
         });
 
         let (sleeper, mut sleep_requests) = controlled_sleeper();

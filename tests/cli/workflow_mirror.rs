@@ -63,7 +63,7 @@ bindings:
 mirror:
   linear:
     issue: inputs.ticket
-    onStart: {comment: "Engineering started by {{operator}}. Run {{run.id}}: `useful workflow run show {{run.id}}`"}
+    onStart: {comment: "Engineering started by {{operator}}. Run: {{run.url}}"}
     onStage: {comment: "{{stage}}: {{summary}}"}
     onWait: {comment: "Waiting for {{wait.kind}}: {{wait.summary}}"}
     onOutcome:
@@ -1440,9 +1440,9 @@ impl MirroredWaitTree {
     }
 }
 
-// SC-MIRROR-1: a mirrored run comments when it starts, naming its id and the command that shows
-// it, when its stage exits and when it waits. Withdrawal skips the state write when a person
-// already moved the issue out of the owned state, and `show` lists every write.
+// SC-MIRROR-1: a mirrored run comments when it starts, naming its directory, when its stage
+// exits and when it waits. Withdrawal skips the state write when a person already moved the
+// issue out of the owned state, and `show` lists every write.
 // SC-MIRROR-2: a run that ends `canceled` moves an issue still in the owned state to the state
 // bound for that outcome; here `cancel --control cancel` ends a waiting run.
 #[test]
@@ -1451,10 +1451,8 @@ fn a_tickets_lifecycle_is_mirrored_and_show_lists_every_write() {
     let stub = LinearStub::start();
 
     let run = tree.waiting(&stub, "AUTO-1");
-    let run_id = run_record(&run)["id"].as_str().unwrap().to_owned();
-    let start = format!(
-        "Engineering started by {MIRROR_OPERATOR}. Run {run_id}: `useful workflow run show {run_id}`"
-    );
+    let run_url = url::Url::from_file_path(&run).unwrap().to_string();
+    let start = format!("Engineering started by {MIRROR_OPERATOR}. Run: {run_url}");
     assert_eq!(
         comments(&stub),
         [

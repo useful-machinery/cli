@@ -99,9 +99,6 @@ impl StageWalk {
         let mut walk = self.clone();
         walk.visits.truncate(walk.cursor);
         walk.resume_visit = None;
-        for visit in &mut walk.visits {
-            visit.children.clear();
-        }
         walk
     }
 
@@ -152,10 +149,7 @@ impl StageWalk {
             || self.visits.iter().any(|visit| {
                 let attempt = visit.attempt_in(state);
                 !super::super::schema_common::is_identifier(&visit.step)
-                    || attempt.is_none_or(|a| {
-                        (a.imported.is_some() && !visit.children.is_empty())
-                            || !a.progress.steps.iter().any(|s| s.id == visit.step)
-                    })
+                    || attempt.is_none_or(|a| !a.progress.steps.iter().any(|s| s.id == visit.step))
                     || visit
                         .children
                         .iter()
@@ -199,6 +193,7 @@ pub struct WorkspaceOrigin {
     directory: PathBuf,
     by: String,
     rebuild: bool,
+    rebuild_binds_point: bool,
     checkpoint: bool,
 }
 
@@ -234,6 +229,52 @@ pub struct StageWorkspaceCreator {
     pub child: ChildRunDirectory,
     pub nested: Vec<ChildRunDirectory>,
     pub step: String,
+}
+
+impl StageWorkspaceCreator {
+    pub fn creating_directory(&self) -> &Path {
+        &self.nested.last().unwrap_or(&self.child).directory
+    }
+
+    fn owned_by(
+        &self,
+        parent_run: &str,
+        owner: &str,
+        pending: &PendingLocalContinuation,
+    ) -> Result<bool, LocalRunDirectoryError> {
+        let creating_directory = self.creating_directory();
+        if pending.run_directory() != creating_directory {
+            return Ok(false);
+        }
+        let mut parent_run = parent_run.to_owned();
+        for child in std::iter::once(&self.child).chain(&self.nested) {
+            let record = if child.directory == creating_directory {
+                let Some(record) = pending.record()? else {
+                    return Ok(false);
+                };
+                record
+            } else {
+                read_run_record(&open_retained_directory(&child.directory)?)?
+            };
+            if record.owner != owner
+                || !record.parent.as_ref().is_some_and(|parent| {
+                    parent.run == parent_run
+                        && parent.step == child.step
+                        && parent.item == child.item
+                })
+            {
+                return Ok(false);
+            }
+            parent_run = record.id;
+        }
+        creator_succeeded(&pending.state, &self.step)
+    }
+}
+
+fn creator_succeeded(state: &LocalRunStateV2, step: &str) -> Result<bool, LocalRunDirectoryError> {
+    let index = LocalRunStateIndex::new(state)?;
+    Ok(index.disposition(state.current_attempt_number, step)
+        == Some(InheritedDisposition::Succeeded))
 }
 
 /// Writes held by a completed stage child, in the workspace it contributed to its caller.
@@ -478,10 +519,23 @@ impl WorkspaceOrigin {
         self.rebuild
     }
 
-    fn creator_succeeded(&self, state: &LocalRunStateV2) -> Result<bool, LocalRunDirectoryError> {
-        let index = LocalRunStateIndex::new(state)?;
-        Ok(index.disposition(state.current_attempt_number, &self.by)
-            == Some(InheritedDisposition::Succeeded))
+    fn rebuild_creator(
+        &self,
+        child: ChildRunDirectory,
+        budget: &mut RetainedReadBudget,
+    ) -> Result<Option<StageWorkspaceCreator>, LocalRunDirectoryError> {
+        let Some(nested) = self.nested_children(&child, budget)? else {
+            return Ok(None);
+        };
+        let root = open_retained_directory(&self.directory)?;
+        let state = read_state(&root)?;
+        Ok(
+            creator_succeeded(&state, &self.by)?.then(|| StageWorkspaceCreator {
+                child,
+                nested,
+                step: self.by.clone(),
+            }),
+        )
     }
 
     /// Starts at the resolving run's first child and follows the recorded path to
@@ -733,22 +787,8 @@ impl InheritedWorkspace {
     }
 
     pub fn rebuild_creator(&self) -> Result<Option<StageWorkspaceCreator>, LocalRunDirectoryError> {
-        let Some(nested) = self
-            .origin
-            .nested_children(&self.stage, &mut RetainedReadBudget::default())?
-        else {
-            return Ok(None);
-        };
-        let root = open_retained_directory(&self.origin.directory)?;
-        let state = read_state(&root)?;
-        Ok(self
-            .origin
-            .creator_succeeded(&state)?
-            .then(|| StageWorkspaceCreator {
-                child: self.stage.clone(),
-                nested,
-                step: self.origin.by.clone(),
-            }))
+        self.origin
+            .rebuild_creator(self.stage.clone(), &mut RetainedReadBudget::default())
     }
 
     /// Checks the recorded child links to the locked creating run.
@@ -757,31 +797,10 @@ impl InheritedWorkspace {
         creator: &StageWorkspaceCreator,
         pending: &PendingLocalContinuation,
     ) -> Result<bool, LocalRunDirectoryError> {
-        if pending.run_directory() != self.origin.directory {
+        if creator.creating_directory() != self.origin.directory || creator.step != self.origin.by {
             return Ok(false);
         }
-        let mut parent_run = self.parent_run.clone();
-        for child in std::iter::once(&creator.child).chain(&creator.nested) {
-            let record = if child.directory == self.origin.directory {
-                let Some(record) = pending.record()? else {
-                    return Ok(false);
-                };
-                record
-            } else {
-                read_run_record(&open_retained_directory(&child.directory)?)?
-            };
-            if record.owner != self.owner
-                || !record.parent.as_ref().is_some_and(|parent| {
-                    parent.run == parent_run
-                        && parent.step == child.step
-                        && parent.item == child.item
-                })
-            {
-                return Ok(false);
-            }
-            parent_run = record.id;
-        }
-        self.origin.creator_succeeded(&pending.state)
+        creator.owned_by(&self.parent_run, &self.owner, pending)
     }
 }
 
@@ -837,10 +856,12 @@ fn child_exit(
     let (workflow, _, _) =
         load_attempt_retained_execution_with_budget(&root, &run, &state, attempt, budget)?;
     if let Some(by) = own_workspace_exit(&workflow.definition, &state)? {
+        let rebuild = workflow.definition.workspace_rebuilds.get(by);
         return Ok(Some(WorkspaceOrigin {
             directory: directory.to_owned(),
             by: by.to_owned(),
-            rebuild: workflow.definition.workspace_rebuilds.contains_key(by),
+            rebuild: rebuild.is_some(),
+            rebuild_binds_point: rebuild.is_some_and(rebuild_binds_workspace_point),
             checkpoint: workflow.definition.workspace_checkpoints.contains_key(by),
         }));
     }
@@ -851,6 +872,19 @@ fn child_exit(
 }
 
 impl StageWalk {
+    fn child_is_imported(
+        &self,
+        state: &LocalRunStateV2,
+        child: &ChildRunDirectory,
+        end: usize,
+    ) -> bool {
+        self.reached()[..end]
+            .iter()
+            .rfind(|visit| visit.owns_child(child))
+            .and_then(|visit| visit.attempt_in(state))
+            .is_some_and(|attempt| attempt.imported.is_some())
+    }
+
     fn exit_before(
         &self,
         state: &LocalRunStateV2,
@@ -1110,15 +1144,15 @@ pub(super) fn stage_history(
             let attempt = visit
                 .attempt_in(&state)
                 .ok_or(LocalRunDirectoryError::StateInvalid)?;
-            let imported = attempt.imported.is_some();
+            let children_unknown = attempt.imported.is_some() && visit.children.is_empty();
             let wrote = if !current_workspace {
                 Some(false)
-            } else if imported {
+            } else if children_unknown {
                 None
             } else {
                 Some(visit.used_execution_root(directory, &mut budget, include_readers, None)?)
             };
-            let exit = if current_workspace && !imported {
+            let exit = if current_workspace && !children_unknown {
                 visit.workspace_exit(directory, &mut budget)?
             } else {
                 None
@@ -1127,8 +1161,8 @@ pub(super) fn stage_history(
             if let Some((origin, _)) = &exit {
                 for child in visit.children(directory, None)? {
                     let child_root = open_retained_directory(&child.directory)?;
-                    let state = read_state(&child_root)?;
-                    let entry = Path::new(&current_attempt(&state)?.execution_root);
+                    let child_state = read_state(&child_root)?;
+                    let entry = Path::new(&current_attempt(&child_state)?.execution_root);
                     if child_used_execution_root(child.directory, &mut budget, true, Some(entry))? {
                         // A changed caller can dispatch fresh work with different inputs.
                         let definition = resolved_attempt_definition(&run, &state, attempt)?;
@@ -1441,19 +1475,121 @@ impl PendingLocalContinuation {
         {
             return Ok(None);
         }
-        let Some(nested) = origin.nested_children(&child, &mut RetainedReadBudget::default())?
+        origin.rebuild_creator(child, &mut RetainedReadBudget::default())
+    }
+
+    /// Whether the creator's stage visit came from a predecessor attempt.
+    pub fn stage_workspace_creator_is_imported(
+        &self,
+        creator: &StageWorkspaceCreator,
+        from: &[String],
+    ) -> bool {
+        matches!((&self.state.stage_walk, self.visit_range(from)), (Some(walk), Some(range))
+            if walk.child_is_imported(&self.state, &creator.child, range.boundary))
+    }
+
+    /// Finds an absent workspace whose creator's stage was copied into this successor.
+    pub fn imported_stage_workspace_creator(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+    ) -> Result<Option<StageWorkspaceCreator>, LocalRunDirectoryError> {
+        let (Some(walk), Some(range), [step]) =
+            (&self.state.stage_walk, self.visit_range(from), from)
         else {
             return Ok(None);
         };
-        let root = open_retained_directory(&origin.directory)?;
-        let state = read_state(&root)?;
-        Ok(origin
-            .creator_succeeded(&state)?
-            .then_some(StageWorkspaceCreator {
-                child,
-                nested,
-                step: origin.by,
-            }))
+        if !self
+            .state
+            .attempts
+            .iter()
+            .any(|attempt| attempt.imported.is_some())
+            || !self.stage_needs_incoming_workspace(workflow, step)
+        {
+            return Ok(None);
+        }
+        // A child this run continues in place inherits writers of its own. Only a fresh
+        // stage child starts from the last settled point, which is the one this rebuild binds.
+        if range.keep > range.boundary && self.imported_prior().is_none() {
+            return Ok(None);
+        }
+        let mut budget = RetainedReadBudget::default();
+        let Some((origin, child)) =
+            walk.stage_exit_before(&self.state, &self.normalized, range.boundary, &mut budget)?
+        else {
+            return Ok(None);
+        };
+        if !origin.declares_rebuild()
+            || !walk.child_is_imported(&self.state, &child, range.boundary)
+            || origin.open().is_ok()
+        {
+            return Ok(None);
+        }
+        origin.rebuild_creator(child, &mut budget)
+    }
+
+    /// An upgrade imports the recorded stages without their files. Check that the
+    /// selected stage can recover its incoming workspace from an imported creator.
+    pub fn successor_workspace_miss(
+        &self,
+        workflow: &ResolvedWorkflow,
+        from: &[String],
+        wait: Option<&WaitRecord>,
+        run: &str,
+    ) -> Result<Option<CarryMiss>, LocalRunDirectoryError> {
+        let (Some(walk), [step]) = (&self.state.stage_walk, from) else {
+            return Ok(None);
+        };
+        if !matches!(
+            workflow.definition.steps.get(step),
+            Some(super::super::validated::ValidatedStep::Workflow(_))
+        ) || !super::super::continuation::stage_needs_incoming(
+            &workflow.definition,
+            step,
+            Some(&workflow.source.source_root),
+        ) {
+            return Ok(None);
+        }
+        let entry = wait.map_or(VisitEntry::Selected, |wait| {
+            VisitEntry::for_wait(wait, step)
+        });
+        let range = walk.range(step, None, entry, false);
+        let mut budget = RetainedReadBudget::default();
+        let Some((origin, child)) =
+            walk.stage_exit_before(&self.state, &self.normalized, range.boundary, &mut budget)?
+        else {
+            return Ok(None);
+        };
+        let creating_stage = child.step.clone();
+        if origin.declares_rebuild()
+            && let Some(creator) = origin.rebuild_creator(child, &mut budget)?
+            && (!origin.rebuild_binds_point
+                || self
+                    .settled_stage_workspace_point(&creator, walk, &range)?
+                    .flatten()
+                    .is_some())
+        {
+            return Ok(None);
+        }
+        Ok(Some(CarryMiss {
+            code: "workspace_unresolved",
+            message: format!(
+                "Step `{step}` needs the workspace created by `{creating_stage}/{}`. Upgrade from the creating stage with `useful workflow run upgrade {run} --from {creating_stage}`.",
+                origin.by,
+            ),
+        }))
+    }
+
+    /// Checks every recorded child link from this run to the locked workspace creator.
+    pub fn owns_stage_workspace_creator(
+        &self,
+        creator: &StageWorkspaceCreator,
+        pending: &PendingLocalContinuation,
+    ) -> Result<bool, LocalRunDirectoryError> {
+        let Some(record) = self.record()? else {
+            return Ok(false);
+        };
+        creator.owned_by(&record.id, &record.owner, pending)
     }
 
     /// The last writer in the creator's retained run and the stages this selection keeps.
@@ -1465,11 +1601,20 @@ impl PendingLocalContinuation {
         let (Some(walk), Some(range)) = (&self.state.stage_walk, self.visit_range(from)) else {
             return Err(LocalRunDirectoryError::StateConflict);
         };
+        self.settled_stage_workspace_point(creator, walk, &range)
+    }
+
+    fn settled_stage_workspace_point(
+        &self,
+        creator: &StageWorkspaceCreator,
+        walk: &StageWalk,
+        range: &VisitRange,
+    ) -> Result<Option<Option<String>>, LocalRunDirectoryError> {
         let mut points = StageWorkspacePoints::default();
         points.record_creator(creator)?;
         let visits = walk.after_child(&creator.child, range.boundary)?;
         points.record_visits(&self.normalized, visits, false)?;
-        self.record_kept_workspace_points(walk, &range, &mut points)?;
+        self.record_kept_workspace_points(walk, range, &mut points)?;
         Ok(points.last)
     }
 
@@ -1567,9 +1712,9 @@ impl PendingLocalContinuation {
         Some(walk)
     }
 
-    /// The ordered child dispatches of the prefix, plus the completed items of a
-    /// matching repair visit whose workspace still needs replay. A new route has
-    /// no child to reuse after the boundary.
+    /// The reusable child dispatches of the prefix, plus the completed items of a
+    /// matching repair visit whose workspace still needs replay. Imported visits
+    /// replay with fresh children. A new route has no child to reuse after the boundary.
     pub async fn completed_handover_children(
         &self,
         workflow: &ResolvedWorkflow,
@@ -1580,9 +1725,13 @@ impl PendingLocalContinuation {
             return Ok(Vec::new());
         };
         let children = |visit: &StageVisit, before| {
-            if self
-                .step_starts
-                .child_work_matches_at(workflow, visit.attempt, &visit.step)
+            let imported = visit
+                .attempt_in(&self.state)
+                .is_some_and(|attempt| attempt.imported.is_some());
+            if !imported
+                && self
+                    .step_starts
+                    .child_work_matches_at(workflow, visit.attempt, &visit.step)
             {
                 visit.children(&self.normalized, before)
             } else {

@@ -817,8 +817,15 @@ async fn cloud_waits_rather_than_use_service_values_and_unset_uses_them_as_fallb
             // Cloud mode strips the service's values, so the first step waits for a
             // forwarded provider that Cloud holds no credential for.
             let wait = wait_for_wait(&mut session, &offer, "credential").await;
-            assert_eq!(wait["credential"]["reason"], "missing", "{wait}");
-            assert_ne!(wait["credential"]["provider"], "github", "{wait}");
+            let requirements = wait["credential"]["requirements"].as_array().unwrap();
+            assert!(
+                requirements
+                    .iter()
+                    .any(|requirement| requirement["met"] == false
+                        && requirement["reason"] == "missing"
+                        && requirement["provider"] != "github"),
+                "{wait}"
+            );
             assert!(!witnesses.path("before").exists());
             assert!(!cloud.requests(PROVIDERS).is_empty());
             continue;
@@ -1281,8 +1288,8 @@ async fn codex_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
     session.start_numbered(&bob_member, 301).await;
     let wait = wait_for_wait(&mut session, &bob_member, "credential").await;
     assert_eq!(
-        wait["credential"],
-        json!({"provider": "codex", "reason": "missing", "repairers": ["member"]})
+        wait["credential"]["requirements"],
+        json!([{"provider": "codex", "met": false, "reason": "missing", "repairers": ["member"]}])
     );
     session.cancel_forcibly(&bob_member, 310).await;
 
@@ -1538,7 +1545,10 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
     );
     session.start_numbered(&offer, 501).await;
     let wait = wait_for_wait(&mut session, &offer, "credential").await;
-    assert_eq!(wait["credential"]["provider"], "claude_code");
+    assert_eq!(
+        wait["credential"]["requirements"][0]["provider"],
+        "claude_code"
+    );
     session.cancel_forcibly(&offer, 510).await;
 
     fs::write(&refuse, []).unwrap();
@@ -1546,7 +1556,7 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
     cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION));
     session.start_numbered(&offer, 601).await;
     let wait = wait_for_wait(&mut session, &offer, "credential").await;
-    assert_eq!(wait["credential"]["reason"], "refused");
+    assert_eq!(wait["credential"]["requirements"][0]["reason"], "refused");
     assert_step_sign_in(&observation, actor_path, None);
     session.cancel_forcibly(&offer, 610).await;
 
@@ -1640,8 +1650,8 @@ async fn a_kept_credential_wait_continues_when_its_actor_signs_in() {
     session.start(&offer).await;
     let wait = wait_for_wait(&mut session, &offer, "credential").await;
     assert_eq!(
-        wait["credential"],
-        json!({"provider": "claude_code", "reason": "refused", "repairers": ["member", "org", "host"]})
+        wait["credential"]["requirements"],
+        json!([{"provider": "claude_code", "met": false, "reason": "refused", "repairers": ["member", "org", "host"]}])
     );
     assert_eq!(environment(&observation)["CLAUDE_CONFIG_DIR"], host_home);
 
@@ -1893,14 +1903,18 @@ async fn observe_coding_agent_token_failure(
     let accepted = session.expect(&offer, "assignment_accepted").await;
     session.authorize_start(&offer, 2).await;
     let wait = wait_for_wait(&mut session, &offer, "credential").await;
-    let mut expected_wait = json!({
-        "provider": "claude_code", "reason": "refused", "repairers": ["member", "org"],
+    let mut requirement = json!({
+        "provider": "claude_code", "met": false, "reason": "refused", "repairers": ["member", "org"],
     });
     if matches!(failure, ClaudeKeyFailure::UsageLimit) {
-        expected_wait["reason"] = "exhausted".into();
-        expected_wait["resetsAt"] = "2025-10-24T20:00:00Z".into();
+        requirement["reason"] = "exhausted".into();
+        requirement["resetsAt"] = "2025-10-24T20:00:00Z".into();
     }
-    assert_eq!(wait["credential"], expected_wait, "{wait}");
+    assert_eq!(
+        wait["credential"]["requirements"],
+        json!([requirement]),
+        "{wait}"
+    );
     let initial = only_recorded_launch(claude.launches());
 
     session
@@ -2018,8 +2032,8 @@ async fn claude_code_key_failure_wait_omits_the_member_when_the_run_has_none() {
 
     let wait = wait_for_wait(&mut session, &offer, "credential").await;
     assert_eq!(
-        wait["credential"],
-        json!({"provider": "claude_code", "reason": "refused", "repairers": ["org"]}),
+        wait["credential"]["requirements"],
+        json!([{"provider": "claude_code", "met": false, "reason": "refused", "repairers": ["org"]}]),
         "{wait}"
     );
 }
@@ -2155,8 +2169,8 @@ async fn claude_code_credential_wait_names_the_sides_that_can_repair_it() {
         }
         step.accept().await;
         assert_eq!(
-            step.wait_for_credential().await,
-            json!({"provider": "claude_code", "reason": "missing", "repairers": repairers})
+            step.wait_for_credential().await["requirements"],
+            json!([{"provider": "claude_code", "met": false, "reason": "missing", "repairers": repairers}])
         );
     }
 }
@@ -2231,8 +2245,8 @@ async fn coding_agent_credentials_unnamed_falls_back_to_host_and_cloud_waits_wit
         )
         .await;
         assert_eq!(
-            wait,
-            json!({"provider": "claude_code", "reason": "missing", "repairers": ["member", "org"]})
+            wait["requirements"],
+            json!([{"provider": "claude_code", "met": false, "reason": "missing", "repairers": ["member", "org"]}])
         );
         step.assert_requests(&cloud, "anthropic", &["any"]);
 
@@ -2477,8 +2491,8 @@ async fn coding_agent_credentials_forwarded_openai_key_waits_for_the_declared_or
         )
         .await;
         assert_eq!(
-            wait,
-            json!({"provider": "codex", "reason": "missing", "repairers": ["org"]}),
+            wait["requirements"],
+            json!([{"provider": "codex", "met": false, "reason": "missing", "repairers": ["org"]}]),
             "{mode:?}"
         );
         step.assert_requests(&cloud, "openai", &["org"]);
@@ -2899,8 +2913,8 @@ async fn cloud_waits_before_the_step_for_a_revoked_required_github() {
             .await;
     assert_eq!(wait["step"], json!(["observe"]), "{wait}");
     assert_eq!(
-        wait["credential"],
-        json!({"provider": "github", "reason": "missing", "repairers": ["member", "org"]}),
+        wait["credential"]["requirements"],
+        json!([{"provider": "github", "met": false, "reason": "missing", "repairers": ["member", "org"]}]),
         "{wait}"
     );
     assert_eq!(cloud.requests(ACCESS_TOKEN)[0]["provider"], "github");
@@ -2928,8 +2942,8 @@ async fn cloud_waits_before_the_step_for_a_missing_required_secret() {
         .await;
     assert_eq!(frame["type"], "tree_progress", "{frame}");
     assert_eq!(
-        frame["payload"]["wait"]["credential"],
-        json!({"secret": "DEPLOY_KEY", "reason": "missing", "repairers": ["org"]}),
+        frame["payload"]["wait"]["credential"]["requirements"],
+        json!([{"secret": "DEPLOY_KEY", "met": false, "reason": "missing", "repairers": ["org"]}]),
         "{frame}"
     );
     assert!(!witnesses.path("before").exists(), "{frame}");
@@ -2942,8 +2956,8 @@ async fn cloud_waits_for_the_organization_when_a_github_requirement_has_no_membe
     let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
     let wait = credential_wait_before_the_step(&records, &cloud, &offer, &[]).await;
     assert_eq!(
-        wait["credential"],
-        json!({"provider": "github", "reason": "expired", "repairers": ["org"]}),
+        wait["credential"]["requirements"],
+        json!([{"provider": "github", "met": false, "reason": "expired", "repairers": ["org"]}]),
         "{wait}"
     );
 }
@@ -2975,8 +2989,9 @@ async fn an_organization_can_connect_a_listed_provider_while_its_step_waits() {
         .unwrap()["payload"]["wait"];
     assert_eq!(wait["step"], json!(["observe"]), "{wait}");
     assert_eq!(
-        wait["credential"],
-        json!({"provider": "jira-acme", "reason": "missing", "repairers": ["org"]})
+        wait["credential"]["requirements"],
+        json!([{"provider": "jira-acme", "met": false, "reason": "missing", "repairers": ["org"]}]),
+        "{wait}"
     );
     assert!(!witnesses.path("before").exists());
 

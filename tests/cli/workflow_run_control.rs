@@ -1059,10 +1059,13 @@ impl CredentialWaitFixture {
 #[test]
 fn a_credential_wait_is_recorded_locally_and_carried_through_a_stage() {
     let facts = serde_json::json!({
-        "provider": "claude_code",
-        "reason": "exhausted",
-        "repairers": ["host"],
-        "resetsAt": "2030-01-01T00:00:00Z",
+        "requirements": [{
+            "provider": "claude_code",
+            "met": false,
+            "reason": "exhausted",
+            "repairers": ["host"],
+            "resetsAt": "2030-01-01T00:00:00Z",
+        }],
     });
     for (staged, step, then) in [
         (false, serde_json::json!(["answer"]), "answer"),
@@ -1135,7 +1138,10 @@ fn resume_retries_a_credential_wait_after_its_reported_reset() {
         ("refused", "refused"),
     ] {
         let fixture = CredentialWaitFixture::enter(false, reset);
-        assert_eq!(fixture.wait["payload"]["credential"]["reason"], reason);
+        assert_eq!(
+            fixture.wait["payload"]["credential"]["requirements"][0]["reason"],
+            reason
+        );
         let held = completed(&fixture.control("resume"));
         assert_eq!(held["outcome"], "waiting", "{held}");
         assert_eq!(held["wait"], fixture.wait, "{held}");
@@ -1145,7 +1151,7 @@ fn resume_retries_a_credential_wait_after_its_reported_reset() {
 
     let fixture = CredentialWaitFixture::enter(false, CREDENTIAL_PAST_RESET);
     assert_eq!(
-        fixture.wait["payload"]["credential"]["resetsAt"],
+        fixture.wait["payload"]["credential"]["requirements"][0]["resetsAt"],
         "2000-01-01T14:00:00Z"
     );
     let terminal = last_document(&fixture.control("resume"));
@@ -4122,6 +4128,55 @@ fn approval_prevents_upgrade(pause_after_inspection: bool) {
     assert_eq!(record["revision"], 1, "{record}");
 }
 
+#[test]
+fn an_upgrade_refuses_to_fan_out_over_a_copied_plain_child() {
+    let root = fan_out_root(FAN_OUT_TREE_ROOT);
+    let plain = root
+        .replacen(
+            "name: fanout\n",
+            "name: fanout\ninputs:\n  part: {kind: text}\n",
+            1,
+        )
+        .replacen(FAN_OUT_FOR_EACH, "", 1)
+        .replacen(FAN_OUT_PART_INPUT, "      part: {ref: inputs.part}\n", 1);
+    let published = PublishedWaitTree::publish_root(fan_out_tree(), &plain);
+    let terminal = completed(&published.create(&["--input-text", "part", "b"]));
+    assert_eq!(terminal["outcome"], "waiting", "{terminal}");
+    assert_eq!(terminal["wait"]["step"], serde_json::json!(["build"]));
+    let run = PathBuf::from(terminal["runDirectory"].as_str().unwrap());
+    let record = run_record(&run);
+    let id = record["id"].as_str().unwrap();
+    let runs = run.parent().unwrap();
+    let children = run.join("children/build");
+    let child = children.join("000001");
+    assert_eq!(run_record(&child)["outcome"], "blocked");
+    let before = records(&run);
+    let wait = fs::read(run.join("wait.json")).unwrap();
+    let child_before = records(&child);
+    let directories = run_directories(runs);
+
+    published.bundle.write_source("workflow.yaml", &root);
+    assert_eq!(published.republish(&[])["revision"]["n"], 2);
+    let refusal = upgrade_refused(
+        &run_control(Some(&published.home), "upgrade", id, &["--from", "build"]),
+        "successor",
+        &["child_layout_conflict"],
+    );
+    assert_eq!(refusal["diagnostics"][0]["run"], id, "{refusal}");
+    assert!(
+        refusal["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`build`"),
+        "{refusal}"
+    );
+    assert_eq!(run_directories(runs), directories);
+    assert_eq!(records(&run), before);
+    assert_eq!(fs::read(run.join("wait.json")).unwrap(), wait);
+    assert_eq!(ordinals_of(&children), ["000001"]);
+    assert_eq!(records(&child), child_before);
+}
+
 // An upgrade of a fan-out waiting at element 2 carries that position, and the answered successor
 // resumes at element 2 under the current revision: element 1 does not run again, element 2 and
 // element 3 run as the successor's own children, and the predecessor's children stay as they were.
@@ -4169,7 +4224,9 @@ fn an_upgraded_fan_out_resumes_at_its_element() {
     assert_eq!(record["revision"], 2, "{record}");
     assert_eq!(record["position"], element, "{record}");
     assert_eq!(fs::read(successor.join("wait.json")).unwrap(), wait);
-    assert!(!successor.join("children").exists() || elements(&successor).is_empty());
+    assert_eq!(elements(&successor), ["000001", "000002"]);
+    assert_eq!(ordinals(&successor, "000001"), ["000001"]);
+    assert_eq!(ordinals(&successor, "000002"), ["000001"]);
     assert_eq!(run_record(&predecessor)["outcome"], "superseded");
 
     let output = run_control(
@@ -4190,10 +4247,11 @@ fn an_upgraded_fan_out_resumes_at_its_element() {
     assert_eq!(record["state"], "exited", "{record}");
     assert_eq!(record["outcome"], "landed", "{record}");
     assert_eq!(record["revision"], 2, "{record}");
-    // A successor's children start empty: element 1 did not run again, element 2 ran with the
-    // answers and element 3 after it, while the predecessor keeps the children it ran.
-    assert_eq!(elements(&successor), ["000002", "000003"]);
-    assert_eq!(ordinals(&successor, "000002"), ["000001"]);
+    // Element 1 kept its copied child. Element 2 ran with the answers in a fresh child,
+    // followed by element 3, while the predecessor kept the children it ran.
+    assert_eq!(elements(&successor), ["000001", "000002", "000003"]);
+    assert_eq!(ordinals(&successor, "000001"), ["000001"]);
+    assert_eq!(ordinals(&successor, "000002"), ["000001", "000002"]);
     assert_eq!(ordinals(&successor, "000003"), ["000001"]);
     assert_eq!(elements(&predecessor), ["000001", "000002"]);
     assert_eq!(ordinals(&predecessor, "000001"), ["000001"]);
