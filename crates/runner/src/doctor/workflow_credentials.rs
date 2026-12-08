@@ -27,10 +27,11 @@ pub enum CredentialKind {
     Linear,
     ClaudeCode,
     Codex,
+    Provider(IntegrationProvider),
 }
 
 impl CredentialKind {
-    /// Every kind, in report order.
+    /// The five named kinds, in report order.
     pub const ALL: [Self; 5] = [
         Self::Github,
         Self::Gitlab,
@@ -39,65 +40,71 @@ impl CredentialKind {
         Self::Codex,
     ];
 
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Github => "github",
             Self::Gitlab => "gitlab",
             Self::Linear => "linear",
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
+            Self::Provider(provider) => provider.as_str(),
         }
     }
 
     /// The kind's name in a sentence or a heading.
-    pub const fn title(self) -> &'static str {
+    pub fn title(&self) -> &str {
         match self {
             Self::Github => "GitHub",
             Self::Gitlab => "GitLab",
             Self::Linear => "Linear",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::Provider(provider) => provider.as_str(),
         }
     }
 
-    /// Whether Cloud holds the organization's connections for this kind; a harness is
-    /// signed in on the runner host, which nothing reads.
+    /// Whether this kind's credentials can be checked without naming a runner.
     const fn held_by_cloud(self) -> bool {
         match self {
-            Self::Github | Self::Gitlab | Self::Linear => true,
+            Self::Github | Self::Gitlab | Self::Linear | Self::Provider(_) => true,
             Self::ClaudeCode | Self::Codex => false,
         }
     }
 
     /// The kind a declared integration's provider id names.
-    const fn of_integration(provider: IntegrationProvider) -> Self {
+    const fn of_integration(provider: IntegrationProvider) -> Option<Self> {
         match provider {
-            IntegrationProvider::Github => Self::Github,
-            IntegrationProvider::GitlabCom => Self::Gitlab,
-            IntegrationProvider::Linear => Self::Linear,
-            IntegrationProvider::ClaudeCode => Self::ClaudeCode,
-            IntegrationProvider::Codex => Self::Codex,
+            IntegrationProvider::Github => Some(Self::Github),
+            IntegrationProvider::GitlabCom => Some(Self::Gitlab),
+            IntegrationProvider::Linear => Some(Self::Linear),
+            IntegrationProvider::ClaudeCode => Some(Self::ClaudeCode),
+            IntegrationProvider::Codex => Some(Self::Codex),
+            IntegrationProvider::Listed(_) => Some(Self::Provider(provider)),
         }
     }
 
     /// The kind's provider id, the one that declares it: `gitlab` is `gitlab.com`, the id a runner requires a credential of.
-    pub fn provider_id(self) -> &'static str {
+    pub fn provider_id(&self) -> &str {
         self.integration().as_str()
     }
 
     /// The token service that supplies an API key to this coding agent.
     pub fn key_service(self) -> Option<&'static str> {
-        crate::agent_login::grant_token::key_service(self.integration())
+        match self {
+            Self::Provider(_) => None,
+            _ => crate::agent_login::grant_token::key_service(*self.integration()),
+        }
     }
 
     /// The provider id that declares this kind, the inverse of `of_integration`.
-    const fn integration(self) -> IntegrationProvider {
+    const fn integration(&self) -> &IntegrationProvider {
         match self {
-            Self::Github => IntegrationProvider::Github,
-            Self::Gitlab => IntegrationProvider::GitlabCom,
-            Self::Linear => IntegrationProvider::Linear,
-            Self::ClaudeCode => IntegrationProvider::ClaudeCode,
-            Self::Codex => IntegrationProvider::Codex,
+            Self::Github => &IntegrationProvider::Github,
+            Self::Gitlab => &IntegrationProvider::GitlabCom,
+            Self::Linear => &IntegrationProvider::Linear,
+            Self::ClaudeCode => &IntegrationProvider::ClaudeCode,
+            Self::Codex => &IntegrationProvider::Codex,
+            Self::Provider(provider) => provider,
         }
     }
 
@@ -135,6 +142,8 @@ pub enum ReadinessCode {
     /// The named project reports its repository provider's admission closed on the deployment,
     /// which no reconnection fixes.
     ProviderUnavailable,
+    /// Neither the deployment nor the organization serves the declared OAuth provider.
+    ProviderNotServed,
 }
 
 impl ReadinessCode {
@@ -149,6 +158,7 @@ impl ReadinessCode {
             Self::NotPermitted => "not_permitted",
             Self::RepositoryUnavailable => "repository_unavailable",
             Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderNotServed => "provider_not_served",
         }
     }
 
@@ -158,7 +168,7 @@ impl ReadinessCode {
             | Self::RunnerUnverified
             | Self::NotPermitted
             | Self::ProviderUnavailable => UNVERIFIED,
-            Self::NotConnected => MISSING,
+            Self::NotConnected | Self::ProviderNotServed => MISSING,
             Self::IntegrationInactive
             | Self::CredentialExpired
             | Self::RepositoryUnavailable
@@ -310,12 +320,15 @@ impl CredentialRequirement {
                 .all(|origin| origin.declaration == OriginDeclaration::Integration)
     }
 
-    /// What Cloud showed of the organization's connections for a kind it holds, and `None` for
-    /// a harness: `not_checked` without a read, `ready` for a connection it holds ready, and
+    /// What Cloud showed of the organization's integration for GitHub, GitLab or Linear:
+    /// `not_checked` without a read, `ready` for a connection it holds ready, and
     /// otherwise the state, which is `unverified` for a refused read or a closed provider
     /// admission.
     pub const fn cloud(&self) -> Option<&'static str> {
-        if !self.kind.held_by_cloud() {
+        if !matches!(
+            self.kind,
+            CredentialKind::Github | CredentialKind::Gitlab | CredentialKind::Linear
+        ) {
             return None;
         }
         Some(match self.code {
@@ -383,6 +396,17 @@ impl CredentialRequirement {
                     key_action(),
                 );
             }
+            CredentialKind::Provider(_) => {
+                return if self.code == ReadinessCode::ProviderNotServed {
+                    format!(
+                        "Neither the deployment nor the organization serves {title} as an OAuth provider. An organization owner can add it with useful org provider add ISSUER{org_option}; a provider already added is served once useful org provider test {title}{org_option} passes."
+                    )
+                } else {
+                    format!(
+                        "Sign in with useful account login to have this check read your {title} credentials and the organization's from Cloud."
+                    )
+                };
+            }
         };
         match self.code {
             ReadinessCode::NotChecked => format!(
@@ -408,7 +432,8 @@ impl CredentialRequirement {
             ReadinessCode::NotConnected
             | ReadinessCode::IntegrationInactive
             | ReadinessCode::ScopeMissing
-            | ReadinessCode::CredentialExpired => remedy,
+            | ReadinessCode::CredentialExpired
+            | ReadinessCode::ProviderNotServed => remedy,
         }
     }
 }
@@ -609,7 +634,12 @@ impl Named {
         let mut inferred = reading.origins;
         let mut differences = Vec::new();
         for provider in &self.integrations {
-            let kind = CredentialKind::of_integration(*provider);
+            let Some(kind) = CredentialKind::of_integration(*provider) else {
+                continue;
+            };
+            if matches!(kind, CredentialKind::Provider(_)) {
+                continue;
+            }
             if inferred.remove(&kind).is_none() {
                 differences.push(self.difference(
                     Difference::DeclaredNotInferred,
@@ -639,7 +669,7 @@ impl Named {
             difference,
             workflow: self.path.clone(),
             kind,
-            integration: kind.integration(),
+            integration: *kind.integration(),
             origins,
         }
     }
@@ -773,13 +803,25 @@ fn derive(
     }
     for named in &named {
         for provider in &named.integrations {
+            let Some(kind) = CredentialKind::of_integration(*provider) else {
+                continue;
+            };
             report.add_origin(
-                CredentialKind::of_integration(*provider),
+                kind,
                 &named.path,
                 OriginDeclaration::Integration,
                 None,
                 Some(provider.as_str()),
             );
+            if matches!(kind, CredentialKind::Provider(_)) {
+                inference.add_origin(
+                    kind,
+                    &named.path,
+                    OriginDeclaration::Integration,
+                    None,
+                    Some(provider.as_str()),
+                );
+            }
         }
     }
 
@@ -1694,6 +1736,40 @@ slack:
         );
         assert_eq!(undeclared.inferred, undeclared.reported);
         assert_eq!(derived.inferred, undeclared.reported);
+    }
+
+    #[test]
+    fn a_declared_listed_provider_is_a_requirement_in_both_readings() {
+        let workflow =
+            format!("{PLAIN}requires:\n  integrations:\n    jira: {{}}\n    linear: {{}}\n");
+        let derived = derive_files(&[("workflow.yaml", &workflow)], &["workflow.yaml"]);
+
+        let reported: Vec<_> = derived
+            .reported
+            .requirements
+            .iter()
+            .map(|requirement| requirement.kind.as_str().to_owned())
+            .collect();
+        assert_eq!(reported, ["linear", "jira"]);
+        let jira = &derived.reported.requirements[1];
+        assert_eq!(jira.origins, [integration("workflow.yaml", "jira")]);
+        assert!(derived.inferred.requirements.contains(jira));
+        assert!(derived.reported.unknown.is_empty());
+        assert!(
+            !derived
+                .inferred
+                .unknown
+                .iter()
+                .any(|entry| entry.name.as_deref() == Some("jira"))
+        );
+        assert!(
+            derived
+                .differences
+                .unwrap()
+                .iter()
+                .all(|difference| difference.kind.as_str() != "jira")
+        );
+        assert_eq!(jira.code, ReadinessCode::NotChecked);
     }
 
     #[test]

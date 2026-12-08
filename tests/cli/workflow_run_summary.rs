@@ -727,7 +727,7 @@ fn untested_claude_code_writes_one_advisory_line() {
     let advisory = std::str::from_utf8(&output.stderr).unwrap();
     assert_eq!(advisory.lines().count(), 1, "{advisory}");
     assert!(
-        advisory.contains("2.2.0") && advisory.contains("2.1.337"),
+        advisory.contains("2.2.0") && advisory.contains("2.1.339"),
         "{advisory}"
     );
 }

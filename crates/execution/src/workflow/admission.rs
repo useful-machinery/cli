@@ -1306,6 +1306,8 @@ pub struct StepCredentialRequest {
     pub workflow_path: String,
     pub step: String,
     pub requirements: Vec<StepCredentialRequirement>,
+    /// Listed providers the tree root requires and this file omits.
+    pub withheld: Vec<IntegrationProvider>,
     /// The file's required secret keys and sides.
     pub secrets: Vec<(String, IntegrationAs)>,
     /// This start continues a credential wait resolved by a retry control.
@@ -1394,6 +1396,8 @@ pub struct StepCredentialLease {
 #[derive(Default, Eq, PartialEq)]
 pub struct StepCredentialAnswer {
     pub environment: StepCredentialEnvironment,
+    /// Environment names of requested or withheld listed providers the resolver knows.
+    pub provider_names: BTreeMap<IntegrationProvider, Vec<String>>,
     pub outcomes: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
     /// Secret outcomes are Met or Unmet. A key can have no outcome.
     pub secret_outcomes: BTreeMap<String, StepCredentialOutcome>,
@@ -1811,6 +1815,7 @@ pub struct AdmittedExecutionContext {
     /// The integration names this run's file and every file on the way to it list in
     /// `environmentPassthrough`, less those of a tree-declared integration the run drops.
     forwarded_integration_names: BTreeSet<&'static str>,
+    withheld_integrations: Vec<IntegrationProvider>,
     secret_requirement: BTreeMap<String, IntegrationAs>,
     /// The required keys and their file partners, kept regardless of a node's passthrough.
     secret_environment_names: BTreeSet<String>,
@@ -2238,7 +2243,7 @@ impl AdmittedWorkflow {
             })
             .map(str::to_owned)
             .collect();
-        (!names.is_empty()).then_some(StepCredentialRequirement {
+        (side.is_some() || !names.is_empty()).then_some(StepCredentialRequirement {
             provider,
             side: side.unwrap_or(IntegrationAs::Any),
             declared: side.is_some(),
@@ -2270,12 +2275,19 @@ impl AdmittedWorkflow {
         let Some(resolver) = &self.execution.step_credentials else {
             return (unchanged(), ResolvedCredentialOutcomes::default());
         };
+        let declared = self.execution.integration_requirement();
+        let listed = declared
+            .keys()
+            .copied()
+            .filter(|provider| matches!(provider, IntegrationProvider::Listed(_)));
         let requirements: Vec<_> = IntegrationProvider::ALL
             .into_iter()
+            .chain(listed)
             .filter_map(|provider| self.step_credential_requirement(provider, passthrough))
             .collect();
         let secrets = self.execution.secret_requirement();
-        if requirements.is_empty() && secrets.is_empty() {
+        let withheld = &self.execution.withheld_integrations;
+        if requirements.is_empty() && secrets.is_empty() && withheld.is_empty() {
             return (unchanged(), ResolvedCredentialOutcomes::default());
         }
 
@@ -2283,6 +2295,7 @@ impl AdmittedWorkflow {
             workflow_path: self.workflow.source.workflow_path.clone(),
             step: step.to_owned(),
             requirements,
+            withheld: withheld.clone(),
             secrets: secrets
                 .iter()
                 .map(|(key, side)| (key.clone(), *side))
@@ -2299,9 +2312,37 @@ impl AdmittedWorkflow {
                 names.contains(name) || self.execution.secret_environment_names.contains(name)
             })
         };
-        let variables = Arc::make_mut(&mut environment.variables);
-        variables.retain(|name, _| !is_requested_name(name));
         let answer = resolver.0.resolve(request.clone()).unwrap_or_default();
+        let listed_names_for = |provider: &IntegrationProvider| {
+            answer
+                .provider_names
+                .get(provider)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|name| {
+                    is_declared_only_environment_name(name)
+                        && !IntegrationProvider::ALL
+                            .into_iter()
+                            .any(|provider| provider.step_credential_names().contains(name))
+                })
+        };
+        let listed_names: BTreeSet<_> = request
+            .requirements
+            .iter()
+            .filter(|requirement| matches!(requirement.provider, IntegrationProvider::Listed(_)))
+            .flat_map(|requirement| listed_names_for(&requirement.provider))
+            .collect();
+        let withheld_names: BTreeSet<_> = withheld.iter().flat_map(listed_names_for).collect();
+        let variables = Arc::make_mut(&mut environment.variables);
+        // A resolver can name a provider even when it supplies no credential. Its
+        // names cannot fall back to passthrough values in the launching environment.
+        variables.retain(|name, _| {
+            !is_requested_name(name)
+                && !name.to_str().is_some_and(|name| {
+                    listed_names.contains(name) || withheld_names.contains(name)
+                })
+        });
         if names.contains(CODEX_LOGIN_VARIABLE)
             && answer
                 .environment
@@ -2309,15 +2350,16 @@ impl AdmittedWorkflow {
         {
             variables.remove(OsStr::new("OPENAI_API_KEY"));
         }
-        let declared = self.execution.integration_requirement();
         variables.extend(answer.environment.into_iter().filter(|(name, _)| {
             is_requested_name(name)
-                || (declared.contains_key(&IntegrationProvider::ClaudeCode)
-                    && name.to_str().is_some_and(|name| {
-                        ClaudeCodeCloudProvider::ALL
-                            .into_iter()
-                            .any(|provider| provider.configures(name))
-                    }))
+                || name.to_str().is_some_and(|name| {
+                    !withheld_names.contains(name)
+                        && (listed_names.contains(name)
+                            || (declared.contains_key(&IntegrationProvider::ClaudeCode)
+                                && ClaudeCodeCloudProvider::ALL
+                                    .into_iter()
+                                    .any(|provider| provider.configures(name))))
+                })
         }));
         // A declared provider the resolver did not answer is unanswered; an optional
         // passthrough provider has an outcome only when the resolver gave one.
@@ -3185,13 +3227,19 @@ fn admit_workflow_for(
         &required_secret_names,
     );
     let mut dropped_integration_environment_names = BTreeSet::new();
+    let mut withheld_integrations = Vec::new();
     if let (Some(tree), Some(_)) = (&context.tree, &context.parent_integration_requirement) {
-        dropped_integration_environment_names =
-            run_integration_requirement(Some(tree), None, &workflow)
-                .into_keys()
-                .filter(|provider| !integration_requirement.contains_key(provider))
-                .flat_map(|provider| provider.step_credential_names().iter().copied())
-                .collect();
+        for provider in run_integration_requirement(Some(tree), None, &workflow)
+            .into_keys()
+            .filter(|provider| !integration_requirement.contains_key(provider))
+        {
+            if matches!(provider, IntegrationProvider::Listed(_)) {
+                withheld_integrations.push(provider);
+            } else {
+                dropped_integration_environment_names
+                    .extend(provider.step_credential_names().iter().copied());
+            }
+        }
         // A name the run still requires as a secret stays, whichever integration it dropped.
         environment = environment.without_variables_matching(|name| {
             name.to_str().is_some_and(|name| {
@@ -3273,6 +3321,7 @@ fn admit_workflow_for(
         integration_requirement,
         integration_environment_names,
         forwarded_integration_names,
+        withheld_integrations,
         secret_requirement,
         secret_environment_names: required_secret_names,
         step_credentials: context.step_credentials,

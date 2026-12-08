@@ -255,7 +255,7 @@ pub(in crate::service) fn read_wait(run_directory: &Path) -> Option<TreeWait> {
 /// admit them. Use the validated payload's spellings for the reason and repairers.
 fn reported_credential(payload: &Map<String, Value>) -> Option<TreeProgressWaitCredential> {
     let facts = wait_credential(payload)?;
-    let subject = match facts.provider {
+    let subject = match facts.provider.as_ref() {
         Some(provider) => TreeProgressCredentialSubject::Provider(provider.as_str()),
         None => TreeProgressCredentialSubject::Secret(facts.secret.as_deref()?),
     };

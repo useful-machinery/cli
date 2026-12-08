@@ -505,16 +505,10 @@ fn assert_structurally_invalid_fixtures(directory: &Path) {
             None,
         ),
         (
-            "root-integration-unknown-provider.yaml",
-            "requires.integrations.jira",
-            "enum",
-            Some(json!([
-                "github",
-                "gitlab.com",
-                "linear",
-                "claude_code",
-                "codex"
-            ])),
+            "root-integration-provider-id-form.yaml",
+            "requires.integrations.jira_cloud",
+            "pattern",
+            Some(json!("^(claude_code|codex|[a-z][a-z0-9.-]{0,62})$")),
         ),
         (
             "root-integration-as-unknown.yaml",
@@ -543,6 +537,12 @@ fn assert_structurally_invalid_fixtures(directory: &Path) {
         (
             "root-integration-bindings-without-kinds.yaml",
             "requires.integrations.claude_code.bindings",
+            "unknown_field",
+            None,
+        ),
+        (
+            "root-integration-unreviewed-bindings.yaml",
+            "requires.integrations.jira.bindings",
             "unknown_field",
             None,
         ),
@@ -1673,6 +1673,14 @@ fn a_requires_integrations_declaration_validates_and_reports_nothing_more() {
         "{source}{}",
         BLOCK.replace("github: {}", "jira: {}")
     ));
+    let declared = validate(&bundle, true);
+    assert_eq!(declared.status.code(), Some(0), "{declared:?}");
+    assert_eq!(without_digest(&declared), without_digest(&plain));
+
+    bundle.replace_workflow(&format!(
+        "{source}{}",
+        BLOCK.replace("github: {}", "jira_cloud: {}")
+    ));
     let json = validate(&bundle, true);
     assert_eq!(json.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
@@ -1683,15 +1691,9 @@ fn a_requires_integrations_declaration_validates_and_reports_nothing_more() {
         diagnostics[0]["location"],
         serde_json::json!({
             "kind": "workflow",
-            "field": "requires.integrations.jira",
-            "rule": "enum",
-            "expected": [
-                "github",
-                "gitlab.com",
-                "linear",
-                "claude_code",
-                "codex"
-            ],
+            "field": "requires.integrations.jira_cloud",
+            "rule": "pattern",
+            "expected": "^(claude_code|codex|[a-z][a-z0-9.-]{0,62})$",
         })
     );
 
@@ -1701,26 +1703,9 @@ fn a_requires_integrations_declaration_validates_and_reports_nothing_more() {
     let (_, remedy) = human_text
         .split_once("No workflow steps were executed.\n\n")
         .unwrap_or_else(|| panic!("{human_text:?}"));
-    assert!(remedy.contains("requires.integrations.jira"), "{remedy}");
-}
-
-#[test]
-fn a_retired_integration_is_refused_in_a_root_workflow() {
-    let bundle = WorkflowBundle::valid();
-    let source = fs::read_to_string(bundle.workflow_path()).expect("workflow should be readable");
-    bundle.replace_workflow(&format!(
-        "{source}requires:\n  integrations:\n    buildkite: {{}}\n"
-    ));
-
-    let output = validate(&bundle, true);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let diagnostics = report["diagnostics"].as_array().unwrap();
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0]["code"], "invalid_workflow_structure");
-    assert_eq!(
-        diagnostics[0]["location"]["field"],
-        "requires.integrations.buildkite"
+    assert!(
+        remedy.contains("requires.integrations.jira_cloud"),
+        "{remedy}"
     );
 }
 

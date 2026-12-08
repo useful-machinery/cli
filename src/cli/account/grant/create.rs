@@ -268,6 +268,13 @@ enum Ordered {
 }
 
 impl Ordered {
+    fn name(&self) -> &str {
+        match self {
+            Self::BuiltIn(provider) => provider.grant().as_str(),
+            Self::Served(provider) => &provider.name,
+        }
+    }
+
     /// The consent of an OAuth provider; a coding agent has none.
     fn consent(&self) -> Option<ConsentProvider<'_>> {
         match self {
@@ -310,11 +317,12 @@ enum Wanted<'a> {
     /// Every provider of the [`order`], the deployment's other OAuth providers among
     /// them.
     Every,
-    /// Only these of the five, as workflows call for them, and those of them every workflow
-    /// that calls for it declares under `requires.integrations`.
+    /// The built-in providers workflows call for, the ones they all declare where needed, and
+    /// the other OAuth provider IDs they declare under `requires.integrations`.
     Only {
         providers: &'a [ProviderArg],
         declared: &'a [ProviderArg],
+        oauth: &'a [&'a str],
     },
 }
 
@@ -329,7 +337,9 @@ impl Wanted<'_> {
             (Self::Only { providers, .. }, Ordered::BuiltIn(provider)) => {
                 providers.contains(provider)
             }
-            (Self::Only { .. }, Ordered::Served(_)) => false,
+            (Self::Only { oauth, .. }, Ordered::Served(provider)) => {
+                oauth.contains(&provider.name.as_str())
+            }
         }
     }
 
@@ -394,13 +404,14 @@ impl ProviderArg {
 
     /// The provider whose grant a kind a workflow calls for names; `gitlab` is
     /// GitLab.com.
-    const fn of_kind(kind: CredentialKind) -> Self {
+    const fn of_kind(kind: CredentialKind) -> Option<Self> {
         match kind {
-            CredentialKind::Github => Self::Github,
-            CredentialKind::Gitlab => Self::GitlabCom,
-            CredentialKind::Linear => Self::Linear,
-            CredentialKind::ClaudeCode => Self::ClaudeCode,
-            CredentialKind::Codex => Self::Codex,
+            CredentialKind::Github => Some(Self::Github),
+            CredentialKind::Gitlab => Some(Self::GitlabCom),
+            CredentialKind::Linear => Some(Self::Linear),
+            CredentialKind::ClaudeCode => Some(Self::ClaudeCode),
+            CredentialKind::Codex => Some(Self::Codex),
+            CredentialKind::Provider(_) => None,
         }
     }
 }
@@ -444,7 +455,7 @@ struct Selection {
 /// A provider every grant of which the member holds needs reconnecting, and those grants' IDs,
 /// which the summary names with `useful account credential reconnect`.
 struct Reconnect {
-    provider: ProviderArg,
+    provider: String,
     grants: Vec<String>,
 }
 
@@ -464,9 +475,9 @@ impl Selection {
         if let Some(reconnect) = self
             .reconnects
             .iter()
-            .find(|reconnect| Some(reconnect.provider) == built_in)
+            .find(|reconnect| reconnect.provider == provider.name())
         {
-            return Some(Step::Kept(reconnect.provider, &reconnect.grants));
+            return Some(Step::Kept(&reconnect.provider, &reconnect.grants));
         }
         if let Some(consent) = provider.consent() {
             return self
@@ -492,16 +503,17 @@ impl Selection {
     }
 
     /// What the plan says the run does about `provider`.
-    fn planned(&self, provider: ProviderArg) -> workflow::State {
-        if self.served.contains(&provider) {
+    fn planned(&self, provider: &str) -> workflow::State {
+        let Some(entry) = self.order.iter().find(|entry| entry.name() == provider) else {
+            return workflow::State::Unserved;
+        };
+        if entry
+            .built_in()
+            .is_some_and(|provider| self.served.contains(&provider))
+        {
             return workflow::State::Served;
         }
-        let step = self
-            .order
-            .iter()
-            .find(|entry| entry.built_in() == Some(provider))
-            .and_then(|entry| self.step(entry));
-        match step {
+        match self.step(entry) {
             None => workflow::State::Held,
             Some(Step::Kept(..)) => workflow::State::Reconnect,
             Some(Step::RunnerRequired(_)) => workflow::State::RunnerRequired,
@@ -519,7 +531,7 @@ enum Step<'a> {
     /// The coding agent signs in on this runner.
     RunnerSignIn(&'a str, RunnerSignInProvider),
     /// A provider whose grants, these, need reconnecting, passed over.
-    Kept(ProviderArg, &'a [String]),
+    Kept(&'a str, &'a [String]),
 }
 
 impl<'a> Step<'a> {
@@ -527,7 +539,8 @@ impl<'a> Step<'a> {
         match self {
             Self::Consent(consent) => consent.name,
             Self::RunnerSignIn(_, agent) => Provider::CodingAgent(agent).name(),
-            Self::RunnerRequired(provider) | Self::Kept(provider, _) => provider.grant().as_str(),
+            Self::RunnerRequired(provider) => provider.grant().as_str(),
+            Self::Kept(provider, _) => provider,
         }
     }
 }
@@ -1056,7 +1069,7 @@ impl Command {
             ..*flow
         };
         if let Some(derived) = derived {
-            return flow.run_workflows(deployment, derived, output::Scope::Workflows);
+            return flow.run_workflows(deployment, derived);
         }
         let scope = output::Scope::Every;
         match flow.select(deployment, Wanted::Every, false)? {
@@ -1072,18 +1085,23 @@ impl Flow<'_> {
     /// with a sign-in on that runner or an API key or declaration where the workflows
     /// declare the agent. A tree that calls for no provider is not taken to Cloud.
     /// Once the grants are read, the plan is printed and the selection runs as for `--all`,
-    /// with a summary naming the command of `scope` to run again. Returns its status.
-    pub(in crate::cli) fn run_workflows(
+    /// with a summary naming the command to run again. Returns its status.
+    fn run_workflows(
         &self,
         deployment: &Deployment,
         derived: &DerivedCredentials,
-        scope: output::Scope,
     ) -> Result<ExitCode, CommandFailure> {
         let credentials = &derived.inferred;
         let wanted: Vec<_> = credentials
             .requirements
             .iter()
-            .map(|requirement| ProviderArg::of_kind(requirement.kind))
+            .filter_map(|requirement| ProviderArg::of_kind(requirement.kind))
+            .collect();
+        let oauth: Vec<_> = credentials
+            .requirements
+            .iter()
+            .filter(|requirement| matches!(requirement.kind, CredentialKind::Provider(_)))
+            .map(|requirement| requirement.kind.provider_id())
             .collect();
         // What the workflows declare is in the reported requirements, not the inference.
         let declared: Vec<_> = derived
@@ -1091,14 +1109,15 @@ impl Flow<'_> {
             .requirements
             .iter()
             .filter(|requirement| requirement.declared())
-            .map(|requirement| ProviderArg::of_kind(requirement.kind))
+            .filter_map(|requirement| ProviderArg::of_kind(requirement.kind))
             .collect();
-        let selection = if wanted.is_empty() {
+        let selection = if wanted.is_empty() && oauth.is_empty() {
             Selection::NONE
         } else {
             let wanted = Wanted::Only {
                 providers: &wanted,
                 declared: &declared,
+                oauth: &oauth,
             };
             match self.select(deployment, wanted, true)? {
                 Ok(selection) => selection,
@@ -1109,9 +1128,9 @@ impl Flow<'_> {
             .requirements
             .iter()
             .map(|requirement| {
-                let provider = ProviderArg::of_kind(requirement.kind);
+                let provider = requirement.kind.provider_id();
                 workflow::Planned {
-                    provider: provider.grant().as_str(),
+                    provider,
                     state: selection.planned(provider),
                     requirement,
                 }
@@ -1123,12 +1142,19 @@ impl Flow<'_> {
             &planned,
             self.json,
         )?;
-        self.run_selection(deployment, selection, scope)
+        let has_unserved = planned
+            .iter()
+            .any(|entry| entry.state == workflow::State::Unserved);
+        self.run_selection(
+            deployment,
+            selection,
+            output::Scope::Workflows { has_unserved },
+        )
     }
 
     /// Selects missing credentials for the requested providers. Coding-agent logins are
-    /// checked on the selected runner. An organization lookup selects a GitHub row or checks
-    /// API keys and host declarations where the workflow admits them.
+    /// checked on the selected runner. An organization lookup selects a scoped OAuth row or
+    /// checks API keys and host declarations where the workflow admits them.
     fn select(
         &self,
         deployment: &Deployment,
@@ -1149,6 +1175,10 @@ impl Flow<'_> {
                 .map_err(CommandFailure::from)
         };
         let workflow_github = wanted.replaces_github();
+        let declared_oauth = match wanted {
+            Wanted::Every => &[],
+            Wanted::Only { oauth, .. } => oauth,
+        };
         let read = self.with_api(deployment, |api| {
             let grants = super::every_grant(api)?;
             let sign_ins = match self.runner {
@@ -1158,11 +1188,13 @@ impl Flow<'_> {
                     .collect(),
                 _ => Vec::new(),
             };
-            let served = if matches!(wanted, Wanted::Every) || workflow_github {
-                api.served_providers()?.unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let served =
+                if matches!(wanted, Wanted::Every) || workflow_github || !declared_oauth.is_empty()
+                {
+                    api.served_providers()?.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
             Ok((grants, sign_ins, served))
         })?;
         let (grants, sign_ins, served) = match read {
@@ -1178,7 +1210,7 @@ impl Flow<'_> {
                     held_sign_ins.push(agent);
                     if sign_in.state == MemberGrantState::CredentialStateNeedsAttention {
                         reconnects.push(Reconnect {
-                            provider,
+                            provider: provider.grant().as_str().to_owned(),
                             grants: vec![sign_in.id.clone()],
                         });
                     }
@@ -1195,23 +1227,39 @@ impl Flow<'_> {
         };
         let served = served.as_slice();
         let may_replace_github = workflow_github && serves_organization_github(served);
-        let organization = if !keyed.is_empty() || may_replace_github {
-            match self.resolve_organization(deployment)? {
-                Ok(Ok(organization)) => Some(organization),
-                Ok(Err(_)) | Err(MemberGrantFailure::OrganizationNotFound) => None,
-                Err(failure) => return refused(failure),
-            }
-        } else {
-            None
-        };
+        let may_select_organization_oauth = served.iter().any(|provider| {
+            provider.kind == MemberGrantKind::ProviderCredentialKindOAuth
+                && provider.organization_id.is_some()
+                && declared_oauth.contains(&provider.name.as_str())
+                && served_oauth(served, &provider.name, None).is_none()
+        });
+        let organization =
+            if !keyed.is_empty() || may_replace_github || may_select_organization_oauth {
+                match self.resolve_organization(deployment)? {
+                    Ok(Ok(organization)) => Some(organization),
+                    Ok(Err(_)) | Err(MemberGrantFailure::OrganizationNotFound) => None,
+                    Err(failure) => return refused(failure),
+                }
+            } else {
+                None
+            };
+        let organization_id = organization
+            .as_ref()
+            .map(|organization| organization.id.as_str());
         let mut ordered: Vec<_> = order(served)
             .into_iter()
             .filter(|provider| wanted.wants(provider))
+            .filter(|provider| match (wanted, provider) {
+                (Wanted::Only { .. }, Ordered::Served(row)) if row.organization_id.is_some() => {
+                    row.organization_id.as_deref() == organization_id
+                        && served_oauth(served, &row.name, None).is_none()
+                }
+                _ => true,
+            })
             .collect();
         if may_replace_github
-            && let Some(organization) = &organization
-            && let Some(row) =
-                served_oauth(served, ConsentProvider::GITHUB.name, Some(&organization.id))
+            && organization_id.is_some()
+            && let Some(row) = served_oauth(served, ConsentProvider::GITHUB.name, organization_id)
             && let Some(entry) = ordered
                 .iter_mut()
                 .find(|entry| matches!(entry, Ordered::BuiltIn(ProviderArg::Github)))
@@ -1253,7 +1301,6 @@ impl Flow<'_> {
             .collect();
         if reconnect {
             reconnects.extend(ordered.iter().filter_map(|entry| {
-                let provider = entry.built_in()?;
                 let consent = entry.consent()?;
                 let held = held_by_name(consent.name, consent.organization_id);
                 (!held.is_empty()
@@ -1261,7 +1308,7 @@ impl Flow<'_> {
                         .iter()
                         .all(|grant| replacement::needs_reconnecting(grant)))
                 .then(|| Reconnect {
-                    provider,
+                    provider: consent.name.to_owned(),
                     grants: held.into_iter().map(|grant| grant.id.clone()).collect(),
                 })
             }));

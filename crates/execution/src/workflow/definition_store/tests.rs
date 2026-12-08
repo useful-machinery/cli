@@ -1314,7 +1314,7 @@ fn binding_options_are_judged_against_the_root_as_file_members_are() {
         let error = resolve_file(tree, value, options).expect_err("the options should refuse");
         (
             error.code(),
-            error.integration(),
+            error.integration().map(str::to_owned),
             error.key().map(str::to_owned),
         )
     };
@@ -1328,13 +1328,17 @@ fn binding_options_are_judged_against_the_root_as_file_members_are() {
     );
     assert_eq!(
         refusal(&nested, complete(), &[binding("linear.tem", "v")]),
-        ("binding_undeclared", Some("linear"), Some("tem".to_owned()))
+        (
+            "binding_undeclared",
+            Some("linear".to_owned()),
+            Some("tem".to_owned())
+        )
     );
     assert_eq!(
         refusal(&nested, complete(), &[binding("linear.team", "")]),
         (
             "binding_value_invalid",
-            Some("linear"),
+            Some("linear".to_owned()),
             Some("team".to_owned())
         )
     );
@@ -1388,7 +1392,11 @@ fn binding_options_are_judged_against_the_root_as_file_members_are() {
     undeclared_member["linear"]["tem"] = json!("x");
     assert_eq!(
         refusal(&nested, undeclared_member, &[binding("linear.team", "ENG")]),
-        ("binding_undeclared", Some("linear"), Some("tem".to_owned()))
+        (
+            "binding_undeclared",
+            Some("linear".to_owned()),
+            Some("tem".to_owned())
+        )
     );
     let mut invalid_member = engineering_file();
     invalid_member["linearTeam"] = json!("");

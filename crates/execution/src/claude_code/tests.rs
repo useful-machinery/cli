@@ -136,7 +136,7 @@ fn fixture_version_matches_the_qualification_version() {
         installation.version().as_str(),
         CLAUDE_CODE_STREAM_JSON_V1_QUALIFICATION_VERSION
     );
-    assert_eq!(installation.version().numeric(), (2, 1, 337));
+    assert_eq!(installation.version().numeric(), (2, 1, 339));
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn validate_with(
 #[test]
 fn stable_releases_newer_than_the_qualification_release_are_admitted_untested() {
     let both_probes = [vec!["--version".to_owned()], vec!["--help".to_owned()]];
-    for version in ["2.1.338", "2.2.0", "3.0.0"] {
+    for version in ["2.1.340", "2.2.0", "3.0.0"] {
         let (result, invocations) = validate_with(version, COMPLETE_HELP);
         let installation = result.unwrap();
 
@@ -253,10 +253,10 @@ fn stable_releases_newer_than_the_qualification_release_are_admitted_untested() 
         let advisory = installation.untested_advisory().unwrap();
         assert_eq!(advisory.harness(), "Claude Code");
         assert_eq!(advisory.version(), version);
-        assert_eq!(advisory.qualification_version(), "2.1.337");
+        assert_eq!(advisory.qualification_version(), "2.1.339");
     }
 
-    let (result, _) = validate_with("2.1.337", COMPLETE_HELP);
+    let (result, _) = validate_with("2.1.339", COMPLETE_HELP);
     let installation = result.unwrap();
     assert_eq!(
         installation.qualification(),

@@ -865,7 +865,7 @@ fn internal_claude_admission_retains_native_effort_and_profile_limits() {
         agent.installation().profile(),
         AgentCompatibilityProfile::ClaudeCodeStreamJsonV1
     );
-    assert_eq!(agent.installation().version().as_str(), "2.1.337");
+    assert_eq!(agent.installation().version().as_str(), "2.1.339");
     assert_eq!(agent.configuration().model, "claude-opus-4-1");
     assert_eq!(agent.configuration().effort, ClaudeCodeEffort::XHigh);
     assert_eq!(
@@ -2730,6 +2730,240 @@ fn credential_requirement(
         declared,
         names: names.iter().copied().map(str::to_owned).collect(),
     }
+}
+
+struct ListedStepCredentials {
+    provider: IntegrationProvider,
+    answer: Mutex<Option<StepCredentialAnswer>>,
+    requests: Mutex<Vec<StepCredentialRequest>>,
+}
+
+impl ListedStepCredentials {
+    fn jira(names: &[&str], writes: &[(&str, &str)], outcome: StepCredentialOutcome) -> Arc<Self> {
+        let provider = IntegrationProvider::parse("jira").unwrap();
+        Arc::new(Self {
+            provider,
+            answer: Mutex::new(Some(StepCredentialAnswer {
+                provider_names: [(provider, names.iter().copied().map(str::to_owned).collect())]
+                    .into(),
+                environment: writes
+                    .iter()
+                    .map(|&(key, value)| (key.into(), value.into()))
+                    .collect(),
+                outcomes: [(provider, outcome)].into(),
+                ..StepCredentialAnswer::default()
+            })),
+            requests: Mutex::default(),
+        })
+    }
+
+    fn take_request(&self) -> StepCredentialRequest {
+        self.requests
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("expected a step credential request")
+    }
+}
+
+impl StepCredentialResolver for ListedStepCredentials {
+    fn resolve(&self, request: StepCredentialRequest) -> std::io::Result<StepCredentialAnswer> {
+        self.requests.lock().unwrap().push(request);
+        Ok(self.answer.lock().unwrap().take().unwrap())
+    }
+}
+
+#[test]
+fn a_declared_listed_integration_receives_the_resolvers_names_without_passthrough() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {integrations: {jira: {as: org}}}\n",
+    ));
+    let resolver = ListedStepCredentials::jira(
+        &["JIRA_TOKEN", "JIRA_TOKEN_FILE"],
+        &[
+            ("JIRA_TOKEN", "issued"),
+            ("JIRA_TOKEN_FILE", "/issued/jira"),
+        ],
+        StepCredentialOutcome::Met,
+    );
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(
+            &fixture,
+            EnvironmentSnapshot::new([("JIRA_TOKEN", "launching")]),
+        )
+        .with_step_credentials(resolver.clone()),
+    )
+    .unwrap();
+
+    let (resolved, outcomes) = admitted.resolve_node_environment("check", false);
+    let request = resolver.take_request();
+    assert_eq!(
+        request.requirements,
+        [credential_requirement(
+            resolver.provider,
+            IntegrationAs::Org,
+            true,
+            &[]
+        )],
+    );
+    assert!(request.withheld.is_empty());
+    assert_eq!(
+        named_values(&resolved.environment),
+        [
+            ("JIRA_TOKEN", "issued"),
+            ("JIRA_TOKEN_FILE", "/issued/jira")
+        ],
+    );
+    assert_eq!(
+        outcomes.providers[&resolver.provider],
+        StepCredentialOutcome::Met
+    );
+}
+
+#[test]
+fn a_listed_integration_uses_only_resolved_values_for_passthrough_names() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {integrations: {jira: {as: org}}}\nenvironmentPassthrough: [JIRA_TOKEN]\n",
+    ));
+    let missing = StepCredentialOutcome::unmet(CredentialWaitReason::Missing);
+    for (writes, outcome) in [
+        (
+            &[
+                ("JIRA_TOKEN", "issued"),
+                ("JIRA_TOKEN_FILE", "/issued/jira"),
+            ][..],
+            StepCredentialOutcome::Met,
+        ),
+        (&[][..], missing),
+    ] {
+        let resolver =
+            ListedStepCredentials::jira(&["JIRA_TOKEN", "JIRA_TOKEN_FILE"], writes, outcome);
+        let admitted = admit_local_workflow(
+            fixture.resolve(),
+            ResolvedInputs::default(),
+            integration_context(
+                &fixture,
+                EnvironmentSnapshot::new([("JIRA_TOKEN", "launching")]),
+            )
+            .with_step_credentials(resolver.clone()),
+        )
+        .unwrap();
+
+        let (resolved, outcomes) = admitted.resolve_node_environment("check", false);
+        assert_eq!(named_values(&resolved.environment), writes);
+        assert_eq!(outcomes.providers[&resolver.provider], outcome);
+    }
+}
+
+#[test]
+fn a_stage_cannot_forward_names_of_a_listed_integration_it_drops() {
+    let fixture = WorkflowFixture::new(
+        "schemaVersion: 1\nenvironmentPassthrough: [JIRA_TOKEN]\nrequires:\n  integrations: {jira: {as: org}, github: {}}\nsteps:\n  stage:\n    kind: workflow\n    workflow: stage.yaml\n    on:\n      succeeded: exit.succeeded\n      failed: exit.failed\n",
+    );
+    let stage = Path::new("stage.yaml");
+    fs::write(
+        fixture.source_root.join(stage),
+        declaring_workflow(
+            "environmentPassthrough: [JIRA_TOKEN]\nrequires: {integrations: {github: {}}}\n",
+        ),
+    )
+    .unwrap();
+    let tree = validated_tree(&fixture.source_root);
+    let resolver = ListedStepCredentials::jira(
+        &["JIRA_TOKEN", "JIRA_TOKEN_FILE"],
+        &[("JIRA_TOKEN", "unexpected")],
+        StepCredentialOutcome::Met,
+    );
+    let parent = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(
+            &fixture,
+            EnvironmentSnapshot::new([("JIRA_TOKEN", "launching")]),
+        )
+        .with_tree(tree.clone())
+        .with_step_credentials(resolver.clone()),
+    )
+    .unwrap();
+    let execution = parent.execution();
+    let child = admit_local_workflow(
+        resolution::resolve(&fixture.source_root, stage).unwrap(),
+        ResolvedInputs::default(),
+        integration_context(&fixture, execution.environment().clone())
+            .with_tree(tree)
+            .with_parent_integration_requirement(
+                execution.integration_requirement().clone(),
+                execution.forwarded_integration_names().clone(),
+            )
+            .with_step_credentials(resolver.clone()),
+    )
+    .unwrap();
+
+    assert!(named_values(&child.node_environment("check")).is_empty());
+    let request = resolver.take_request();
+    assert_eq!(
+        request
+            .requirements
+            .iter()
+            .map(|requirement| requirement.provider)
+            .collect::<Vec<_>>(),
+        [IntegrationProvider::Github],
+    );
+    assert_eq!(request.withheld, [resolver.provider]);
+}
+
+#[test]
+fn a_listed_integration_cannot_resolve_base_or_named_provider_variables() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "requires: {integrations: {jira: {as: org}}}\n",
+    ));
+    let resolver = ListedStepCredentials::jira(
+        &["PATH", "GH_TOKEN"],
+        &[("PATH", "/unexpected"), ("GH_TOKEN", "unexpected")],
+        StepCredentialOutcome::Met,
+    );
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(&fixture, EnvironmentSnapshot::new([("PATH", "/bin")]))
+            .with_step_credentials(resolver),
+    )
+    .unwrap();
+
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [("PATH", "/bin")]
+    );
+}
+
+#[test]
+fn a_root_can_forward_a_variable_for_a_listed_integration_it_does_not_require() {
+    let fixture = WorkflowFixture::new(&declaring_workflow(
+        "environmentPassthrough: [JIRA_TOKEN]\n",
+    ));
+    let resolver = ListedStepCredentials::jira(
+        &["JIRA_TOKEN", "JIRA_TOKEN_FILE"],
+        &[],
+        StepCredentialOutcome::Met,
+    );
+    let admitted = admit_local_workflow(
+        fixture.resolve(),
+        ResolvedInputs::default(),
+        integration_context(
+            &fixture,
+            EnvironmentSnapshot::new([("JIRA_TOKEN", "launching")]),
+        )
+        .with_step_credentials(resolver.clone()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        named_values(&admitted.node_environment("check")),
+        [("JIRA_TOKEN", "launching")]
+    );
+    assert!(resolver.requests.lock().unwrap().is_empty());
 }
 
 #[test]

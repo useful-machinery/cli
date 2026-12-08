@@ -11,6 +11,7 @@ use super::admission::{CancellationReason, FailedStepCredential, StepCredentialO
 use super::agent::{AgentFailure, AgentFailureCause, CredentialFailure};
 use super::agent_input::AgentInputStartFailure;
 use super::artifact::CaptureFailureKind;
+use super::document::IntegrationProvider;
 use super::git_capture::GitCaptureFailure;
 use super::input::InputPreparationFailureKind;
 use super::schema_common::is_identifier;
@@ -192,7 +193,7 @@ struct DiagnosticFacts {
     resets_at: Option<u64>,
     launch_failure: Option<Cow<'static, str>>,
     os_error: Option<i32>,
-    credential_provider: Option<&'static str>,
+    credential_provider: Option<IntegrationProvider>,
     credential_cause: Option<&'static str>,
 }
 
@@ -320,7 +321,13 @@ impl FailureDetail {
             ("harnessFailure", facts.harness_failure),
             ("harnessInput", facts.harness_input),
             ("launchFailure", facts.launch_failure.as_deref()),
-            ("credentialProvider", facts.credential_provider),
+            (
+                "credentialProvider",
+                facts
+                    .credential_provider
+                    .as_ref()
+                    .map(IntegrationProvider::as_str),
+            ),
             ("credentialCause", facts.credential_cause),
         ];
         for (name, slug) in slugs {
@@ -1237,7 +1244,7 @@ fn checkpoint_failure_detail(
             outcome: StepCredentialOutcome::Unavailable,
         } => {
             detail.diagnostic_facts = Some(Box::new(DiagnosticFacts {
-                credential_provider: Some(provider.as_str()),
+                credential_provider: Some(*provider),
                 credential_cause: Some(CREDENTIAL_CAUSE_NO_MEMBER),
                 ..DiagnosticFacts::default()
             }));
@@ -1333,7 +1340,7 @@ fn start_failure_detail(source: &StepStartFailure) -> Result<FailureDetail, Evid
         StepStartFailure::CredentialUnavailable { provider } => {
             let mut detail = code(FailurePhase::Start, FailureCode::CredentialUnavailable);
             detail.diagnostic_facts = Some(Box::new(DiagnosticFacts {
-                credential_provider: Some(provider.as_str()),
+                credential_provider: Some(*provider),
                 credential_cause: Some(CREDENTIAL_CAUSE_NO_MEMBER),
                 ..DiagnosticFacts::default()
             }));

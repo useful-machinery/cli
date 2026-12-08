@@ -1089,14 +1089,19 @@ pub(in crate::cli) enum Scope {
     /// Every provider.
     Every,
     /// Those the `--workflow` files call for.
-    Workflows,
+    Workflows { has_unserved: bool },
 }
 
 impl Scope {
-    const fn all_held(self) -> &'static str {
+    const fn nothing_to_create(self) -> &'static str {
         match self {
             Self::Every => "✓ You already hold a credential of each provider.",
-            Self::Workflows => {
+            Self::Workflows { has_unserved: true } => {
+                "No sign-ins started. The plan names the providers that are not served."
+            }
+            Self::Workflows {
+                has_unserved: false,
+            } => {
                 "✓ The providers these workflows call for are covered by credentials you hold or credentials available on the runner."
             }
         }
@@ -1105,7 +1110,7 @@ impl Scope {
     const fn again(self) -> &'static str {
         match self {
             Self::Every => "useful account credential connect --all",
-            Self::Workflows => "useful account credential connect --workflow FILE",
+            Self::Workflows { .. } => "useful account credential connect --workflow FILE",
         }
     }
 }
@@ -1142,7 +1147,7 @@ pub(super) fn write_create_summary(
     }
     let mut stdout = io::stdout().lock();
     if outcome == "nothing_to_create" {
-        writeln!(stdout, "{}", scope.all_held())?;
+        writeln!(stdout, "{}", scope.nothing_to_create())?;
         writeln!(stdout, "deployment: {deployment}")?;
         return stdout.flush().map_err(Into::into);
     }
@@ -1160,7 +1165,10 @@ pub(super) fn write_create_summary(
     let failed = with("failed");
     let made = |kinds: &[&str]| outcomes.iter().all(|(_, outcome)| kinds.contains(outcome));
     let verdict = match outcome {
-        "completed" if made(&["created"]) => "✓ Signed in to each provider you lacked.",
+        "completed" if made(&["created"]) => match scope {
+            Scope::Workflows { has_unserved: true } => "✓ Signed in to the selected providers.",
+            _ => "✓ Signed in to each provider you lacked.",
+        },
         "completed" => "! Not every provider you lacked has a credential yet.",
         "interrupted" | "terminated" => "✗ Stopped before each sign-in ended.",
         _ if failed.is_empty() => "✗ No credential made: each provider was passed over.",

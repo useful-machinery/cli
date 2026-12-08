@@ -542,6 +542,7 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
         }
 
         let source = super::enum_text(&pick.source)?;
+        let side = pick.side.as_ref().map(super::enum_text).transpose()?;
         let what = match (
             source.as_str(),
             pick.principal_id.as_deref(),
@@ -549,6 +550,13 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
         ) {
             ("host", _, _) => "host".to_owned(),
             ("none", _, _) => "not provided".to_owned(),
+            ("credential", _, connected_by) if side.as_deref() == Some("org") => {
+                let label = "the organization's credential";
+                match connected_by {
+                    Some(principal) => format!("{label}, connected by {}", visible_text(principal)),
+                    None => label.to_owned(),
+                }
+            }
             ("credential", Some(principal), _) => {
                 format!("member credential of {}", visible_text(principal))
             }
@@ -571,7 +579,6 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
             }
             // A token service has a token on each side, so the line says whose answered.
             ("token", _, connected_by) => {
-                let side = pick.side.as_ref().map(super::enum_text).transpose()?;
                 let whose = match side.as_deref() {
                     Some("org") => "the organization's token",
                     Some("member") => "member token",
@@ -584,15 +591,12 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
                     None => whose.to_owned(),
                 }
             }
-            ("secret", _, _) => {
-                let side = pick.side.as_ref().map(super::enum_text).transpose()?;
-                match side.as_deref() {
-                    Some("org") => "the organization's secret",
-                    Some("member") => "member secret",
-                    _ => "secret",
-                }
-                .to_owned()
+            ("secret", _, _) => match side.as_deref() {
+                Some("org") => "the organization's secret",
+                Some("member") => "member secret",
+                _ => "secret",
             }
+            .to_owned(),
             _ => visible_text(&source),
         };
         write!(out, "{what}")?;

@@ -2115,7 +2115,7 @@ fn an_agent_key_service_can_supply_its_step_environment() {
 
     let answer = tokens
         .resolve(
-            "anthropic",
+            IntegrationProvider::ClaudeCode,
             IntegrationAs::Any,
             false,
             ("workflow.yaml", "step"),
@@ -2152,7 +2152,7 @@ fn a_token_the_runner_cannot_keep_does_not_repeat_an_earlier_refusal() {
     let resolve = || {
         tokens
             .resolve(
-                IntegrationProvider::Linear.as_str(),
+                IntegrationProvider::Linear,
                 IntegrationAs::Member,
                 false,
                 ("workflow.yaml", "step"),
@@ -2413,8 +2413,8 @@ impl Refreshing {
         self.answer_refresh(answer).await;
         with_watchdog(entered).await.unwrap().unwrap();
         let tokens = self.tokens.as_ref().unwrap().step_tokens.as_ref().unwrap();
-        let slot =
-            &tokens.providers[self.provider.cloud_id()].slots[side_index(IntegrationAs::Any)];
+        let provider = tokens.provider(self.provider.cloud_id()).unwrap();
+        let slot = &provider.slots[side_index(IntegrationAs::Any)];
         // The refresher owns the slot's lock from before the request
         // until it has processed and published the answer.
         assert!(slot.lock().unwrap().held.is_none());

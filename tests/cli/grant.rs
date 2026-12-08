@@ -5972,6 +5972,164 @@ fn create_workflow_signs_in_to_only_the_providers_its_tree_calls_for() {
     assert_eq!(start_body(&requests[1]), "linear");
 }
 
+fn workflow_with_integrations(integrations: &str) -> Tree {
+    Tree::new(
+        &[(
+            "root.yaml",
+            &GITLAB_WORKFLOW.replace("tools: [glab]", &format!("integrations: {integrations}")),
+        )],
+        true,
+    )
+}
+
+#[test]
+fn create_workflow_declared_provider_starts_consent_at_the_served_row() {
+    let tree = workflow_with_integrations("{jira: {}}");
+    let git = Git::new();
+    for organization in [None, Some(ORGANIZATION_ID)] {
+        let mut responses = vec![nothing_held()];
+        let mut expected = vec![LIST_EVERY_KIND, READ_SERVED];
+        let mut body = json!({"provider": "jira"});
+        if let Some(organization) = organization {
+            responses.extend([
+                serving_organization_providers(&[
+                    ("jira", GLOBEX_ORGANIZATION_ID),
+                    ("jira", organization),
+                ]),
+                memberships(&[(organization, "acme")]),
+                start_organization_consent("jira", organization),
+            ]);
+            expected.push(LIST_MEMBERSHIPS);
+            body["organization"] = organization.into();
+        } else {
+            responses.extend([
+                json_http_response(
+                    "200 OK",
+                    json!({"items": [
+                        {"provider": "jira", "kind": "oauth", "organizationId": ORGANIZATION_ID},
+                        {"provider": "jira", "kind": "oauth"}
+                    ]}),
+                ),
+                json_http_response("201 Created", consent_of("jira", "pending")),
+            ]);
+        }
+        expected.push(START_CONSENT);
+
+        let (server, _directory, credential) = prepared(responses);
+        let output = run_in(
+            &server,
+            &credential,
+            &Opener::new(0),
+            &[],
+            git.in_tree(&tree),
+            &["--workflow", "root.yaml", "--no-wait", "--json"],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let events = events(&output);
+        assert_eq!(providers_of(&events[0], "selected"), ["jira"]);
+        assert!(events[0].get("unserved").is_none(), "{events:?}");
+        assert_eq!(summary(&events).1, outcomes(&[("jira", "started")]));
+        let requests = server.finish();
+        assert_eq!(request_lines(&requests), expected);
+        assert_eq!(request_body(requests.last().unwrap()), body);
+    }
+}
+
+#[test]
+fn create_workflow_declared_provider_passes_over_held_reconnecting_and_unserved_rows() {
+    let tree = workflow_with_integrations("{jira: {}}");
+    let git = Git::new();
+    for (grants, providers, state, status) in [
+        (holding(&["jira"]), serving(&["jira"]), "held", 0),
+        (
+            page(
+                &[oauth_grant(OAUTH_GRANT_ID, "jira", "needs_attention")],
+                None,
+            ),
+            serving(&["jira"]),
+            "reconnect",
+            1,
+        ),
+        (nothing_held(), serving(&["linear"]), "unserved", 0),
+    ] {
+        let requests = [LIST_EVERY_KIND, READ_SERVED];
+        let (server, _directory, credential) =
+            prepared(vec![grants.clone(), providers.clone(), grants, providers]);
+        let opener = Opener::new(0);
+        let json = run_in(
+            &server,
+            &credential,
+            &opener,
+            &[],
+            git.in_tree(&tree),
+            &["--workflow", "root.yaml", "--json"],
+        );
+
+        assert_eq!(json.status.code(), Some(status), "{}", stderr(&json));
+        let events = events(&json);
+        let plan = &events[0];
+        assert_eq!(providers_of(plan, state), ["jira"]);
+        assert!(providers_of(plan, "selected").is_empty(), "{plan}");
+        if state == "unserved" {
+            assert_eq!(summary(&events), ("nothing_to_create".to_owned(), vec![]));
+        }
+
+        let human = run_in(
+            &server,
+            &credential,
+            &opener,
+            &[],
+            git.in_tree(&tree),
+            &["--workflow", "root.yaml"],
+        );
+        assert_eq!(human.status.code(), Some(status), "{}", stderr(&human));
+        let report = stdout(&human);
+        match state {
+            "reconnect" => assert!(report.contains(&reconnect_line(OAUTH_GRANT_ID)), "{report}"),
+            "unserved" => assert!(report.contains("not served: jira"), "{report}"),
+            _ => {}
+        }
+        assert_eq!(
+            request_lines(&server.finish()),
+            [requests, requests].concat()
+        );
+    }
+}
+
+#[test]
+fn create_workflow_declared_provider_reports_a_success_alongside_an_unserved_provider() {
+    let tree = workflow_with_integrations("{jira: {}, example: {}}");
+    let mut responses = vec![nothing_held(), serving(&["jira"])];
+    responses.extend(approved("jira"));
+    let (server, _directory, credential) = prepared(responses);
+    let output = run_in(
+        &server,
+        &credential,
+        &Opener::new(0),
+        &[],
+        Git::new().in_tree(&tree),
+        &["--workflow", "root.yaml"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.lines().any(|line| line == "jira: created"),
+        "{report}"
+    );
+    assert!(
+        report.lines().any(|line| line == "not served: example"),
+        "{report}"
+    );
+    let requests = server.finish();
+    assert_eq!(
+        request_lines(&requests),
+        [LIST_EVERY_KIND, READ_SERVED, START_CONSENT, &poll_line()]
+    );
+    assert_eq!(start_body(&requests[2]), "jira");
+}
+
 #[test]
 fn a_held_provider_is_passed_over_and_json_carries_the_plan_before_the_sign_ins() {
     let tree = Tree::linear_and_claude_code(true);

@@ -1,0 +1,14 @@
+schemaVersion: 1
+steps:
+  prepare:
+    kind: cmd
+    command:
+      argv: ["true"]
+requires:
+  integrations:
+    jira: {}
+triggers:
+  start:
+    on: {source: jira, event: issue.state_entered}
+    inputs:
+      ticket: event.issue.identifier

@@ -449,13 +449,14 @@ impl StepResolver {
         declarations: &[HostDeclarationReadiness],
         // The step that waits for a Cloud outage to end; a probe names none and never waits.
         waiting_step: Option<(&str, &str)>,
-        environment: &mut StepCredentialEnvironment,
+        answer: &mut StepCredentialAnswer,
     ) -> io::Result<(
         Option<StepCredentialPick>,
         Option<GrantTokenFailure>,
         Option<StepCredentialIdentity>,
     )> {
         let (provider, side) = (requirement.provider, requirement.side);
+        let environment = &mut answer.environment;
         if let Some(native) = native_login {
             let (variable, value) = &native.binding;
             environment.insert(variable.clone(), value.clone());
@@ -502,7 +503,11 @@ impl StepResolver {
                     }
                     StepTokenMaterial::Token(token) => environment.extend(
                         held.environment(&token).into_iter().filter(|(name, _)| {
-                            offers_name(requirement, name)
+                            (offers_name(requirement, name)
+                                || resolved
+                                    .provider_names
+                                    .iter()
+                                    .any(|offered| OsStr::new(offered) == name))
                                 && (provider != IntegrationProvider::ClaudeCode
                                     || name == OsStr::new(CLAUDE_CODE_API_KEY_VARIABLE))
                         }),
@@ -530,6 +535,11 @@ impl StepResolver {
                 None => self.fallback(requirement, declarations, environment),
             },
         };
+        if !resolved.provider_names.is_empty() {
+            answer
+                .provider_names
+                .insert(provider, resolved.provider_names);
+        }
         Ok((pick, resolved.failure, identity))
     }
 
@@ -582,7 +592,7 @@ impl StepResolver {
             native_login,
             &declarations,
             None,
-            &mut BTreeMap::new(),
+            &mut StepCredentialAnswer::default(),
         )?;
         tokens.ensure_active()?;
         Ok(match failed {
@@ -649,15 +659,14 @@ fn waits_for_sign_in(requirement: &StepCredentialRequirement) -> bool {
     requirement.declared || requirement.provider == IntegrationProvider::ClaudeCode
 }
 
-fn step_token_provider(requirement: &StepCredentialRequirement) -> Option<&'static str> {
+fn step_token_provider(requirement: &StepCredentialRequirement) -> Option<IntegrationProvider> {
     let provider = requirement.provider;
     let name = match provider {
         IntegrationProvider::ClaudeCode => CLAUDE_CODE_API_KEY_VARIABLE,
         IntegrationProvider::Codex => CODEX_LOGIN_VARIABLE,
-        _ => return Some(provider.as_str()),
+        _ => return Some(provider),
     };
-    key_service(provider)
-        .filter(|_| requirement.declared && offers_name(requirement, OsStr::new(name)))
+    (requirement.declared && offers_name(requirement, OsStr::new(name))).then_some(provider)
 }
 
 fn secret_pick_failure(failure: SecretFailure) -> Option<GrantTokenFailure> {
@@ -828,6 +837,11 @@ impl StepCredentialResolver for StepResolver {
         // The provider whose pick put each of its names in the step's environment.
         let mut supplied_by = BTreeMap::new();
         let resolved = (|| {
+            for &provider in &request.withheld {
+                if let Some(names) = tokens.listed_provider_names(provider) {
+                    answer.provider_names.insert(provider, names);
+                }
+            }
             for requirement in &request.requirements {
                 let provider = requirement.provider;
                 let mut no_member = false;
@@ -863,7 +877,7 @@ impl StepCredentialResolver for StepResolver {
                     native_login.filter(|_| native_unmet.is_none()),
                     &self.declarations_for(requirement),
                     Some((&request.workflow_path, &request.step)),
-                    &mut answer.environment,
+                    &mut answer,
                 )?;
                 // Taken after the resolution, which may wait for Cloud.
                 let history = tokens
@@ -871,9 +885,16 @@ impl StepCredentialResolver for StepResolver {
                     .history(&request.workflow_path, CredentialKey::Integration(provider));
                 let mut history = history.lock().unwrap_or_else(PoisonError::into_inner);
                 if picked.is_some() {
-                    for name in provider.step_credential_names() {
+                    let named = provider.step_credential_names().iter().copied();
+                    let listed = answer
+                        .provider_names
+                        .get(&provider)
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str);
+                    for name in named.chain(listed) {
                         if answer.environment.contains_key(OsStr::new(name)) {
-                            supplied_by.insert(*name, provider);
+                            supplied_by.insert(name.to_owned(), provider);
                         }
                     }
                 }

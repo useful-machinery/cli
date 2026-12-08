@@ -142,13 +142,14 @@ pub(in crate::cli) enum Provider<'a> {
 impl<'a> Provider<'a> {
     /// The provider whose grant a kind a workflow calls for names; `gitlab` is
     /// GitLab.com.
-    pub(in crate::cli) const fn of_kind(kind: CredentialKind) -> Self {
+    pub(in crate::cli) fn of_kind(kind: &'a CredentialKind) -> Self {
         match kind {
             CredentialKind::Github => Self::Grant("github", None),
             CredentialKind::Gitlab => Self::Grant("gitlab.com", None),
             CredentialKind::Linear => Self::Grant("linear", None),
             CredentialKind::ClaudeCode => Self::CodingAgent(RunnerSignInProvider::ClaudeCode),
             CredentialKind::Codex => Self::CodingAgent(RunnerSignInProvider::Codex),
+            CredentialKind::Provider(provider) => Self::Grant(provider.as_str(), None),
         }
     }
 

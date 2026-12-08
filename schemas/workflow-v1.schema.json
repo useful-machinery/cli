@@ -1150,8 +1150,9 @@
         "as": { "$ref": "#/$defs/IntegrationAs" },
         "integrations": {
           "type": "object",
-          "description": "The services the workflow needs, by provider id, each with bindings of the kinds its provider lists, which a reference names as `$<integration>.<name>`.",
+          "description": "The services the workflow needs, by provider id. Supported providers may declare bindings, which a reference names as `$<integration>.<name>`.",
           "minProperties": 1,
+          "maxProperties": 64,
           "propertyNames": { "$ref": "#/$defs/IntegrationProvider" },
           "properties": {
             "linear": { "$ref": "#/$defs/LinearIntegration" },
@@ -1197,7 +1198,11 @@
       "required": ["argv"]
     },
     "IntegrationProvider": {
-      "description": "A provider id: the reviewed provider table's OAuth rows, then the coding agents a member signs in.",
+      "type": "string",
+      "pattern": "^(claude_code|codex|[a-z][a-z0-9.-]{0,62})$"
+    },
+    "ReviewedIntegrationProvider": {
+      "description": "A provider id from the reviewed provider table's OAuth rows, or the id of a coding agent a member signs in.",
       "enum": ["github", "gitlab.com", "linear", "claude_code", "codex"]
     },
     "IntegrationAs": {
@@ -1299,10 +1304,10 @@
       "required": ["source", "event"],
       "properties": {
         "source": {
-          "description": "A binding reference, or the provider id of an integration the root declares.",
+          "description": "A binding reference, or a reviewed provider id of an integration the root declares.",
           "oneOf": [
             { "$ref": "#/$defs/BindingReference" },
-            { "$ref": "#/$defs/IntegrationProvider" }
+            { "$ref": "#/$defs/ReviewedIntegrationProvider" }
           ]
         },
         "event": { "$ref": "#/$defs/EventName" },

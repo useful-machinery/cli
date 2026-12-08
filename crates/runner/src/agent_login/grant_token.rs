@@ -251,6 +251,12 @@ pub(crate) fn key_service(agent: IntegrationProvider) -> Option<&'static str> {
         .find_map(|(provider, id, _, _)| (provider == agent).then_some(id))
 }
 
+fn is_key_service(id: &str) -> bool {
+    AGENT_KEY_SERVICES
+        .iter()
+        .any(|(_, service, _, _)| *service == id)
+}
+
 impl Offering {
     /// One of the runner's three under its own names; `None` for an
     /// installable provider, which has no grant token.
@@ -263,6 +269,10 @@ impl Offering {
             variable: variable.to_owned(),
             file_variable: file_variable.to_owned(),
         })
+    }
+
+    fn names(&self) -> Vec<String> {
+        vec![self.variable.clone(), self.file_variable.clone()]
     }
 }
 
@@ -740,7 +750,7 @@ pub(super) struct StepTokens {
     run_actor_request: Mutex<()>,
     retry_delay: OnceLock<(Handle, Arc<dyn Sleeper>)>,
     pub(super) picks: CredentialPickRecord,
-    providers: BTreeMap<String, ProviderTokens>,
+    providers: Mutex<BTreeMap<String, Arc<ProviderTokens>>>,
     secrets: Mutex<BTreeMap<String, Arc<SecretSlots>>>,
     scheduled: mpsc::UnboundedSender<Scheduled>,
     receiver: Mutex<Option<mpsc::UnboundedReceiver<Scheduled>>>,
@@ -769,9 +779,11 @@ pub(super) fn hold_ended() -> io::Error {
     )
 }
 
+#[derive(Default)]
 pub(super) struct StepTokenAnswer {
     pub(super) token: Option<(HeldToken, StepTokenMaterial)>,
     pub(super) failure: Option<GrantTokenFailure>,
+    pub(super) provider_names: Vec<String>,
 }
 
 pub(super) struct StepSecretAnswer {
@@ -782,6 +794,13 @@ pub(super) struct StepSecretAnswer {
 pub(super) enum StepTokenMaterial {
     Token(GrantAccessToken),
     CodexHome(PathBuf),
+}
+
+fn retryable_cloud_failure(failure: GrantTokenFailure) -> bool {
+    matches!(
+        failure,
+        GrantTokenFailure::Cloud(CloudFailure::Transport | CloudFailure::Status(429 | 500..=599))
+    )
 }
 
 impl StepTokens {
@@ -803,10 +822,10 @@ impl StepTokens {
                         .iter()
                         .find(|token| token.offering.provider == offering.provider)
                         .cloned();
-                    ProviderTokens {
+                    Arc::new(ProviderTokens {
                         offering,
                         slots: slots.map(Mutex::new),
-                    }
+                    })
                 });
         }
         Self {
@@ -821,7 +840,7 @@ impl StepTokens {
             run_actor_request: Mutex::new(()),
             retry_delay: OnceLock::new(),
             picks: CredentialPickRecord::default(),
-            providers,
+            providers: Mutex::new(providers),
             secrets: Mutex::new(BTreeMap::new()),
             scheduled,
             receiver: Mutex::new(Some(receiver)),
@@ -884,7 +903,7 @@ impl StepTokens {
         if !setup.report_token_failure(&report) {
             return;
         }
-        let Some(provider) = self.providers.get(service) else {
+        let Some(provider) = self.provider(service) else {
             return;
         };
         let issuer = Issuer::IntegrationToken(report.token_id);
@@ -907,21 +926,95 @@ impl StepTokens {
         }
     }
 
+    fn provider(&self, id: &str) -> Option<Arc<ProviderTokens>> {
+        self.providers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+    }
+
+    /// Names from an offering the hold already knows, without asking Cloud.
+    pub(super) fn listed_provider_names(
+        &self,
+        provider: IntegrationProvider,
+    ) -> Option<Vec<String>> {
+        if !matches!(provider, IntegrationProvider::Listed(_)) || is_key_service(provider.as_str())
+        {
+            return None;
+        }
+        self.provider(provider.as_str())
+            .map(|provider| provider.offering.names())
+    }
+
+    fn discover_provider(
+        &self,
+        id: &str,
+    ) -> io::Result<Result<Arc<ProviderTokens>, GrantTokenFailure>> {
+        let setup = self.setup.upgrade().ok_or_else(hold_ended)?;
+        let asking = setup.step_token_asking(&self.boot_id, &self.run_id, &self.assignment_id);
+        let offering = asking.listed_offering(id);
+        self.ensure_active()?;
+        Ok(offering.map(|offering| {
+            let mut providers = self
+                .providers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // A concurrent step may already have registered the offering. Use
+            // the same slots for requests and refreshes in this hold.
+            Arc::clone(providers.entry(id.to_owned()).or_insert_with(|| {
+                Arc::new(ProviderTokens {
+                    offering,
+                    slots: Default::default(),
+                })
+            }))
+        }))
+    }
+
     pub(super) fn resolve(
         &self,
-        provider: &str,
+        provider: IntegrationProvider,
         side: IntegrationAs,
         wait_for_cloud: bool,
         step: (&str, &str),
     ) -> io::Result<StepTokenAnswer> {
         self.ensure_active()?;
-        let Some(provider) = self.providers.get(provider) else {
+        let listed = matches!(provider, IntegrationProvider::Listed(_));
+        let id = key_service(provider).unwrap_or_else(|| provider.as_str());
+        if listed && is_key_service(id) {
             return Ok(StepTokenAnswer {
-                token: None,
-                failure: None,
+                failure: Some(GrantTokenFailure::Refused(
+                    GrantTokenRefusal::ProviderUnavailable,
+                )),
+                ..StepTokenAnswer::default()
             });
-        };
-        self.wait_for_answer(step, || self.resolve_once(provider, side, wait_for_cloud))
+        }
+        self.wait_for_answer(step, || {
+            let provider = match self.provider(id) {
+                Some(provider) => provider,
+                None if listed => match self.discover_provider(id)? {
+                    Ok(provider) => provider,
+                    Err(failure) if wait_for_cloud && retryable_cloud_failure(failure) => {
+                        return Ok(None);
+                    }
+                    Err(failure) => {
+                        return Ok(Some(StepTokenAnswer {
+                            failure: Some(failure),
+                            ..StepTokenAnswer::default()
+                        }));
+                    }
+                },
+                None => return Ok(Some(StepTokenAnswer::default())),
+            };
+            Ok(self
+                .resolve_once(&provider, side, wait_for_cloud)?
+                .map(|mut answer| {
+                    if listed {
+                        answer.provider_names = provider.offering.names();
+                    }
+                    answer
+                }))
+        })
     }
 
     pub(super) fn ask_sign_in(
@@ -1078,15 +1171,7 @@ impl StepTokens {
             }
             Err(failure) => {
                 slot.failure = Some(failure);
-                if wait_for_cloud
-                    && current.is_none()
-                    && matches!(
-                        failure,
-                        GrantTokenFailure::Cloud(
-                            CloudFailure::Transport | CloudFailure::Status(429 | 500..=599)
-                        )
-                    )
-                {
+                if wait_for_cloud && current.is_none() && retryable_cloud_failure(failure) {
                     return Ok(None);
                 }
             }
@@ -1103,8 +1188,8 @@ impl StepTokens {
     ) -> io::Result<StepTokenAnswer> {
         let Some((held, token)) = token else {
             return Ok(StepTokenAnswer {
-                token: None,
                 failure,
+                ..StepTokenAnswer::default()
             });
         };
         let service = held.offering.provider.cloud_id();
@@ -1121,10 +1206,7 @@ impl StepTokens {
                     Some(&self.assignment_id),
                     Failure::io(Stage::Write, &error),
                 );
-                return Ok(StepTokenAnswer {
-                    token: None,
-                    failure: None,
-                });
+                return Ok(StepTokenAnswer::default());
             }
             StepTokenMaterial::CodexHome(home)
         } else {
@@ -1133,6 +1215,7 @@ impl StepTokens {
         Ok(StepTokenAnswer {
             token: Some((held, material)),
             failure,
+            ..StepTokenAnswer::default()
         })
     }
 
@@ -1662,7 +1745,7 @@ impl StepTokens {
     ) -> Option<(Next, Recorded)> {
         self.ensure_active().ok()?;
         let setup = self.setup.upgrade()?;
-        let provider = self.providers.get(due.offering.provider.cloud_id())?;
+        let provider = self.provider(due.offering.provider.cloud_id())?;
         let side = match due.kind {
             TokenFile::Admission => IntegrationAs::Any,
             TokenFile::Step(side) => side,
@@ -2401,6 +2484,26 @@ impl Asking<'_> {
             configured.push(Configured::check(listed, provider, &mut earlier));
         }
         Ok(Listed::Named { runner, configured })
+    }
+
+    /// The offering Cloud names at the step, checked in the same list order as admission.
+    fn listed_offering(&self, id: &str) -> Result<Offering, GrantTokenFailure> {
+        let answer = self.cloud.credential_providers(&GrantProvidersRequest {
+            boot_id: self.boot_id.to_owned(),
+            assignment_id: self.assignment_id.to_owned(),
+        });
+        Self::list(&answer)?
+            .configured()
+            .iter()
+            .find_map(|entry| match entry {
+                Configured::Checked(offering) if offering.provider.cloud_id() == id => {
+                    Some(offering.clone())
+                }
+                _ => None,
+            })
+            .ok_or(GrantTokenFailure::Refused(
+                GrantTokenRefusal::ProviderUnavailable,
+            ))
     }
 
     /// Cloud's answer for the provider's token.

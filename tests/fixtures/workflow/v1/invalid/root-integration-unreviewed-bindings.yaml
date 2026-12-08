@@ -6,4 +6,4 @@ steps:
       argv: ["true"]
 requires:
   integrations:
-    jira: {}
+    jira: {bindings: {board: {kind: board}}}

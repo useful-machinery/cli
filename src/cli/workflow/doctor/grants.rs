@@ -5,7 +5,9 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
-use useful_api::{CredentialState, MemberGrant, RunnerSignIn, RunnerSignInProvider};
+use useful_api::{
+    CredentialState, MemberGrant, MemberGrantState, RunnerSignIn, RunnerSignInProvider,
+};
 use useful_runner::CredentialKind;
 use useful_support::RunnerCredentialState;
 
@@ -45,20 +47,52 @@ impl<'a> Held<'a> {
 }
 
 impl Held<'_> {
+    /// The row that serves the kind in the organization in effect.
+    pub(super) fn provider_for<'a>(&'a self, kind: &'a CredentialKind) -> Option<Provider<'a>> {
+        let provider = Provider::of_kind(kind);
+        match kind {
+            CredentialKind::Provider(_) => self
+                .credentials
+                .served_oauth
+                .iter()
+                .filter(|row| row.name == provider.name())
+                .min_by_key(|row| row.organization_id.is_some())
+                .map(|row| Provider::Grant(&row.name, row.organization_id.as_deref())),
+            CredentialKind::Github => Some(Provider::Grant(
+                provider.name(),
+                self.credentials
+                    .github_organization
+                    .as_ref()
+                    .map(|org| org.id.as_str()),
+            )),
+            _ => Some(provider),
+        }
+    }
+
     /// The member's grants of `provider`.
-    fn of_provider(&self, provider: Provider<'static>) -> impl Iterator<Item = &MemberGrant> {
-        let row = self
-            .credentials
-            .github_organization
-            .as_ref()
-            .map(|org| org.id.as_str());
+    fn of_provider<'a>(&'a self, provider: Provider<'a>) -> impl Iterator<Item = &'a MemberGrant> {
         self.credentials.grants.iter().filter(move |grant| {
-            if provider.name() == "github" {
-                Provider::Grant("github", row).has_grant(grant)
-            } else {
+            if matches!(provider.name(), "gitlab.com" | "linear") {
                 grant.provider.as_str() == provider.name()
+            } else {
+                provider.has_grant(grant)
             }
         })
+    }
+
+    /// Prefer a member grant the doctor can use, then one the member can reconnect.
+    pub(super) fn member_grant<'a>(&'a self, provider: Provider<'a>) -> Option<&'a MemberGrant> {
+        most_ready(self.of_provider(provider))
+    }
+
+    /// Prefer an active organization credential, then one an owner can reconnect.
+    pub(super) fn organization_credential(&self, provider: Provider<'_>) -> Option<&MemberGrant> {
+        most_ready(
+            self.credentials
+                .organization_credentials
+                .iter()
+                .filter(|grant| provider.has_grant(grant)),
+        )
     }
 
     fn not_connected(&self, provider: Provider<'_>) -> MemberStatus {
@@ -88,8 +122,12 @@ impl Held<'_> {
     }
 
     /// What the member holds of the provider `kind` names.
-    pub(super) fn of(&self, kind: CredentialKind) -> ProviderView<'_> {
-        let provider = Provider::of_kind(kind);
+    pub(super) fn of<'a>(
+        &'a self,
+        kind: &'a CredentialKind,
+        organization: Option<&str>,
+    ) -> Option<ProviderView<'a>> {
+        let provider = self.provider_for(kind)?;
         let credentials: Vec<_> = if let Provider::CodingAgent(agent) = provider {
             self.sign_ins(agent)
                 .map(|record| {
@@ -104,19 +142,27 @@ impl Held<'_> {
                 .map(|grant| CredentialView::Grant(GrantView::new(grant)))
                 .collect()
         };
-        ProviderView {
+        Some(ProviderView {
             provider: provider.name(),
-            status: credentials.is_empty().then(|| self.not_connected(provider)),
+            status: credentials.is_empty().then(|| {
+                if matches!(kind, CredentialKind::Provider(_))
+                    && provider.organization_id().is_some()
+                {
+                    provider.not_connected_with_organization(organization)
+                } else {
+                    self.not_connected(provider)
+                }
+            }),
             credentials,
-        }
+        })
     }
 
     /// What the runner `--runner` names makes of the requirement of `kind`, or `None` when no
     /// runner is named. A coding agent uses the member's sign-in for that agent on the runner.
     /// A grant is usable there when its runner state is `ready`, `unverified` or `pending`.
-    pub(super) fn on_runner(&self, kind: CredentialKind) -> Option<OnRunner> {
+    pub(super) fn on_runner(&self, kind: &CredentialKind) -> Option<OnRunner> {
         let runner = self.runner?;
-        let provider = Provider::of_kind(kind);
+        let provider = self.provider_for(kind)?;
         if let Provider::CodingAgent(agent) = provider {
             return Some(
                 match self
@@ -158,6 +204,12 @@ impl Held<'_> {
             RunnerCredentialState::NotDelivered => self.not_connected_on_runner(provider),
         })
     }
+}
+
+fn most_ready<'a>(grants: impl Iterator<Item = &'a MemberGrant>) -> Option<&'a MemberGrant> {
+    grants
+        .filter(|grant| grant.state != MemberGrantState::CredentialStateRevoked)
+        .min_by_key(|grant| grant.state != MemberGrantState::CredentialStateActive)
 }
 
 /// Whether a grant is usable by a run's step on the runner.
@@ -207,7 +259,7 @@ impl Shortfall {
 /// What the member holds of one provider, with a connect action when they hold nothing.
 #[derive(Serialize)]
 pub(super) struct ProviderView<'a> {
-    provider: &'static str,
+    provider: &'a str,
     credentials: Vec<CredentialView<'a>>,
     #[serde(flatten)]
     status: Option<MemberStatus>,

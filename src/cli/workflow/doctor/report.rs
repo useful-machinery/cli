@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::cli::account::grant::runner_supply::{Key, Provision, RunnerSupply, Source};
 use crate::exit_code::ExitCode;
-use useful_api::{CredentialOwner, HostCredentialCloudProvider};
+use useful_api::{CredentialOwner, HostCredentialCloudProvider, MemberGrant, MemberGrantState};
 use useful_execution::ClaudeCodeCloudProvider;
 use useful_runner::{
     CredentialKind, CredentialOrigin, CredentialRequirement, Declaration, DeclarationKind,
@@ -120,7 +120,7 @@ impl<'a> Requirement<'a> {
         }
     }
 
-    fn kind(self) -> &'static str {
+    fn kind(self) -> &'a str {
         self.provider()
             .map_or("secret", |provider| provider.kind.as_str())
     }
@@ -202,19 +202,26 @@ impl<'a> Report<'a> {
             )
     }
 
-    fn credential(&self, requirement: Requirement<'_>) -> Option<ProviderView<'_>> {
-        Some(self.grants.as_ref()?.of(requirement.provider()?.kind))
+    fn credential<'b>(&'b self, requirement: Requirement<'b>) -> Option<ProviderView<'b>> {
+        self.grants
+            .as_ref()?
+            .of(&requirement.provider()?.kind, self.organization)
     }
 
     /// With a runner named, the member's usable credentials take precedence.
     /// A coding agent may also be served by an API key or a host declaration; an integration
     /// takes the state of its Cloud read before falling back to the member's grant status.
     fn verdict(&self, requirement: &CredentialRequirement) -> Verdict {
+        if matches!(requirement.kind, CredentialKind::Provider(_)) {
+            return self
+                .provider_verdict(requirement)
+                .unwrap_or_else(|| self.read_verdict(requirement));
+        }
         let runner = self.grants.as_ref().and_then(Held::runner);
         let on_runner = self
             .grants
             .as_ref()
-            .and_then(|held| held.on_runner(requirement.kind));
+            .and_then(|held| held.on_runner(&requirement.kind));
         let title = requirement.kind.title();
         let runner_name = runner.unwrap_or("RUNNER");
         let shortfall = match on_runner {
@@ -228,9 +235,12 @@ impl<'a> Report<'a> {
             Some(OnRunner::Shortfall(shortfall)) => Some(shortfall),
             None => None,
         };
-        let read = || requirement.next_action(self.organization, self.project);
         if requirement.code == ReadinessCode::RunnerUnverified && requirement.cloud().is_some() {
-            return Verdict::met(MetBy::Connection, "integration_ready", read());
+            return Verdict::met(
+                MetBy::Connection,
+                "integration_ready",
+                requirement.next_action(self.organization, self.project),
+            );
         }
         // A missing installation does not prevent using an organization-managed GitHub grant.
         let missing_installation_with_own_row = requirement.kind == CredentialKind::Github
@@ -250,13 +260,88 @@ impl<'a> Report<'a> {
             {
                 self.runner_verdict(requirement, runner_name, shortfall)
             }
-            _ => Verdict {
-                state: requirement.state(),
-                code: requirement.code.as_str(),
-                met_by: None,
-                next_action: read(),
-            },
+            _ => self.read_verdict(requirement),
         }
+    }
+
+    fn read_verdict(&self, requirement: &CredentialRequirement) -> Verdict {
+        Verdict {
+            state: requirement.state(),
+            code: requirement.code.as_str(),
+            met_by: None,
+            next_action: requirement.next_action(self.organization, self.project),
+        }
+    }
+
+    /// Judge a provider whose row Cloud serves. With no applicable row or credential read,
+    /// the requirement keeps its readiness code.
+    fn provider_verdict(&self, requirement: &CredentialRequirement) -> Option<Verdict> {
+        let held = self.grants.as_ref()?;
+        let provider = held.provider_for(&requirement.kind)?;
+        let member = held.member_grant(provider);
+        let active = |grant: &MemberGrant| grant.state == MemberGrantState::CredentialStateActive;
+        let name = provider.name();
+        if held.on_runner(&requirement.kind).map_or_else(
+            || member.is_some_and(active),
+            |on_runner| matches!(on_runner, OnRunner::Grant),
+        ) {
+            return Some(Verdict::met(
+                MetBy::Credential,
+                "credential_usable",
+                format!("Your active {name} credential meets this requirement."),
+            ));
+        }
+        let organization = held.organization_credential(provider);
+        if organization.is_some_and(active) {
+            return Some(Verdict::met(
+                MetBy::Organization,
+                "organization_credential_usable",
+                format!("The organization's active {name} credential meets this requirement."),
+            ));
+        }
+
+        let org_option = self
+            .organization
+            .map_or_else(String::new, |org| format!(" --org {org}"));
+        let needs_attention =
+            |grant: &&MemberGrant| grant.state == MemberGrantState::CredentialStateNeedsAttention;
+        let reconnect = member
+            .filter(needs_attention)
+            .map(|grant| {
+                format!(
+                    "Reconnect your {name} credential with useful account credential reconnect {}.",
+                    grant.id
+                )
+            })
+            .or_else(|| {
+                organization.filter(needs_attention).map(|grant| {
+                    format!(
+                        "An organization owner can reconnect the organization's {name} credential with useful org credential reconnect {}{org_option}.",
+                        grant.id
+                    )
+                })
+            });
+        if let Some(next_action) = reconnect {
+            return Some(Verdict {
+                state: Failing::NeedsAttention.as_str(),
+                code: "credential_needs_attention",
+                met_by: None,
+                next_action,
+            });
+        }
+        let member_org = if provider.organization_id().is_some() {
+            &org_option
+        } else {
+            ""
+        };
+        Some(Verdict {
+            state: Failing::Missing.as_str(),
+            code: "credential_not_connected",
+            met_by: None,
+            next_action: format!(
+                "Connect your {name} credential with useful account credential connect {name}{member_org}, or have an organization owner connect the organization's with useful org credential connect {name}{org_option}."
+            ),
+        })
     }
 
     /// What an API key or a host declaration makes of a coding agent no sign-in serves on the
@@ -679,7 +764,7 @@ impl<'a> JsonReport<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonRequirement<'a> {
-    kind: &'static str,
+    kind: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<&'a str>,
     state: &'static str,
@@ -724,8 +809,8 @@ impl<'a> JsonRequirement<'a> {
 struct JsonDifference<'a> {
     difference: &'static str,
     workflow: &'a str,
-    kind: &'static str,
-    integration: &'static str,
+    kind: &'a str,
+    integration: &'a str,
     /// The declarations that call for the kind, on `inferred_not_declared`.
     #[serde(skip_serializing_if = "Option::is_none")]
     origins: Option<Vec<JsonDeclaration<'a>>>,

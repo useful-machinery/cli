@@ -24,6 +24,8 @@ use std::io::{self, Write};
 use clap::{Args, Subcommand, ValueEnum};
 use useful_api::IntegrationCredential;
 
+pub(in crate::cli) use oauth::every as every_oauth_credential;
+
 pub(super) const ABOUT: &str = "Manage the organization's integrations, OAuth credentials, tokens, secrets and host credentials";
 pub(super) const INTEGRATION_ABOUT: &str =
     "Work with repositories and teams from the organization's integrations";

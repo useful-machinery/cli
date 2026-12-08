@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1006,7 +1006,6 @@ fn declared_integrations_iterate_in_the_bytewise_order_of_their_ids() {
         .integrations;
     let keys: Vec<&str> = integrations
         .keys()
-        .copied()
         .map(IntegrationProvider::as_str)
         .collect();
     assert_eq!(
@@ -1016,12 +1015,69 @@ fn declared_integrations_iterate_in_the_bytewise_order_of_their_ids() {
 }
 
 #[test]
+fn an_integration_provider_holds_any_provider_table_id() {
+    let longest = format!("a{}", "0".repeat(62));
+    for id in ["jira", "jira-acme", "gitlab.example.com", &longest] {
+        let provider = IntegrationProvider::parse(id).unwrap();
+        assert!(matches!(provider, IntegrationProvider::Listed(_)));
+        assert_eq!(provider.as_str(), id);
+        assert!(provider.environment_names().is_empty());
+        assert!(provider.step_credential_names().is_empty());
+
+        let wire = serde_json::to_value(provider).unwrap();
+        assert_eq!(wire, Value::String(id.to_owned()));
+        assert_eq!(
+            serde_json::from_value::<IntegrationProvider>(wire).unwrap(),
+            provider
+        );
+    }
+
+    for (id, variant) in [
+        ("github", IntegrationProvider::Github),
+        ("gitlab.com", IntegrationProvider::GitlabCom),
+        ("linear", IntegrationProvider::Linear),
+        ("claude_code", IntegrationProvider::ClaudeCode),
+        ("codex", IntegrationProvider::Codex),
+    ] {
+        assert_eq!(IntegrationProvider::parse(id), Some(variant));
+        let wire = Value::String(id.to_owned());
+        assert_eq!(serde_json::to_value(variant).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<IntegrationProvider>(wire).unwrap(),
+            variant
+        );
+    }
+
+    let too_long = "a".repeat(64);
+    for id in ["Jira", "jira_cloud", "1password", "", &too_long] {
+        assert_eq!(IntegrationProvider::parse(id), None);
+        let error = serde_json::from_value::<IntegrationProvider>(Value::String(id.to_owned()))
+            .unwrap_err();
+        assert_eq!(error.classify(), serde_json::error::Category::Data);
+    }
+
+    let providers: BTreeMap<_, _> = ["mergify", "jira", "codex", "linear", "github"]
+        .into_iter()
+        .map(|id| (IntegrationProvider::parse(id).unwrap(), id))
+        .collect();
+    let ids: Vec<_> = providers.keys().map(IntegrationProvider::as_str).collect();
+    assert_eq!(ids, ["codex", "github", "jira", "linear", "mergify"]);
+}
+
+#[test]
 fn every_schema_integration_provider_decodes_to_its_closed_id() {
     let schema: Value = serde_json::from_str(STRUCTURAL_SCHEMA).unwrap();
-    let ids = schema["$defs"]["IntegrationProvider"]["enum"]
+    let ids = schema["$defs"]["ReviewedIntegrationProvider"]["enum"]
         .as_array()
-        .expect("the schema lists the provider ids");
-    assert!(!ids.is_empty());
+        .expect("the schema lists the reviewed provider ids");
+    // The reviewed list and the named variants are one set: a reviewed id with no variant
+    // would decode to the open form, which delivers no variable and causes no wait.
+    let reviewed: BTreeSet<&str> = ids.iter().map(|id| id.as_str().unwrap()).collect();
+    let named: BTreeSet<&str> = IntegrationProvider::ALL
+        .iter()
+        .map(IntegrationProvider::as_str)
+        .collect();
+    assert_eq!(reviewed, named);
     for id in ids {
         let id = id.as_str().unwrap();
         let source = format!(
@@ -1033,7 +1089,6 @@ fn every_schema_integration_provider_decodes_to_its_closed_id() {
         let integrations = workflow.root.unwrap().requires.unwrap().integrations;
         let keys: Vec<&str> = integrations
             .keys()
-            .copied()
             .map(IntegrationProvider::as_str)
             .collect();
         assert_eq!(keys, [id]);
@@ -1451,30 +1506,13 @@ fn a_structural_failure_names_the_field_and_the_rule() {
             "form",
             None,
         ),
-        // An unknown provider id or `as` names the allowed values.
         (
-            "root-integration-unknown-provider.yaml",
-            "requires.integrations.jira",
-            "enum",
-            Some(serde_json::json!([
-                "github",
-                "gitlab.com",
-                "linear",
-                "claude_code",
-                "codex"
-            ])),
-        ),
-        (
-            "root-integration-retired-provider.yaml",
-            "requires.integrations.mergify",
-            "enum",
-            Some(serde_json::json!([
-                "github",
-                "gitlab.com",
-                "linear",
-                "claude_code",
-                "codex"
-            ])),
+            "root-integration-provider-id-form.yaml",
+            "requires.integrations.jira_cloud",
+            "pattern",
+            Some(serde_json::json!(
+                "^(claude_code|codex|[a-z][a-z0-9.-]{0,62})$"
+            )),
         ),
         (
             "root-integration-as-unknown.yaml",
@@ -1505,6 +1543,12 @@ fn a_structural_failure_names_the_field_and_the_rule() {
         (
             "root-integration-bindings-without-kinds.yaml",
             "requires.integrations.claude_code.bindings",
+            "unknown_field",
+            None,
+        ),
+        (
+            "root-integration-unreviewed-bindings.yaml",
+            "requires.integrations.jira.bindings",
             "unknown_field",
             None,
         ),

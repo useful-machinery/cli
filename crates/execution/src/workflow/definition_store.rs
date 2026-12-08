@@ -490,7 +490,7 @@ impl BindingsFile {
     ) -> DefinitionError {
         DefinitionError::BindingsFileInvalid {
             path: self.path.clone(),
-            integration,
+            integration: integration.map(Box::new),
             key: key.map(str::to_owned),
             reason,
             source: None,
@@ -728,7 +728,7 @@ impl<'a> BindingAt<'a> {
 
     /// The key a reference names the binding by after `$`, joined by [`BindingKey`].
     fn reference_key(self) -> String {
-        match self.integration {
+        match self.integration.as_ref() {
             None => BindingKey::Flat(self.key),
             Some(integration) => BindingKey::Integration {
                 integration: integration.as_str(),
@@ -1285,7 +1285,7 @@ pub enum DefinitionError {
     /// binding's name under it or the flat key.
     BindingsFileInvalid {
         path: Option<PathBuf>,
-        integration: Option<IntegrationProvider>,
+        integration: Option<Box<IntegrationProvider>>,
         key: Option<String>,
         reason: &'static str,
         source: Option<io::Error>,
@@ -1393,14 +1393,16 @@ impl DefinitionError {
 
     /// The id of the integration whose binding, or member of the bindings file, the error
     /// concerns; absent for a flat binding.
-    pub fn integration(&self) -> Option<&'static str> {
+    pub fn integration(&self) -> Option<&str> {
         match self {
             Self::BindingUndeclared { integration, .. }
             | Self::BindingKindMismatch { integration, .. }
             | Self::BindingValueInvalid { integration, .. }
-            | Self::BindingMissing { integration, .. }
-            | Self::BindingsFileInvalid { integration, .. } => {
-                integration.map(IntegrationProvider::as_str)
+            | Self::BindingMissing { integration, .. } => {
+                integration.as_ref().map(IntegrationProvider::as_str)
+            }
+            Self::BindingsFileInvalid { integration, .. } => {
+                integration.as_deref().map(IntegrationProvider::as_str)
             }
             _ => None,
         }
@@ -1458,8 +1460,10 @@ impl fmt::Display for DefinitionError {
                     write!(formatter, " {}", path.display())?;
                 }
                 formatter.write_str(" is not a JSON object of bindings")?;
-                match (integration, key) {
-                    (_, Some(key)) => write!(formatter, " at {}", named(*integration, key))?,
+                match (integration.as_deref(), key) {
+                    (integration, Some(key)) => {
+                        write!(formatter, " at {}", named(integration.copied(), key))?
+                    }
                     (Some(integration), None) => write!(formatter, " at {}", integration.as_str())?,
                     (None, None) => {}
                 }

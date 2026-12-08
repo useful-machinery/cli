@@ -150,7 +150,7 @@ struct RefusalDiagnostic<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     definitions: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    integration: Option<&'static str>,
+    integration: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]

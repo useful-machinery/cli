@@ -1,7 +1,8 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 
 use super::admission::{
@@ -97,31 +98,72 @@ impl RootRequires {
     }
 }
 
-/// A provider id of `requires.integrations`: the schema's closed list. The variants are
-/// declared in the bytewise order of their ids, so a map keyed by them iterates as the ids
-/// sort.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+/// A provider id of `requires.integrations`. A map keyed by these iterates in bytewise
+/// order of the ids.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IntegrationProvider {
-    #[serde(rename = "claude_code")]
     ClaudeCode,
-    #[serde(rename = "codex")]
     Codex,
-    #[serde(rename = "github")]
     Github,
-    #[serde(rename = "gitlab.com")]
     GitlabCom,
-    #[serde(rename = "linear")]
     Linear,
+    Listed(ProviderTableId),
+}
+
+/// A provider table id without a named variant in this release.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct ProviderTableId {
+    bytes: [u8; Self::MAX_LEN],
+    len: u8,
+}
+
+impl ProviderTableId {
+    const MAX_LEN: usize = 63;
+
+    fn as_str(&self) -> &str {
+        // The parser only copies validated ASCII ids into this buffer.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl fmt::Debug for ProviderTableId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
 }
 
 impl IntegrationProvider {
-    pub fn as_str(self) -> &'static str {
+    /// Parse a named provider or an id with the provider table's syntax.
+    pub fn parse(id: &str) -> Option<Self> {
+        if let Some(provider) = Self::ALL
+            .into_iter()
+            .find(|provider| provider.as_str() == id)
+        {
+            return Some(provider);
+        }
+        let mut chars = id.bytes();
+        if !chars.next().is_some_and(|first| first.is_ascii_lowercase())
+            || id.len() > ProviderTableId::MAX_LEN
+            || !chars.all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
+            })
+        {
+            return None;
+        }
+        let len = u8::try_from(id.len()).ok()?;
+        let mut bytes = [0; ProviderTableId::MAX_LEN];
+        bytes[..id.len()].copy_from_slice(id.as_bytes());
+        Some(Self::Listed(ProviderTableId { bytes, len }))
+    }
+
+    pub fn as_str(&self) -> &str {
         match self {
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
             Self::Github => "github",
             Self::GitlabCom => "gitlab.com",
             Self::Linear => "linear",
+            Self::Listed(id) => id.as_str(),
         }
     }
 
@@ -147,6 +189,7 @@ impl IntegrationProvider {
                 "USEFUL_LINEAR_ACCESS_TOKEN",
                 "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
             ],
+            Self::Listed(_) => &[],
         }
     }
 
@@ -159,6 +202,39 @@ impl IntegrationProvider {
             Self::ClaudeCode => CLAUDE_CODE_CREDENTIAL_NAMES,
             _ => self.environment_names(),
         }
+    }
+}
+
+impl Ord for IntegrationProvider {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for IntegrationProvider {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Serialize for IntegrationProvider {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for IntegrationProvider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let id = String::deserialize(deserializer)?;
+        Self::parse(&id).ok_or_else(|| {
+            de::Error::invalid_value(de::Unexpected::Str(&id), &"an integration provider id")
+        })
     }
 }
 

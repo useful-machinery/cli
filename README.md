@@ -599,6 +599,8 @@ useful account credential connect --all --org acme --json
 # as needing reconnecting, and it is reported needs_attention, naming useful account credential
 # reconnect with each such credential's ID. With --json the plan is a first workflow_requirements
 # event, whose selected, reconnect, held and served arrays name each provider and what calls for it.
+# A provider a workflow declares under requires.integrations that neither this deployment nor
+# your organization serves is passed over as not served, in the event's unserved array.
 useful account credential connect --workflow workflow.yaml --workflow ../other/workflow.yaml
 useful account credential connect --workflow workflow.yaml --source-root . --json
 
@@ -2283,7 +2285,7 @@ capability snapshot for the process lifetime: Pi admits `>=0.84.2 <0.88.0` or ex
 admits `>=2.1.234 <2.2.0`, and Codex admits capability-compatible stable
 `>=0.147.0 <0.174.0` with exact repository qualification anchor `0.173.0`. Each also
 keeps, as an untested compatible harness, a capability-compatible stable release newer
-than its qualification release (Pi `1.8.0`, Claude Code `2.1.337`, Codex `0.173.0`), and
+than its qualification release (Pi `1.8.0`, Claude Code `2.1.339`, Codex `0.173.0`), and
 Runner Serve records one `runner.harness_untested` telemetry event per untested
 installation on its stderr telemetry stream at startup, before its first connection
 attempt. Admission and invocation never repeat a lookup or probe. A missing
@@ -2563,14 +2565,14 @@ outcomes have distinct report codes.
 
 The Claude Code check follows the same first-candidate and immutable-path rules for
 `claude`, admitting canonical stable releases in its qualified range `>=2.1.234 <2.2.0`
-and, as untested, any stable release newer than `2.1.337`. Useful Machinery does not
+and, as untested, any stable release newer than `2.1.339`. Useful Machinery does not
 install or upgrade that executable. Its isolated `--version` and `--help` probes require the closed stream
 input/output, partial-message, subagent-forwarding, explicit-session-identity,
 permission-mode, allowed-tools, setting-source, model, effort, append-system-prompt-file, and
 MCP-configuration capabilities used by `ClaudeCodeStreamJsonV1`. The report contains only status, profile,
 observed version, supported range, exact repository qualification version,
 qualification (`supported_range` or `untested`), closed capabilities, and the selected
-absolute path. Qualification remains pinned to `2.1.337`
+absolute path. Qualification remains pinned to `2.1.339`
 and does not claim that every admitted release or unexecuted host received exact-binary
 conformance. The report never exposes environment values, credentials, or loaded Claude
 settings. The JSON report has no `ready` field.
@@ -2701,7 +2703,8 @@ Use `useful workflow doctor PATH...` to list the credentials a workflow tree nee
 meets each need. `PATH` is a workflow file or a tree directory, which stands for its
 `workflow.yaml`; it repeats. The doctor resolves each named workflow and every child workflow
 its `workflow` steps name, as `useful workflow validate` does, and reports one requirement per
-kind (`github`, `gitlab`, `linear`, `claude_code`, `codex`) with every declaration that calls for
+kind (`github`, `gitlab`, `linear`, `claude_code`, `codex`, then each other provider a named
+workflow declares under `requires.integrations`, by its ID) with every declaration that calls for
 it. The report then gives one `secret` requirement per key under `requires.secrets`, in key
 order. Each reads `unverified` with code `runner_unverified` and lists the command to store
 the secret. The doctor makes no Cloud request for those keys. The report
@@ -2733,8 +2736,14 @@ the credential section shows `not_delivered` and the `useful account credential 
 command. For a coding agent the report shows your sign-ins to that agent. When present,
 a requirement's JSON `credential` object holds the provider and its `credentials` array.
 
-Without `--runner`, credentials do not affect the verdict and coding agents stay
-`unverified`. With `--runner RUNNER`, by ID or exact name, the doctor judges each requirement
+A provider a workflow declares by another ID, such as `jira`, is judged by credentials, with or
+without `--runner`. It reads `met` by `credential` when you hold an active credential for it,
+or by `organization` when the organization holds one. It reads `needs_attention` when what is
+held needs reconnecting, and `missing` when nothing is held or, with code
+`provider_not_served`, when neither the deployment nor the organization serves the provider.
+
+For the five named kinds, credentials do not affect the verdict without `--runner`, and
+coding agents stay `unverified`. With `--runner RUNNER`, by ID or exact name, the doctor judges each requirement
 on that runner. A coding agent requirement
 reads `met` by `credential` when your sign-in to that agent is active there. An active member or organization API key
 can meet a declared coding agent requirement on any runner. A usable Claude Code cloud
@@ -3053,7 +3062,7 @@ executable candidate in inherited `PATH` and pins its canonical absolute path, e
 observed version, profile, and capabilities for the run. Each harness admits a
 canonical stable release in its qualified range, `>=2.1.234 <2.2.0` for Claude Code, and
 also admits, as untested, any capability-compatible stable release newer than its
-qualification release (Pi 1.8.0, Claude Code 2.1.337, Codex 0.173.0); Claude Code's
+qualification release (Pi 1.8.0, Claude Code 2.1.339, Codex 0.173.0); Claude Code's
 first initialization frame must report the pinned observed version exactly. After
 admission succeeds and before any step runs, the command writes one stderr advisory line
 per selected untested harness naming the harness, the installed version, and the

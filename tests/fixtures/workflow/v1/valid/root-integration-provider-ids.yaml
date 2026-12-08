@@ -5,5 +5,7 @@ steps:
     command:
       argv: ["true"]
 requires:
+  as: org
   integrations:
-    mergify: {}
+    jira: {as: any}
+    jira-acme: {}

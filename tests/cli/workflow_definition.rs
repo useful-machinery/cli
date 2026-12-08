@@ -782,6 +782,50 @@ fn workflow_requiring_integrations(requirements: &str, child: Option<&str>) -> S
 }
 
 #[test]
+fn a_tree_declares_a_provider_no_release_names() {
+    let tree = Tree::with_root(&workflow_requiring_integrations(
+        "  as: org\n  integrations: {jira: {as: any}, jira-acme: {}}",
+        Some("stage.yaml"),
+    ));
+    tree.write("stage.yaml", PREPARE_WORKFLOW);
+    assert_eq!(
+        valid_report(tree.path())["requiresIntegrations"],
+        json!({"jira": {"as": "any"}, "jira-acme": {"as": "org"}})
+    );
+
+    tree.write(
+        "stage.yaml",
+        &workflow_requiring_integrations("  integrations: {jira: {as: member}}", None),
+    );
+    assert_eq!(valid_report(tree.path())["outcome"], "valid");
+
+    for (requirements, code, integration) in [
+        (
+            "  integrations: {posthog: {}}",
+            "integration_undeclared",
+            "posthog",
+        ),
+        (
+            "  integrations: {jira-acme: {as: member}}",
+            "integration_side_widened",
+            "jira-acme",
+        ),
+    ] {
+        tree.write(
+            "stage.yaml",
+            &workflow_requiring_integrations(requirements, None),
+        );
+        assert_eq!(
+            rejection_codes(tree.path()),
+            [(
+                code.to_owned(),
+                json!({"kind": "workflow", "path": "stage.yaml", "key": "requires", "integration": integration}),
+            )]
+        );
+    }
+}
+
+#[test]
 fn a_reached_stage_can_narrow_but_cannot_widen_an_integration_side() {
     let requirements = |side| format!("  integrations: {{linear: {{{side}}}}}");
     for (parent, child, valid) in [

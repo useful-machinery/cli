@@ -10,34 +10,33 @@ Full language reference: <https://docs.usefulmachinery.com/reference/workflow-v1
 
 Raw schema: <https://docs.usefulmachinery.com/schemas/workflow-v1.schema.json>
 
-Embedded in `useful`: Workflow V1 authoring and validation, not execution or
-repository changes.
+The `useful` CLI embeds this reference for authoring and validation.
 
 ## Authoring loop
 
-1. Inspect the repository read-only. Find its instructions, state, conventions,
-   supported CLI, workflow source root and YAML path.
-2. Propose the files, graph, harness configurations, outputs, exports, recovery,
-   finalizers and exact validation command for approval.
-3. Recheck destinations and write the approved YAML and its referenced assets together.
-   Preserve existing files and report collisions.
-4. Run `workflow validate --json` with the explicit source root and workflow path.
-   Report the outcome, graph, outputs, exports and finalizers, then stop.
+1. Inspect repository instructions, state, conventions, supported CLI, workflow source
+   root and YAML path without editing.
+2. Get approval for files, graph, harness configurations, outputs, exports, recovery,
+   finalizers and the exact validation command.
+3. Recheck destinations. Write the approved YAML and referenced assets together, preserving
+   existing files and reporting collisions.
+4. Run `workflow validate --json` with an explicit source root and workflow path. Report
+   the result, graph, outputs, exports and finalizers, then stop.
 
 ## Mental model
 
-- A definition is one closed YAML 1.2 document with `schemaVersion: 1`. Unknown fields,
-  kinds, references, and enum values are invalid.
-- The source root bounds validation and holds the YAML and retained static files:
-  `--source-root`, or the YAML's Git repository root when `workflow validate` gets none.
+- A definition is one YAML 1.2 document with `schemaVersion: 1`. Unknown fields, kinds,
+  references and enum values are invalid.
+- Validation bounds the YAML and retained static files to `--source-root`, defaulting
+  to the YAML's Git repository root.
 - The root workflow starts in the execution root. A child inherits the current workspace.
-- Ordinary steps form a DAG. After all ordinary steps are terminal, matching finalizers
-  form a second DAG. A workflow whose steps run child workflows is instead walked along
-  the edges its steps declare (see [Child workflows and edges](#child-workflows-and-edges)).
-- References carry typed values and infer data dependencies. They do not interpolate
-  text, read files implicitly, or grant authority.
-- Definition validation resolves source bytes and checks the contract. It does not run
-  nodes, inspect credentials, contact providers, or prove harness/model availability.
+- Ordinary steps form a DAG. Once all ordinary steps are terminal, matching finalizers
+  form a second DAG. [Workflows that call children](#child-workflows-and-edges) follow
+  declared edges.
+- References carry typed values and infer data dependencies without text interpolation,
+  implicit file reads or authority grants.
+- Definition validation resolves source bytes and checks the contract offline. It neither
+  runs nodes nor inspects credentials or verifies harness/model availability.
 
 ## Core document and graph
 
@@ -62,55 +61,57 @@ finalizer IDs share a namespace. V1 rejects duplicate or non-string keys, anchor
 aliases, merge keys, custom tags, multiple documents, `%YAML`, unknown directives and floats.
 Each file is at most 1 MiB and 100 levels deep.
 
-The root's `slack` block holds `channel: $key` (a `slack.channel` binding), `onStep` or
-both. `onStep` maps root step or finalizer IDs to `{message}` hooks keyed by `started`,
+Root `slack` holds `channel: $key` (a `slack.channel` binding), `onStep` or both.
+`onStep` maps root step or finalizer IDs to `{message}` hooks keyed by `started`,
 `succeeded`, `failed`, `skipped`, `cancelled`, `blocked` or `notRun`. Messages have
 1 to 2,000 characters and accept `{{run.url}}`, `{{run.id}}` and `{{step}}`.
 
-Root `requires` needs at least one of `tools`, `check`, `as`, `integrations`, or
-`secrets`. Integration IDs are `github`, `gitlab.com`, `linear`, `claude_code`, and
-`codex`. `requires.secrets` maps 1 to 64 keys to `{as?}` entries. Each key matches
-`^[A-Za-z_][A-Za-z0-9_]{0,63}$`. Its file partner is the key followed by `_FILE`.
-Protected names such as `PATH` or `GIT_ASKPASS` fail with `secret_key_protected`.
-Listing a key and its file partner fails with `secret_file_partner_clash`. `GITHUB_TOKEN`
-is a valid key. The side comes from the entry's `as`, then `requires.as`, then `any`.
-`any` admits every side. `member` and `org` admit only themselves.
+Root `requires` needs at least one of `tools`, `check`, `as`, `integrations` or `secrets`.
+`requires.integrations` accepts `github`, `gitlab.com`, `linear`, `claude_code`, `codex`
+or another ID from your organization's or deployment's provider table. Other IDs match
+`^[a-z][a-z0-9.-]{0,62}$` and take only `as`. Validation checks ID syntax offline.
 
-A stage inherits its caller's requirement (the root's if uncalled). Stage `requires`
-accepts only `as`, `integrations`, and `secrets`. Listing providers or secrets keeps
-only the entries listed for that kind. Omitting either map keeps all of that kind from
-the parent. Each side comes from the entry's `as`, the stage's `requires.as`, then the
-parent's side. Tree validation and publication refuse entries absent from the parent
-(`integration_undeclared` or `secret_undeclared`) and sides the parent disallows
+`requires.secrets` maps 1 to 64 keys matching `^[A-Za-z_][A-Za-z0-9_]{0,63}$` to
+`{as?}`. Protected names such as `PATH` or `GIT_ASKPASS` give `secret_key_protected`.
+`GITHUB_TOKEN` is valid. A key and its `_FILE` partner clash (`secret_file_partner_clash`).
+Side precedence is entry `as`, `requires.as`, then `any`. `any` admits every side.
+`member` and `org` admit themselves only.
+
+A stage inherits requirements from its caller or from the root if uncalled. Stage `requires`
+accepts only `as`, `integrations` and `secrets`. An omitted map inherits every entry. A present
+map keeps only listed entries. Side precedence is entry `as`, stage `requires.as`, then
+parent side. Tree validation and publication refuse entries absent from the parent
+(`integration_undeclared` or `secret_undeclared`) and disallowed sides
 (`integration_side_widened` or `secret_side_widened`).
 
-Bindings take `{kind, default?}` with text defaults (`team` or `state` for `linear`,
-`repository` for `github`). Reference `$<id>.<name>` or use the bare ID as a trigger source.
-Flat bindings sharing an integration's ID or binding name fail with
-`binding_declared_twice`. Nest `--bindings` values by ID (`{"linear": {"team": "AUTO"}}`).
+Only `linear` and `github` integrations take `bindings` with `{kind, default?}` and text
+defaults. Kinds are `team` and `state` for `linear`, `repository` for `github`. Reference
+`$<id>.<name>` and nest `--bindings` by ID (`{"linear": {"team": "AUTO"}}`). A flat
+binding matching an integration ID or binding name fails with `binding_declared_twice`.
+Only the root's `github` integration takes `repositories`. Bare integration IDs as trigger
+sources must be `github`, `gitlab.com`, `linear`, `claude_code` or `codex` in root
+`requires.integrations`.
 
-Each file gives steps, finalizers, and recovery handlers its integration variables.
-Dropped providers' names stay unset in that subtree despite `environmentPassthrough`.
-Missing values stay unset. Names are `GH_TOKEN`, `GITLAB_TOKEN`,
-`USEFUL_LINEAR_ACCESS_TOKEN` (each with a `_FILE` twin), plus `CLAUDE_CONFIG_DIR` (a
-runner sign-in), `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, and `CODEX_HOME`. By
-default, admitted Cloud credentials and sign-ins override the runner's own. Mode `host`
-uses host credentials; `cloud` offers admitted Cloud credentials, sign-ins and declared
-cloud provider credentials. Cloud issues tokens by `as`: member, then org if refused for
-`any`.
-`useful workflow doctor` lists integration and secret requirements. `useful workflow run show`
-lists their sources.
+Each file supplies integration variables to its steps, finalizers and recovery handlers.
+Dropped providers' names stay unset in the subtree even with `environmentPassthrough`.
+Missing values stay unset. Names are `GH_TOKEN`, `GITLAB_TOKEN`, `USEFUL_LINEAR_ACCESS_TOKEN`
+(each with `_FILE`), `CLAUDE_CONFIG_DIR` (runner sign-in), `CLAUDE_CODE_OAUTH_TOKEN`,
+`ANTHROPIC_API_KEY` and `CODEX_HOME`. Admitted Cloud credentials and sign-ins override
+runner values by default. Mode `host` uses host credentials. Mode `cloud` offers admitted
+Cloud credentials, sign-ins and declared Cloud provider credentials. Cloud issues tokens
+by `as`, trying member then org on refusal for `any`. `useful workflow doctor` lists
+integration and secret requirements. `useful workflow run show` lists their sources.
 
-Nodes receive required secret keys and file partners regardless of `environmentPassthrough`.
-Dropped keys stay out of the subtree unless a required provider supplies the name. Admission
-strips runner-private values such as `GITHUB_TOKEN` from the launching environment. Outside
-`host` mode, a runner offers a stored secret under its key and `_FILE` partner ahead of
-provider values. An unset mode allows host values to fill remaining names.
+Nodes receive required secrets and `_FILE` partners regardless of `environmentPassthrough`.
+Dropped keys stay unset in the subtree unless a required provider supplies them. Admission
+strips runner-private values such as `GITHUB_TOKEN` from the launch environment. Outside
+`host` mode, stored secrets and `_FILE` partners take precedence over provider values. An
+unset mode lets host values fill remaining names.
 Declare `MERGIFY_TOKEN`, `BUILDKITE_API_TOKEN`, or `CLOUDFLARE_API_TOKEN` under
 `requires.secrets` for those services.
 
 Admission probes `tools` alone. `useful workflow run resume` runs `check: {argv: [host-check]}`
-only for host waits. The bare program name resolves via `programs` and `PATH`.
+only for host waits. Bare program names resolve via `programs` and `PATH`.
 
 ```yaml
 requires:

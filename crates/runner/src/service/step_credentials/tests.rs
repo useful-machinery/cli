@@ -135,6 +135,7 @@ fn fixture_request() -> StepCredentialRequest {
                 &["CODEX_HOME"],
             ),
         ],
+        withheld: vec![IntegrationProvider::parse("jira").unwrap()],
         secrets: vec![
             ("DEPLOY_KEY".to_owned(), IntegrationAs::Org),
             ("ROLLOUT_KEY".to_owned(), IntegrationAs::Org),
@@ -158,6 +159,10 @@ fn fixture_answer() -> StepCredentialAnswer {
             ),
         ]
         .into(),
+        provider_names: BTreeMap::from([(
+            IntegrationProvider::parse("jira").unwrap(),
+            vec!["JIRA_TOKEN".to_owned(), "JIRA_TOKEN_FILE".to_owned()],
+        )]),
         outcomes: [
             (IntegrationProvider::Github, StepCredentialOutcome::Met),
             (
@@ -428,6 +433,32 @@ impl StepCredentialResolver for BatchResolver {
             ..StepCredentialAnswer::default()
         })
     }
+}
+
+#[test]
+fn listed_integration_and_secret_requirements_fit_in_a_socket_request() {
+    let providers: Vec<_> = (0..64)
+        .map(|index| IntegrationProvider::parse(&format!("{}{index:02}", "a".repeat(61))).unwrap())
+        .collect();
+    let request = StepCredentialRequest {
+        requirements: providers[..32]
+            .iter()
+            .map(|&provider| requirement(provider, IntegrationAs::Member, true, &[]))
+            .collect(),
+        withheld: providers[32..].to_vec(),
+        secrets: (0..64)
+            .map(|index| {
+                (
+                    format!("{}{index:02}", "S".repeat(62)),
+                    IntegrationAs::Member,
+                )
+            })
+            .collect(),
+        ..fixture_request()
+    };
+    let mut encoded = serde_json::to_vec(&CredentialRequest::Resolve(request)).unwrap();
+    encoded.push(b'\n');
+    assert!(encoded.len() <= MAXIMUM_REQUEST_BYTES);
 }
 
 #[test]

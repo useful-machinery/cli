@@ -26,7 +26,7 @@ use crate::cli::{
 use crate::exit_code::ExitCode;
 use useful_api::{CommonOrganizationFailure, MemberGrantFailure};
 use useful_human_auth::Deployment;
-use useful_runner::{CredentialKind, DerivedCredentials, RepositorySource};
+use useful_runner::{CredentialKind, DerivedCredentials, ReadinessCode, RepositorySource};
 
 use super::definition::parse_binding;
 use grants::{Held, OnRunner};
@@ -260,6 +260,11 @@ impl Command {
             .requirements
             .iter()
             .any(|requirement| requirement.kind == CredentialKind::Github);
+        let needs_listed_provider = reported
+            .reported
+            .requirements
+            .iter()
+            .any(|requirement| matches!(requirement.kind, CredentialKind::Provider(_)));
         let slack = read_slack(&session, &organization, &reported, bindings);
         // Read the member's grants and any sign-ins for the coding agents the workflows need.
         // A service principal holds no member credentials.
@@ -276,6 +281,7 @@ impl Command {
                 Some(&organization),
                 read_sign_ins,
                 needs_github,
+                needs_listed_provider,
             )? {
                 Ok(credentials) => Some(Held::new(credentials, runner.as_deref())),
                 Err(MemberGrantFailure::Unauthenticated) => {
@@ -288,6 +294,15 @@ impl Command {
         } else {
             None
         };
+        if let Some(held) = &held {
+            for requirement in &mut reported.reported.requirements {
+                if matches!(requirement.kind, CredentialKind::Provider(_))
+                    && held.provider_for(&requirement.kind).is_none()
+                {
+                    requirement.code = ReadinessCode::ProviderNotServed;
+                }
+            }
+        }
         // A runner uses a key or a declaration only for a workflow that declares the agent.
         let needs_supply = |kind| {
             reported
@@ -296,7 +311,7 @@ impl Command {
                 .iter()
                 .any(|requirement| requirement.kind == kind && requirement.declared())
                 && held.as_ref().is_some_and(|held| {
-                    matches!(held.on_runner(kind), Some(OnRunner::Shortfall(_)))
+                    matches!(held.on_runner(&kind), Some(OnRunner::Shortfall(_)))
                 })
         };
         let needs_declarations = needs_supply(CredentialKind::ClaudeCode);

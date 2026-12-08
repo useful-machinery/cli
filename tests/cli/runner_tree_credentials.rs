@@ -47,6 +47,7 @@ const SIGN_IN: &str = "/v1/runner/credentials/sign-in";
 const RUN_ACTOR: &str = "/v1/runner/credentials/run-actor";
 
 const GRANT_ID: &str = "pgr_01k0z6r1w8f4jy2m7q9v3x5abc";
+const JIRA_TOKEN: &str = "jira-acme-organization-token";
 const INSTALLATION_ID: &str = "ghi_01k0z6r1w8f4jy2m7q9v3x5abc";
 const MEMBER_AGENT_KEY: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abd";
 const ORG_AGENT_KEY: &str = "itk_01k0z6r1w8f4jy2m7q9v3x5abe";
@@ -92,6 +93,7 @@ struct CloudState {
     providers: Vec<Value>,
     github: Option<GithubReply>,
     github_member: Option<GithubReply>,
+    jira_connected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +258,20 @@ impl Cloud {
                     (provider @ ("anthropic" | "openai"), _) => {
                         panic!("the access-token route was asked for the {provider} key: {body}")
                     }
+                    ("jira-acme", _) if state.jira_connected && side == "org" => source_response(
+                        "200 OK",
+                        json!({
+                            "schemaVersion": 2,
+                            "provider": "jira-acme",
+                            "side": "org",
+                            "issuerId": GRANT_ID,
+                            "generation": 1,
+                            "accessToken": JIRA_TOKEN,
+                            "expiresAt": wire_time(time::Duration::hours(1)),
+                            "refreshAfterSeconds": 600
+                        }),
+                    )
+                    .into(),
                     (
                         "github",
                         Some(GithubReply::Issued {
@@ -2929,6 +2945,60 @@ async fn cloud_waits_for_the_organization_when_a_github_requirement_has_no_membe
         wait["credential"],
         json!({"provider": "github", "reason": "expired", "repairers": ["org"]}),
         "{wait}"
+    );
+}
+
+// SC-RUNNERCRED-21
+#[tokio::test]
+async fn an_organization_can_connect_a_listed_provider_while_its_step_waits() {
+    let records = observed_tree(&[], |root| {
+        root["requires"]["integrations"]["jira-acme"] = json!({"as": "org"});
+        root["steps"]["observe"]["command"]["argv"][2] = json!(
+            r#"test -n "$JIRA_TOKEN"
+               test "$(cat "$JIRA_TOKEN_FILE")" = "$JIRA_TOKEN"
+               printf '%s' "$JIRA_TOKEN" > "$TREE_CREDENTIAL_BEFORE""#
+        );
+    })
+    .await;
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().providers =
+        vec![provider("jira-acme", "JIRA_TOKEN", "JIRA_TOKEN_FILE")];
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    let released = released_run(&mut session, &offer, &records, "credential").await;
+    let wait = &session
+        .observed
+        .iter()
+        .find(|frame| frame["type"] == "tree_progress" && frame["payload"]["state"] == "waiting")
+        .unwrap()["payload"]["wait"];
+    assert_eq!(wait["step"], json!(["observe"]), "{wait}");
+    assert_eq!(
+        wait["credential"],
+        json!({"provider": "jira-acme", "reason": "missing", "repairers": ["org"]})
+    );
+    assert!(!witnesses.path("before").exists());
+
+    // Cloud offers the released run again after the organization connects the credential.
+    cloud.0.lock().unwrap().jira_connected = true;
+    let next = continuation_offer(&offer, &released, 20);
+    session.start_numbered(&next, 21).await;
+    session.finish_tree(&next, "succeeded").await;
+    assert_eq!(
+        fs::read_to_string(witnesses.path("before")).unwrap(),
+        JIRA_TOKEN
+    );
+    let report = wait_for_picks(&cloud, &next, 1).await;
+    assert_eq!(report["picks"][0]["integration"], "jira-acme");
+    assert_eq!(report["picks"][0]["requirement"], "org");
+    assert_eq!(report["picks"][0]["source"], "credential");
+    assert_eq!(report["picks"][0]["credentialId"], GRANT_ID);
+    assert!(
+        cloud
+            .requests(ACCESS_TOKEN)
+            .iter()
+            .all(|request| { request["provider"] == "jira-acme" && request["side"] == "org" })
     );
 }
 

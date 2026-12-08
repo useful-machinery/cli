@@ -147,7 +147,7 @@ pub(super) fn providers_for_organization<'a>(
         .collect())
 }
 
-pub(super) fn every(
+pub(in crate::cli) fn every(
     api: &MemberGrantApi,
     organization: &str,
 ) -> Result<Vec<MemberGrant>, MemberGrantFailure> {

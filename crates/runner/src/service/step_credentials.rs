@@ -72,6 +72,7 @@ struct ReleaseAcknowledgement {}
 #[serde(deny_unknown_fields)]
 struct CredentialAnswer {
     environment: Vec<(OsString, OsString)>,
+    provider_names: BTreeMap<IntegrationProvider, Vec<String>>,
     outcomes: BTreeMap<IntegrationProvider, StepCredentialOutcome>,
     secret_outcomes: BTreeMap<String, StepCredentialOutcome>,
     leases: Vec<StepCredentialLease>,
@@ -116,6 +117,7 @@ impl StepCredentialResolver for SocketResolver {
         let answer: CredentialAnswer = self.ask(CredentialRequest::Resolve(request))?;
         Ok(StepCredentialAnswer {
             environment: answer.environment.into_iter().collect(),
+            provider_names: answer.provider_names,
             outcomes: answer.outcomes,
             secret_outcomes: answer.secret_outcomes,
             leases: answer.leases,
@@ -307,6 +309,7 @@ fn serve_connection(
         CredentialRequest::Resolve(request) => resolver.resolve(request).ok().map(|answer| {
             CredentialReply::Resolved(CredentialAnswer {
                 environment: answer.environment.into_iter().collect(),
+                provider_names: answer.provider_names,
                 outcomes: answer.outcomes,
                 secret_outcomes: answer.secret_outcomes,
                 leases: answer.leases,

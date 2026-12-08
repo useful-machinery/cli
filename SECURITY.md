@@ -160,8 +160,8 @@ project, home, Claude configuration, and XDG directories with a cleared child
 environment, inherited `PATH` only for launcher interpreter resolution, fixed update and
 nonessential-traffic disables, and deterministic no-color controls. It requires a
 canonical stable version in `>=2.1.234 <2.2.0`, or any stable version newer than
-`2.1.337`, and the closed non-model capabilities used by the production adapter. The
-repository's exact qualification package remains `2.1.337`; accepting the range does not
+`2.1.339`, and the closed non-model capabilities used by the production adapter. The
+repository's exact qualification package remains `2.1.339`; accepting the range does not
 claim exact-binary conformance for every release or host, and a newer release is admitted
 as untested, under the same isolation, launch identity check, and validation of every
 submitted result, without any qualification evidence. The validator does not read ambient `CLAUDE_CONFIG_DIR`, provider credentials, or native

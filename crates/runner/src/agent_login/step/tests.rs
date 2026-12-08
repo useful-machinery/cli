@@ -11,7 +11,7 @@ use useful_execution::{
 use super::*;
 use crate::agent_login::cloud::{
     CloudFailure, GrantProvider, GrantTokenFailure, GrantTokenRefusal, HostDeclaration,
-    SecretFailure, SecretRefusal, TokenFailureRefusal, TokenFailureReportFailure,
+    ListedProvider, SecretFailure, SecretRefusal, TokenFailureRefusal, TokenFailureReportFailure,
 };
 use crate::agent_login::directory;
 use crate::agent_login::grant_token::CloudWaits;
@@ -47,6 +47,7 @@ fn request(
         workflow_path: WORKFLOW.to_owned(),
         step: step.to_owned(),
         requirements: vec![declared_requirement(provider, side)],
+        withheld: Vec::new(),
         secrets: Vec::new(),
         retrying_credential_wait: false,
     }
@@ -57,6 +58,7 @@ fn secret_request(step: &str, keys: &[&str]) -> StepCredentialRequest {
         workflow_path: WORKFLOW.to_owned(),
         step: step.to_owned(),
         requirements: Vec::new(),
+        withheld: Vec::new(),
         secrets: keys
             .iter()
             .map(|key| ((*key).to_owned(), IntegrationAs::Any))
@@ -413,6 +415,150 @@ fn a_provider_omitted_at_admission_is_asked_for_at_the_step() {
         resolved.outcomes[&IntegrationProvider::Github],
         StepCredentialOutcome::Met
     );
+}
+
+const JIRA_NAMES: [&str; 2] = ["JIRA_TOKEN", "JIRA_TOKEN_FILE"];
+
+fn list_jira_for_steps(fixture: &Fixture) {
+    fixture
+        .cloud
+        .answer_credential_providers(Ok(vec![ListedProvider {
+            provider: "jira".to_owned(),
+            token: JIRA_NAMES[0].to_owned(),
+            token_file: JIRA_NAMES[1].to_owned(),
+        }]));
+}
+
+#[test]
+fn a_declared_listed_provider_is_resolved_at_its_side_and_withheld_with_its_names() {
+    let fixture = Fixture::new();
+    fixture.list(&[]);
+    let admission = fixture.admit(ASSIGNMENT);
+    let offer = offer_with_grant_tokens(
+        &EnvironmentSnapshot::default(),
+        None,
+        Some(&admission.tokens),
+        Vec::new(),
+        None,
+    );
+    let resolver = offer.commands.step_resolver().unwrap();
+    let provider = IntegrationProvider::parse("jira").unwrap();
+    let grant = GrantProvider::listed("jira").unwrap();
+    assert!(fixture.cloud.grant_requests().is_empty());
+
+    list_jira_for_steps(&fixture);
+    fixture.cloud.answer_grant_token_at(
+        grant.clone(),
+        IntegrationAs::Org,
+        FakeGrantToken::Issue(2),
+    );
+    let answer = resolver
+        .resolve(request("first", provider, IntegrationAs::Org))
+        .unwrap();
+    let requests = fixture.cloud.grant_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].provider, grant);
+    assert_eq!(requests[0].side, IntegrationAs::Org);
+    assert_eq!(answer.outcomes[&provider], StepCredentialOutcome::Met);
+    assert_eq!(answer.provider_names[&provider], JIRA_NAMES);
+    let token = fake_grant_token(grant, 2);
+    assert_eq!(
+        answer.environment[OsStr::new(JIRA_NAMES[0])],
+        token.as_str()
+    );
+    assert_eq!(
+        fs::read(PathBuf::from(
+            &answer.environment[OsStr::new(JIRA_NAMES[1])]
+        ))
+        .unwrap(),
+        token.as_bytes()
+    );
+    let tokens = resolver.tokens.upgrade().unwrap();
+    let picks = tokens.picks.snapshot();
+    assert_eq!(picks.len(), 1);
+    assert_eq!(
+        picks[0].source,
+        CredentialPickSource::Credential {
+            credential_id: Some(FAKE_GRANT_ID.to_owned())
+        }
+    );
+
+    let mut withheld_request = request("second", provider, IntegrationAs::Org);
+    withheld_request.requirements.clear();
+    withheld_request.withheld.push(provider);
+    let withheld = resolver.resolve(withheld_request).unwrap();
+    assert_eq!(withheld.provider_names[&provider], JIRA_NAMES);
+    assert!(withheld.environment.is_empty());
+    assert!(withheld.outcomes.is_empty());
+    assert_eq!(tokens.picks.snapshot().len(), 1);
+    assert_eq!(fixture.cloud.grant_requests().len(), 1);
+    assert_eq!(fixture.cloud.credential_providers_requests().len(), 1);
+}
+
+#[test]
+fn an_unlisted_provider_is_missing_but_a_later_probe_can_find_it() {
+    let fixture = Fixture::new();
+    fixture.list(&[]);
+    fixture.cloud.answer_credential_providers(Ok(Vec::new()));
+    let admission = fixture.admit(ASSIGNMENT);
+    let offer = offer_with_grant_tokens(
+        &EnvironmentSnapshot::default(),
+        None,
+        Some(&admission.tokens),
+        Vec::new(),
+        None,
+    );
+    let resolver = offer.commands.step_resolver().unwrap();
+    let provider = IntegrationProvider::parse("jira").unwrap();
+    let answer = resolver
+        .resolve(request("first", provider, IntegrationAs::Org))
+        .unwrap();
+    assert_eq!(
+        answer.outcomes[&provider],
+        StepCredentialOutcome::unmet(CredentialWaitReason::Missing)
+    );
+    assert!(fixture.cloud.grant_requests().is_empty());
+
+    list_jira_for_steps(&fixture);
+    fixture.cloud.answer_grant_token_at(
+        GrantProvider::listed("jira").unwrap(),
+        IntegrationAs::Org,
+        FakeGrantToken::Issue(2),
+    );
+    let requirement = declared_requirement(provider, IntegrationAs::Org);
+    assert!(resolver.probe(&requirement).unwrap());
+}
+
+#[test]
+fn a_listed_requirement_cannot_use_a_coding_agent_key() {
+    let fixture = Fixture::new();
+    fixture.list(&[]);
+    let admission = fixture.admit(ASSIGNMENT);
+    let offer = offer_with_grant_tokens(
+        &EnvironmentSnapshot::default(),
+        None,
+        Some(&admission.tokens),
+        Vec::new(),
+        None,
+    );
+    let resolver = offer.commands.step_resolver().unwrap();
+    let provider = IntegrationProvider::parse("anthropic").unwrap();
+    fixture.cloud.answer_grant_token_at(
+        GrantProvider::token_service("anthropic").unwrap(),
+        IntegrationAs::Org,
+        FakeGrantToken::IssueIntegrationToken(1),
+    );
+
+    let answer = resolver
+        .resolve(request("first", provider, IntegrationAs::Org))
+        .unwrap();
+    assert_eq!(
+        answer.outcomes[&provider],
+        StepCredentialOutcome::unmet(CredentialWaitReason::Missing)
+    );
+    assert!(answer.environment.is_empty());
+    assert!(answer.provider_names.is_empty());
+    assert!(fixture.cloud.grant_requests().is_empty());
 }
 
 #[test]
@@ -1383,6 +1529,7 @@ fn forwarding_only_the_claude_code_key_does_not_offer_the_runners_sign_in() {
                 declared: false,
                 names: vec!["ANTHROPIC_API_KEY".to_owned()],
             }],
+            withheld: Vec::new(),
             retrying_credential_wait: false,
         })
         .unwrap()

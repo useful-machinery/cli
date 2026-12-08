@@ -1047,6 +1047,121 @@ fn next_action(requirement: &Value) -> &str {
         .expect("next action should be text")
 }
 
+// SC-CREDREADY-9
+#[test]
+fn workflow_doctor_judges_a_declared_oauth_provider() {
+    let tree = single_file_tree(&declaring(COMMAND_WORKFLOW, &["jira"]));
+    let signed_out = Deployment::new(Vec::new(), false);
+    let output = signed_out.doctor(&tree, true);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_judged(
+        &json_report(&output),
+        "jira",
+        "unverified",
+        "not_checked",
+        None,
+    );
+    assert!(signed_out.requests().is_empty());
+
+    let check = |served, grants: &[Value], credentials: &[Value]| {
+        let [organization, grants] = grants_read(page(grants, None));
+        let deployment = Deployment::signed_in(vec![
+            organization,
+            grants,
+            served,
+            connection_page(credentials, None),
+        ]);
+        let output = deployment.doctor(&tree, true);
+        assert_read_paths(
+            deployment,
+            &[
+                READ_ACME,
+                LIST_FIRST_PAGE,
+                READ_SERVED,
+                "GET /api/v1/organizations/acme/provider-credentials?limit=200",
+            ],
+        );
+        output
+    };
+    let served = || serving_organization_providers(&[("jira", ORGANIZATION_ID)]);
+    let deployment_row = json_http_response(
+        "200 OK",
+        json!({"items": [{"provider": "jira", "kind": "oauth"}]}),
+    );
+    let member = |state| {
+        let mut grant = oauth_grant(OAUTH_GRANT_ID, "jira", state);
+        grant["organizationId"] = ORGANIZATION_ID.into();
+        grant
+    };
+    let mut organization = member("active");
+    organization.as_object_mut().unwrap().remove("identityId");
+    organization["owner"] = "organization".into();
+    organization["custody"] = "stored".into();
+    organization["audience"] = "app_runs".into();
+    organization["connectedBy"] = "prn_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+    organization["connectedAt"] = "2026-11-01T08:00:00Z".into();
+    organization["subject"] = "jira-user".into();
+
+    for (output, exit, state, code, met_by, action) in [
+        (
+            check(deployment_row, &[], &[]),
+            1,
+            "missing",
+            "credential_not_connected",
+            None,
+            Some("useful account credential connect jira"),
+        ),
+        (
+            check(served(), &[], &[]),
+            1,
+            "missing",
+            "credential_not_connected",
+            None,
+            Some("useful account credential connect jira --org acme"),
+        ),
+        (
+            check(served(), &[member("active")], &[]),
+            0,
+            "met",
+            "credential_usable",
+            Some("credential"),
+            None,
+        ),
+        (
+            check(served(), &[], &[organization]),
+            0,
+            "met",
+            "organization_credential_usable",
+            Some("organization"),
+            None,
+        ),
+        (
+            check(served(), &[member("needs_attention")], &[]),
+            1,
+            "needs_attention",
+            "credential_needs_attention",
+            None,
+            Some("useful account credential reconnect"),
+        ),
+        (
+            check(serving_organization_providers(&[]), &[], &[]),
+            1,
+            "missing",
+            "provider_not_served",
+            None,
+            Some("useful org provider add ISSUER --org acme"),
+        ),
+    ] {
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        let report = json_report(&output);
+        assert_judged(&report, "jira", state, code, met_by);
+        if let Some(action) = action {
+            let requirement = requirement(&report, "jira");
+            assert!(next_action(requirement).contains(action), "{requirement}");
+        }
+    }
+}
+
 #[test]
 fn workflow_doctor_reports_a_ready_linear_connection_as_met() {
     let tree = single_file_tree(LINEAR_WORKFLOW);

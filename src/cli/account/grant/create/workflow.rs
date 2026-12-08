@@ -15,7 +15,7 @@ use useful_runner::{CredentialRequirement, Declaration, WorkflowCredentials};
 /// A provider the tree calls for: what the run does about it, and the requirement whose origins
 /// call for it.
 pub(super) struct Planned<'a> {
-    pub(super) provider: &'static str,
+    pub(super) provider: &'a str,
     pub(super) state: State,
     pub(super) requirement: &'a CredentialRequirement,
 }
@@ -26,7 +26,7 @@ impl Planned<'_> {
     fn alternative(&self) -> Option<&'static str> {
         match self.state {
             State::SignIn | State::Reconnect => super::super::github_app_alternative(self.provider),
-            State::Held | State::Served | State::RunnerRequired => None,
+            State::Held | State::Served | State::RunnerRequired | State::Unserved => None,
         }
     }
 }
@@ -44,6 +44,8 @@ pub(super) enum State {
     Served,
     /// Passed over because the sign-in needs a runner.
     RunnerRequired,
+    /// Passed over because neither the deployment nor the organization in effect serves it.
+    Unserved,
 }
 
 impl State {
@@ -54,12 +56,13 @@ impl State {
             Self::Held => "held",
             Self::Served => "served",
             Self::RunnerRequired => "runner required",
+            Self::Unserved => "not served",
         }
     }
 }
 
 /// Prints, before any sign-in, the workflow files covered, each provider selected, each passed
-/// over as needing reconnecting or held, and those served by an API key or a
+/// over as needing reconnecting, held, or unserved, and those served by an API key or a
 /// cloud provider declaration. It includes the origins that call for each provider and what the
 /// workflow declarations cannot show, in the first JSON event or on standard output. Without
 /// `--runner`, the event's `served` is empty.
@@ -96,6 +99,7 @@ pub(super) fn write_plan(
             held: providers(State::Held),
             served: providers(State::Served),
             runner_required: providers(State::RunnerRequired),
+            unserved: providers(State::Unserved),
             unknown: credentials
                 .unknown
                 .iter()
@@ -175,12 +179,14 @@ struct JsonPlan<'a> {
     served: Vec<JsonProvider<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     runner_required: Vec<JsonProvider<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unserved: Vec<JsonProvider<'a>>,
     unknown: Vec<JsonDeclaration<'a>>,
 }
 
 #[derive(Serialize)]
 struct JsonProvider<'a> {
-    provider: &'static str,
+    provider: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     alternative: Option<&'static str>,
     origins: Vec<JsonDeclaration<'a>>,

@@ -321,6 +321,25 @@ fn an_entered_wait_derives_its_rule_from_the_kind_and_writes_the_published_recor
 }
 
 #[test]
+fn a_credential_wait_round_trips_a_provider_id() {
+    let provider = IntegrationProvider::parse("jira").unwrap();
+    let wait = credential_wait_for_requirement(
+        StepCredentialRequirement {
+            side: IntegrationAs::Org,
+            ..declared_credential(provider)
+        },
+        CredentialWaitReason::Missing,
+        None,
+        CredentialWaitOrigin::Unstarted,
+    );
+    let document = serde_json::to_value(wait).unwrap();
+    let parsed: WaitRecord = serde_json::from_value(document.clone()).unwrap();
+    let facts = wait_credential(&parsed.payload).expect("the provider id survives the wait record");
+    assert_eq!(facts.provider, Some(provider));
+    assert_valid(&validator("workflow-run-wait-v1.schema.json"), &document);
+}
+
+#[test]
 fn a_credential_wait_records_closed_facts_and_accepts_controls() {
     let wait_schema = validator("workflow-run-wait-v1.schema.json");
     let control_schema = validator("workflow-run-control-v1.schema.json");
@@ -371,7 +390,7 @@ fn a_credential_wait_records_closed_facts_and_accepts_controls() {
             .is_valid()
     );
     for (field, value) in [
-        ("provider", json!("other")),
+        ("provider", json!("Jira")),
         ("reason", json!("unknown")),
         ("reason", json!("refused")),
         ("repairers", json!([])),

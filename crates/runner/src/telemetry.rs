@@ -57,6 +57,7 @@ pub(crate) mod attribute {
     pub(crate) const OPENING_ACKNOWLEDGED: &str = "um.runner.opening_acknowledged";
     pub(crate) const RUN_ID: &str = "um.run.id";
     pub(crate) const RUN_RESULT: &str = "um.run.result";
+    pub(crate) const RUN_CHOSEN_OUTCOME: &str = "um.run.chosen_outcome";
     pub(crate) const STEP_REPORT_REFUSAL: &str = "um.run.step_report_refusal";
     pub(crate) const RECORD_DELIVERY: &str = "um.run.record_delivery";
     pub(crate) const RECORD_FAILURE: &str = "um.run.record_failure";

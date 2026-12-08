@@ -536,9 +536,24 @@ impl RunEvent {
         self.state().interruption_cause = Some(cause.to_owned());
     }
 
-    /// Whether the run's record takes `cause` as the cause of its interruption.
+    /// Sets the outcome the run's tree chose on its record and on its open phase, and keeps
+    /// it for its end. The phase open at a tree's finish is its teardown, whose record starts
+    /// when the run's work ends; the run's own record starts when the run does.
     pub(super) fn chosen_outcome(&self, outcome: Option<String>) {
-        self.state().chosen_outcome = outcome;
+        let mut state = self.state();
+        if let Some(outcome) = &outcome {
+            let attribute = KeyValue::new(
+                crate::telemetry::attribute::RUN_CHOSEN_OUTCOME,
+                outcome.clone(),
+            );
+            if let Some(phase) = &state.phase {
+                phase.set(attribute.clone());
+            }
+            if let Some(event) = &state.event {
+                event.set(attribute);
+            }
+        }
+        state.chosen_outcome = outcome;
     }
 
     pub(super) fn result(&self, result: &'static str) {

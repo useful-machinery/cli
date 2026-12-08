@@ -366,17 +366,20 @@ pub(in crate::cli) struct HeldCredentials {
     pub(in crate::cli) grants: Vec<MemberGrant>,
     pub(in crate::cli) sign_ins: Vec<RunnerSignIn>,
     pub(in crate::cli) github_organization: Option<context::Organization>,
+    pub(in crate::cli) served_oauth: Vec<ServedGrantProvider>,
+    pub(in crate::cli) organization_credentials: Vec<MemberGrant>,
 }
 
-/// The member's unrevoked grants and, when requested, their sign-ins. Read organization-managed
-/// GitHub grants in the organization in effect. Read the GitHub provider
-/// rows only when the workflow calls for it.
+/// The member's unrevoked grants and, when requested, their sign-ins. For a workflow that
+/// needs GitHub or a declared provider, read the OAuth providers available in the organization
+/// in effect. Read the organization's OAuth credentials for a declared provider.
 pub(in crate::cli) fn held(
     deployment: &Deployment,
     policy: useful_api::HttpTransportPolicy,
     organization: Option<&str>,
     read_sign_ins: bool,
     needs_github: bool,
+    needs_listed_provider: bool,
 ) -> anyhow::Result<Result<HeldCredentials, MemberGrantFailure>> {
     super::super::with_human_session_api(deployment, policy, |api: &MemberGrantApi| {
         let organization = organization
@@ -398,16 +401,37 @@ pub(in crate::cli) fn held(
         } else {
             Vec::new()
         };
-        let github_organization = if needs_github {
-            let served = api.served_providers()?.unwrap_or_default();
-            organization.filter(|organization| serves_row(&served, "github", &organization.id))
+        let served_oauth = if needs_github || needs_listed_provider {
+            api.served_providers()?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| {
+                    row.kind == MemberGrantKind::ProviderCredentialKindOAuth
+                        && row
+                            .organization_id
+                            .as_deref()
+                            .is_none_or(|id| organization.as_ref().is_some_and(|org| org.id == id))
+                })
+                .collect()
         } else {
-            None
+            Vec::new()
         };
+        let organization_credentials = match organization.as_ref().filter(|_| needs_listed_provider)
+        {
+            Some(org) => super::super::org::connection::every_oauth_credential(
+                api,
+                org.slug.as_deref().unwrap_or(&org.id),
+            )?,
+            None => Vec::new(),
+        };
+        let github_organization =
+            organization.filter(|org| needs_github && serves_row(&served_oauth, "github", &org.id));
         Ok(HeldCredentials {
             grants,
             sign_ins,
             github_organization,
+            served_oauth,
+            organization_credentials,
         })
     })
 }

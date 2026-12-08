@@ -2069,6 +2069,12 @@ fn run_show_reports_credential_picks_in_answer_order() {
             "recordedAt": "2026-11-17T11:01:00Z"
         },
         {
+            "workflowPath": "build.yaml", "kind": "integration", "integration": "jira", "replacedIntegration": null, "requirement": "org",
+            "step": null, "source": "credential", "side": "org", "principalId": null,
+            "connectedBy": principal, "tokenVersion": null, "cloudProvider": null,
+            "reason": null, "recordedAt": recorded_at
+        },
+        {
             "workflowPath": "build.yaml", "kind": "secret", "integration": "GH_TOKEN", "requirement": "any",
             "step": null, "source": "secret", "side": "member", "principalId": null,
             "connectedBy": principal, "tokenVersion": 3, "cloudProvider": null, "reason": null,
@@ -2119,6 +2125,9 @@ fn run_show_reports_credential_picks_in_answer_order() {
                 ),
                 format!(
                     "credential build.yaml github any: at step write, member credential of {principal} (preferred_credential_available)"
+                ),
+                format!(
+                    "credential build.yaml jira org: the organization's credential, connected by {principal}"
                 ),
                 format!(
                     "credential build.yaml secret GH_TOKEN any: member secret, version 3, stored by {principal} in place of github"

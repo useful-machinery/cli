@@ -3959,6 +3959,7 @@ fn codex_home_for_step(log: &Path) -> Option<PathBuf> {
                 declared: false,
                 names: vec!["CODEX_HOME".to_owned()],
             }],
+            withheld: Vec::new(),
             secrets: Vec::new(),
             retrying_credential_wait: false,
         },
@@ -7430,14 +7431,12 @@ steps:
     let execution = capture.event("runner.run.execution");
     assert_eq!(execution["um.tree.first_step_wait_ms"], 5_000);
     assert_eq!(execution["um.workflow.name"], workflow_name);
-    assert_eq!(
-        capture.event("runner.run")["um.workflow.name"],
-        workflow_name
-    );
-    assert_eq!(
-        capture.event("runner.run.teardown")["um.workflow.name"],
-        workflow_name
-    );
+    let run = capture.event("runner.run");
+    assert_eq!(run["um.workflow.name"], workflow_name);
+    assert_eq!(run["um.run.chosen_outcome"], "landed");
+    let teardown = capture.event("runner.run.teardown");
+    assert_eq!(teardown["um.workflow.name"], workflow_name);
+    assert_eq!(teardown["um.run.chosen_outcome"], "landed");
     let mut tree_steps = Vec::new();
     for event in capture.events() {
         if event["event.name"] != "runner.run.execution" {
