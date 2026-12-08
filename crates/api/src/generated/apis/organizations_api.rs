@@ -1461,7 +1461,7 @@ pub fn list_organization_membership_history(
     }
 }
 
-/// Returns active memberships held by active principals when the caller has an effective membership in the active organization. Entries contain membership and principal opaque IDs, principal type, optional display name, and role. They never contain email or authentication-identity data.  Results are ordered oldest first by membership creation time and opaque membership ID. The cursor is opaque and may be used only with this operation. Missing, inactive, and inaccessible organizations receive the same not-found representation.
+/// Returns active memberships held by active principals when the caller has an effective membership in the active organization. Entries contain membership and principal opaque IDs, principal type, optional display name, and role. They never contain email or authentication-identity data.  Results list owners before members. Within a role, entries are ordered by display name without regard to case, with unnamed entries last and ties broken by opaque membership ID. The cursor is opaque and may be used only with this operation. Missing, inactive, and inaccessible organizations receive the same not-found representation.
 pub fn list_organization_memberships(
     configuration: &configuration::Configuration,
     organization_ref: &str,
