@@ -1574,6 +1574,81 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
     assert!(asked.contains(&format!("asn_{:026}", 1000)));
 }
 
+// SC-RUNNERCRED-20
+#[tokio::test]
+async fn a_kept_credential_wait_continues_when_its_actor_signs_in() {
+    let sign_ins = SignInCloud::starting();
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
+    let witnesses = Witnesses::new();
+    let observation = witnesses.path("before");
+    let host_home = witnesses.path("host-claude");
+    fs::create_dir(&host_home).unwrap();
+    let success = ClaudeCodeStandIn::new(&ClaudeCodeScript::response());
+    let refused = ClaudeKeyFailure::Unauthorized.stand_in();
+    let program = SignInProgram::with_step(
+        false,
+        &format!(
+            "case \" $* \" in\n\
+             *' --model fixture/claude '*)\n\
+                 env > {observation};\n\
+                 if [ ! -f \"${{CLAUDE_CONFIG_DIR-}}/signed-in\" ]; then exec {refused} \"$@\"; fi;\n\
+                 ;;\n\
+             esac;\n\
+             exec {success} \"$@\"",
+            observation = quote(observation.to_str().unwrap()),
+            refused = quote(refused.path_directory().join("claude").to_str().unwrap()),
+            success = quote(success.path_directory().join("claude").to_str().unwrap()),
+        ),
+    );
+    fs::copy(
+        program.path_directory().join("claude"),
+        witnesses.path("claude"),
+    )
+    .unwrap();
+    let mut workflow = sign_in_agent_workflow();
+    workflow.as_object_mut().unwrap().remove("requires");
+    workflow["environmentPassthrough"] = json!(["CLAUDE_CONFIG_DIR"]);
+    let records = agent_records(&workflow.to_string()).await;
+    let offer = records.offer_without_source(ROOT);
+    cloud.run_actor(&offer, true);
+    let host_home = host_home.to_str().unwrap();
+    let mut session = connect(
+        &records,
+        &cloud,
+        &witnesses,
+        None,
+        &[("CLAUDE_CONFIG_DIR", host_home)],
+    )
+    .await;
+    session.start(&offer).await;
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_eq!(
+        wait["credential"],
+        json!({"provider": "claude_code", "reason": "refused", "repairers": ["member", "org", "host"]})
+    );
+    assert_eq!(environment(&observation)["CLAUDE_CONFIG_DIR"], host_home);
+
+    complete_sign_in(&session, &sign_ins, GENERATION).await;
+    cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION));
+    let finish = session
+        .until_before_ack_within("execution_finished", Duration::from_secs(60), |frame| {
+            frame["type"] == "execution_finished"
+                && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+        })
+        .await;
+    assert_eq!(
+        finish["payload"]["outcome"]["outcome"], "succeeded",
+        "{finish}"
+    );
+    session.socket.acknowledge(&finish).await.unwrap();
+    let actor_home = actor_sign_in_directory(&session, &program);
+    assert_eq!(
+        environment(&observation)["CLAUDE_CONFIG_DIR"],
+        actor_home.to_str().unwrap()
+    );
+}
+
 fn sign_in_agent_workflow() -> Value {
     json!({
         "schemaVersion": 1,

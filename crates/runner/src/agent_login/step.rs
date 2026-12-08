@@ -598,9 +598,11 @@ fn credential_is_repaired(
     failed: &FailedStepCredential,
     declarations: &[HostDeclarationReadiness],
 ) -> bool {
-    use StepCredentialIdentity::{HostDeclaration, Key, NativeLogin};
+    use StepCredentialIdentity::{HostDeclaration, Key, NativeLogin, Unidentified};
 
     match (current, &failed.identity) {
+        (Unidentified, _) => false,
+        (_, Unidentified) => true,
         (
             NativeLogin { id, generation },
             NativeLogin {
@@ -877,6 +879,13 @@ impl StepCredentialResolver for StepResolver {
                 }
                 if let Some(identity) = identity {
                     answer.identities.insert(provider, identity);
+                } else if picked
+                    .as_ref()
+                    .is_none_or(|pick| pick.source == CredentialPickSource::Host)
+                {
+                    answer
+                        .identities
+                        .insert(provider, StepCredentialIdentity::Unidentified);
                 }
                 if picked.is_some() {
                     answer.outcomes.insert(provider, StepCredentialOutcome::Met);
@@ -1012,6 +1021,12 @@ impl StepCredentialResolver for StepResolver {
 
     fn probe(&self, requirement: &StepCredentialRequirement) -> io::Result<bool> {
         self.probe_candidate(requirement, None)
+    }
+
+    fn probe_secret(&self, key: &str, side: IntegrationAs) -> io::Result<bool> {
+        let tokens = self.tokens.upgrade().ok_or_else(hold_ended)?;
+        self.active_command_epoch()?;
+        Ok(tokens.resolve_secret(key, side)?.secret.is_some())
     }
 
     fn run_has_no_member(&self) -> io::Result<bool> {

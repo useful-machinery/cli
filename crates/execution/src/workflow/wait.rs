@@ -577,21 +577,36 @@ pub fn observe_credential_condition(
     let event = if reset_passed {
         CREDENTIAL_RESET
     } else {
-        let requirement = wait
-            .payload
-            .get(CREDENTIAL_REQUIREMENT)
-            .and_then(|value| StepCredentialRequirement::deserialize(value).ok())
-            .filter(|requirement| Some(requirement.provider) == facts.provider);
-        let Some((resolver, requirement)) = resolver.zip(requirement) else {
+        let Some(resolver) = resolver else {
             return Vec::new();
         };
-        let usable = match wait.payload.get(FAILED_CREDENTIAL) {
-            None => resolver.probe(&requirement),
-            Some(value) => {
-                let Ok(failed) = FailedStepCredential::deserialize(value) else {
-                    return Vec::new();
-                };
-                resolver.probe_repair(&requirement, &failed)
+        let usable = if let Some(key) = facts.secret.as_deref() {
+            use CredentialRepairer::{Member, Org};
+
+            let side = match facts.repairers.as_slice() {
+                [Member] => IntegrationAs::Member,
+                [Org] => IntegrationAs::Org,
+                [Member, Org] | [Org, Member] => IntegrationAs::Any,
+                _ => return Vec::new(),
+            };
+            resolver.probe_secret(key, side)
+        } else {
+            let requirement = wait
+                .payload
+                .get(CREDENTIAL_REQUIREMENT)
+                .and_then(|value| StepCredentialRequirement::deserialize(value).ok())
+                .filter(|requirement| Some(requirement.provider) == facts.provider);
+            let Some(requirement) = requirement else {
+                return Vec::new();
+            };
+            match wait.payload.get(FAILED_CREDENTIAL) {
+                None => resolver.probe(&requirement),
+                Some(value) => {
+                    let Ok(failed) = FailedStepCredential::deserialize(value) else {
+                        return Vec::new();
+                    };
+                    resolver.probe_repair(&requirement, &failed)
+                }
             }
         };
         if !matches!(usable, Ok(true)) {

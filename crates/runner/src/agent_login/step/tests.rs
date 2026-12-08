@@ -852,6 +852,68 @@ async fn an_exhausted_native_login_waits_for_reset_replacement_or_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unidentified_credential_is_repaired_by_a_sign_in_but_not_host_fallback() {
+    use crate::agent_login::setup::SetupOutcome;
+    use useful_execution::CLAUDE_CODE_LOGIN_VARIABLE;
+
+    let fixture = Fixture::with_sign_ins(&[]);
+    fixture.list(&[]);
+    let admission = admit_sign_in_fixture(&fixture, None);
+    let directory = LoginDirectory::beside(&fixture.state_path());
+    let resolver_for = |process| {
+        StepResolver::new(
+            &process,
+            Some(&directory),
+            &AdmittedMode::Unnamed,
+            &admission.tokens,
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let resolver = resolver_for(EnvironmentSnapshot::default());
+    let host = resolver_for(EnvironmentSnapshot::new([(
+        CLAUDE_CODE_LOGIN_VARIABLE,
+        "/host/claude",
+    )]));
+    let mut request = request("agent", CLAUDE_CODE, IntegrationAs::Any);
+    request.requirements[0].declared = false;
+    let initial = resolver.resolve(request.clone()).unwrap();
+    assert!(initial.leases.is_empty());
+    assert!(initial.environment.is_empty());
+    let identity = initial.identities[&CLAUDE_CODE].clone();
+    assert_eq!(identity, StepCredentialIdentity::Unidentified);
+    let failed = FailedStepCredential {
+        identity,
+        failed_at: "2026-12-01T12:00:00Z".into(),
+    };
+    let requirement = &request.requirements[0];
+    assert!(!resolver.probe_repair(requirement, &failed).unwrap());
+    assert!(host.probe(requirement).unwrap());
+    assert!(!host.probe_repair(requirement, &failed).unwrap());
+
+    let mut with_secret = request.clone();
+    with_secret
+        .secrets
+        .push((CLAUDE_CODE_LOGIN_VARIABLE.into(), IntegrationAs::Any));
+    fixture.cloud.answer_secret(
+        CLAUDE_CODE_LOGIN_VARIABLE,
+        IntegrationAs::Any,
+        Ok((IssuedTokenSide::Member, 1)),
+    );
+    let replaced = host.resolve(with_secret).unwrap();
+    assert_eq!(
+        replaced.secret_outcomes[CLAUDE_CODE_LOGIN_VARIABLE],
+        StepCredentialOutcome::Met
+    );
+    assert!(!replaced.identities.contains_key(&CLAUDE_CODE));
+
+    fixture.install_sign_in(1);
+    let setup = resolver.tokens.upgrade().unwrap().setup.upgrade().unwrap();
+    assert!(matches!(setup.run_pass().await, SetupOutcome::Recorded(_)));
+    assert!(resolver.probe_repair(requirement, &failed).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_exhausted_sign_in_gives_way_to_the_organizations_key() {
     assert_sign_in_gives_way_to_the_organizations_key(HarnessLoginOutcome::Exhausted {
         resets_at: None,
@@ -2264,6 +2326,48 @@ fn a_refused_secret_reports_the_later_choice_when_it_becomes_available() {
     assert_eq!(picks[1]["source"], "secret");
     assert_eq!(picks[1]["step"], "second");
     assert_eq!(picks[1]["reason"], "preferred_credential_available");
+}
+
+#[test]
+fn a_secret_probe_detects_a_newly_available_secret_without_recording_a_pick() {
+    let fixture = Fixture::new();
+    let admitted = fixture.admit_in(Some(CredentialMode::Cloud), ASSIGNMENT);
+    let offer = offer_with_grant_tokens(
+        &EnvironmentSnapshot::new([] as [(&str, &str); 0]),
+        None,
+        Some(&admitted.tokens),
+        Vec::new(),
+        Some(CredentialMode::Cloud),
+    );
+    let resolver = offer.commands.step_resolver().unwrap();
+    let tokens = admitted.tokens.step_tokens().unwrap().upgrade().unwrap();
+
+    fixture.cloud.answer_secret(
+        "DEPLOY_KEY",
+        IntegrationAs::Any,
+        Err(SecretFailure::Refused {
+            reason: SecretRefusal::Unauthorized,
+            no_member: false,
+        }),
+    );
+    assert!(
+        !resolver
+            .probe_secret("DEPLOY_KEY", IntegrationAs::Any)
+            .unwrap()
+    );
+    assert!(tokens.picks.snapshot().is_empty());
+
+    fixture.cloud.answer_secret(
+        "DEPLOY_KEY",
+        IntegrationAs::Any,
+        Ok((IssuedTokenSide::Org, 1)),
+    );
+    assert!(
+        resolver
+            .probe_secret("DEPLOY_KEY", IntegrationAs::Any)
+            .unwrap()
+    );
+    assert!(tokens.picks.snapshot().is_empty());
 }
 
 #[test]

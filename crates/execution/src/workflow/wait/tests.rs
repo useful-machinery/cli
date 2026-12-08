@@ -422,6 +422,64 @@ fn a_secret_credential_wait_names_its_key() {
     }
 }
 
+#[test]
+fn a_secret_credential_wait_probes_the_sides_its_repairers_name() {
+    for (repairers, side) in [
+        (&["member"][..], IntegrationAs::Member),
+        (&["org"][..], IntegrationAs::Org),
+        (&["member", "org"][..], IntegrationAs::Any),
+    ] {
+        let wait = WaitRecord::entered(
+            &entered(WaitKind::Credential, "build", "build", None),
+            None,
+            object(json!({"credential": {
+                "secret": "DEPLOY_KEY",
+                "reason": "missing",
+                "repairers": repairers,
+            }})),
+            since(),
+            &ResolvedInputs::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for answer in [Ok(true), Ok(false), Err(std::io::ErrorKind::TimedOut)] {
+            let probe = SecretProbe {
+                answer,
+                requests: Default::default(),
+            };
+            let events = observe_credential_condition(RUN, &wait, since(), Some(&probe));
+            assert_eq!(
+                *probe.requests.lock().unwrap(),
+                [("DEPLOY_KEY".into(), side)]
+            );
+            assert_eq!(events.len(), usize::from(answer == Ok(true)));
+            if let Some(event) = events.first() {
+                assert_eq!(event.event, "credential.usable");
+                assert_eq!(evaluate(&wait.rule, RUN, &wait, &events), Ok(Some(event)));
+            }
+        }
+    }
+}
+
+struct SecretProbe {
+    answer: Result<bool, std::io::ErrorKind>,
+    requests: std::sync::Mutex<Vec<(String, IntegrationAs)>>,
+}
+
+impl StepCredentialResolver for SecretProbe {
+    fn resolve(
+        &self,
+        _: crate::StepCredentialRequest,
+    ) -> std::io::Result<crate::StepCredentialAnswer> {
+        panic!("wait conditions must probe credentials")
+    }
+
+    fn probe_secret(&self, key: &str, side: IntegrationAs) -> std::io::Result<bool> {
+        self.requests.lock().unwrap().push((key.into(), side));
+        self.answer.map_err(Into::into)
+    }
+}
+
 struct CredentialProbe {
     usable: bool,
     identity: Option<StepCredentialIdentity>,
@@ -471,6 +529,46 @@ fn a_missing_credential_wait_probes_the_original_step_requirement() {
             }
         }
         assert!(observe_credential_condition(RUN, &wait, since(), None).is_empty());
+    }
+}
+
+#[test]
+fn a_failed_invocation_with_an_unidentified_credential_observes_a_repair() {
+    let requirement = StepCredentialRequirement {
+        declared: false,
+        ..declared_credential(IntegrationProvider::ClaudeCode)
+    };
+    let wait = credential_wait_for_requirement(
+        requirement.clone(),
+        CredentialWaitReason::Refused,
+        None,
+        CredentialWaitOrigin::Failed(Some(FailedStepCredential {
+            identity: StepCredentialIdentity::Unidentified,
+            failed_at: SINCE.into(),
+        })),
+    );
+    let document = serde_json::to_value(wait).unwrap();
+    assert_valid(&validator("workflow-run-wait-v1.schema.json"), &document);
+    let wait: WaitRecord = serde_json::from_value(document).unwrap();
+    for repaired in [false, true] {
+        let probe = CredentialProbe {
+            usable: true,
+            identity: repaired.then(|| StepCredentialIdentity::NativeLogin {
+                id: "login".into(),
+                generation: 1,
+            }),
+            requests: Default::default(),
+        };
+        let events = observe_credential_condition(RUN, &wait, since(), Some(&probe));
+        assert_eq!(
+            probe.requests.lock().unwrap().as_slice(),
+            std::slice::from_ref(&requirement)
+        );
+        assert_eq!(events.len(), usize::from(repaired));
+        if let Some(event) = events.first() {
+            assert_eq!(event.event, CREDENTIAL_USABLE);
+            assert_eq!(evaluate(&wait.rule, RUN, &wait, &events), Ok(Some(event)));
+        }
     }
 }
 

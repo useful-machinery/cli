@@ -1312,16 +1312,26 @@ pub struct StepCredentialRequest {
     pub retrying_credential_wait: bool,
 }
 
-/// Nonsecret identity of a runner-managed coding-agent credential.
+/// Nonsecret identity of a coding-agent credential the runner offered to a step.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum StepCredentialIdentity {
-    NativeLogin { id: String, generation: u64 },
-    Key { id: String, version: u64 },
-    HostDeclaration { id: String },
+    NativeLogin {
+        id: String,
+        generation: u64,
+    },
+    Key {
+        id: String,
+        version: u64,
+    },
+    HostDeclaration {
+        id: String,
+    },
+    /// The runner could identify no credential for this provider.
+    Unidentified,
 }
 
-/// The verifiable pick of a failed harness invocation and when it failed.
+/// The credential pick of a failed harness invocation and when it failed.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FailedStepCredential {
@@ -1419,6 +1429,11 @@ pub trait StepCredentialResolver: Send + Sync {
 
     /// Check whether a credential would be offered without recording a step's pick.
     fn probe(&self, _requirement: &StepCredentialRequirement) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Check whether a required secret would be offered without recording a step's pick.
+    fn probe_secret(&self, _key: &str, _side: IntegrationAs) -> std::io::Result<bool> {
         Ok(false)
     }
 

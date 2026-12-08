@@ -14,9 +14,10 @@ use tokio::net::UnixListener;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use useful_execution::{
-    FailedStepCredential, HarnessLoginOutcome, IntegrationProvider, StepCredentialAnswer,
-    StepCredentialIdentity, StepCredentialLease, StepCredentialObservation, StepCredentialOutcome,
-    StepCredentialRequest, StepCredentialRequirement, StepCredentialResolver,
+    FailedStepCredential, HarnessLoginOutcome, IntegrationAs, IntegrationProvider,
+    StepCredentialAnswer, StepCredentialIdentity, StepCredentialLease, StepCredentialObservation,
+    StepCredentialOutcome, StepCredentialRequest, StepCredentialRequirement,
+    StepCredentialResolver,
 };
 use zeroize::Zeroizing;
 
@@ -41,6 +42,10 @@ enum CredentialRequest {
         outcome: Option<HarnessLoginOutcome>,
     },
     Probe(StepCredentialRequirement),
+    ProbeSecret {
+        key: String,
+        side: IntegrationAs,
+    },
     RunHasNoMember,
     ProbeRepair {
         requirement: StepCredentialRequirement,
@@ -134,6 +139,13 @@ impl StepCredentialResolver for SocketResolver {
 
     fn probe(&self, requirement: &StepCredentialRequirement) -> io::Result<bool> {
         self.ask(CredentialRequest::Probe(requirement.clone()))
+    }
+
+    fn probe_secret(&self, key: &str, side: IntegrationAs) -> io::Result<bool> {
+        self.ask(CredentialRequest::ProbeSecret {
+            key: key.to_owned(),
+            side,
+        })
     }
 
     fn run_has_no_member(&self) -> io::Result<bool> {
@@ -312,6 +324,10 @@ fn serve_connection(
             .map(|()| CredentialReply::Released(ReleaseAcknowledgement {})),
         CredentialRequest::Probe(requirement) => resolver
             .probe(&requirement)
+            .ok()
+            .map(CredentialReply::Usable),
+        CredentialRequest::ProbeSecret { key, side } => resolver
+            .probe_secret(&key, side)
             .ok()
             .map(CredentialReply::Usable),
         CredentialRequest::RunHasNoMember => resolver
