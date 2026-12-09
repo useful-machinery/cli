@@ -5,17 +5,20 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rustix::process::test_kill_process;
+use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
 use useful_test_support::watchdog::host_scaled_duration;
 
 use super::assignment::{
-    AssignmentSession, complete_records, effect, runner_status, wait_for_step_pid, wire_time,
+    AssignmentSession, complete_records, effect, release_step_gate, runner_status,
+    wait_for_step_pid, wire_time,
 };
 use super::gateway::RunnerWelcome;
 use super::monotonic_now;
 use super::run_records::{RecordReply, RecordRoute, RunRecordStore, TreeFile};
 use super::runner_prune::{assert_pruned, backdate, kept_assignment, kept_boot, prune};
+use super::runner_serve_loop::answer_upgrade;
 use super::runner_tree_wait::{
     ANSWER_CONTROL, QUESTIONS_SCHEMA, QUESTIONS_WORKFLOW, control_from_fixture, control_wait,
     send_control, wait_for_wait,
@@ -147,9 +150,9 @@ impl ReleaseFixture {
 }
 
 pub(super) struct ReleasedRun {
-    workspace: PathBuf,
-    record: Value,
-    wait: Value,
+    pub(super) workspace: PathBuf,
+    pub(super) record: Value,
+    pub(super) wait: Value,
 }
 
 async fn wait_at_external_event(session: &mut AssignmentSession, offer: &Value) -> Value {
@@ -220,7 +223,7 @@ pub(super) fn assignment_numbered(offer: &Value, number: u64) -> Value {
     offer
 }
 
-fn make_directories_removable(directory: &Path) {
+pub(super) fn make_directories_removable(directory: &Path) {
     // The test removes a retained run, including the sealed definition copy.
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
     for entry in fs::read_dir(directory).unwrap() {
@@ -317,7 +320,7 @@ async fn stop_on_reconnect(session: &mut AssignmentSession) {
     session.reconnect_answering("stop").await;
 }
 
-fn terminal_for(offer: &Value, frame: &Value) -> bool {
+pub(super) fn terminal_for(offer: &Value, frame: &Value) -> bool {
     frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
         && matches!(
             frame["type"].as_str(),
@@ -331,12 +334,11 @@ fn terminal_for(offer: &Value, frame: &Value) -> bool {
         )
 }
 
-#[tokio::test]
-async fn a_stop_answer_kills_a_blocking_tree_step_without_finishing() {
-    let temporary = tempfile::tempdir().unwrap();
-    let gate = temporary.path().join("gate");
-    let pid_file = temporary.path().join("pid");
-    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+async fn start_blocking_tree(
+    gate: &Path,
+    pid_file: PathBuf,
+) -> (RunRecordStore, Value, AssignmentSession, Pid) {
+    nix::unistd::mkfifo(gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let records = RunRecordStore::start(&[TreeFile {
         path: ROOT,
         bytes: br#"schemaVersion: 1
@@ -366,6 +368,14 @@ steps:
         .await
         .unwrap();
     assert_eq!(test_kill_process(pid), Ok(()));
+    (records, offer, session, pid)
+}
+
+#[tokio::test]
+async fn a_stop_answer_kills_a_blocking_tree_step_without_finishing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let (_records, offer, mut session, pid) =
+        start_blocking_tree(&temporary.path().join("gate"), temporary.path().join("pid")).await;
 
     stop_on_reconnect(&mut session).await;
     session.wait_for_idle().await;
@@ -379,6 +389,66 @@ steps:
         "{:?}",
         session.observed
     );
+}
+
+#[tokio::test]
+async fn a_tree_run_that_ends_during_a_cloud_outage_holds_its_finish_until_its_final_record_is_stored()
+ {
+    let temporary = tempfile::tempdir().unwrap();
+    let gate = temporary.path().join("gate");
+    let (records, offer, mut session, pid) =
+        start_blocking_tree(&gate, temporary.path().join("pid")).await;
+
+    records.close_record_requests(RecordRoute::Commit, usize::MAX);
+    session.stop_serving_http().await;
+    session.socket.send(Message::Close(None)).await.unwrap();
+    for _ in 0..2 {
+        let stream = session.accept_upgrade().await;
+        answer_upgrade(
+            stream,
+            "503 Service Unavailable",
+            &session.socket.authorization,
+        )
+        .await;
+    }
+    tokio::task::spawn_blocking(move || {
+        release_step_gate(&gate);
+        let _ = super::poll_until(
+            "tree step process to exit",
+            || test_kill_process(pid),
+            |state| *state == Err(rustix::io::Errno::SRCH),
+        );
+    })
+    .await
+    .unwrap();
+
+    session.resume_serving_http();
+    records
+        .wait_for_closed_record_requests(RecordRoute::Commit, 1)
+        .await;
+    session.stop_serving_http().await;
+    session.accept_reconnect_answering("continue").await;
+    assert_eq!(
+        session.hello["payload"]["heldAssignments"],
+        json!([{"assignmentId": offer["payload"]["assignmentId"], "state": "running"}]),
+    );
+    session.flush_observations().await;
+    assert!(
+        session
+            .observed
+            .iter()
+            .all(|frame| !terminal_for(&offer, frame)),
+        "{:?}",
+        session.observed
+    );
+
+    records.resume_record_requests(RecordRoute::Commit);
+    session.finish_tree(&offer, "succeeded").await;
+    records
+        .wait_for_commit("the final record", |commit| {
+            commit.outcome == "stored" && commit.run_state.as_deref() == Some("exited")
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -462,6 +532,53 @@ async fn acknowledges_continuation_ready_and_resumes_the_released_wait_once() {
 }
 
 #[tokio::test]
+async fn a_continued_tree_records_only_the_steps_its_own_assignment_settled() {
+    let fixture = ReleaseFixture::new().await;
+    let mut session = fixture.connect().await;
+    session.start(&fixture.offer).await;
+    let released = released_run(&mut session, &fixture.offer, &fixture.records, "external").await;
+    let next = resume_retained_wait(&fixture, &mut session, &released).await;
+    session.wait_for_idle().await;
+    session.signal_stop();
+    assert!(session.wait_for_exit().await.success());
+
+    let log = fs::read(session.log_path()).unwrap();
+    let records: Vec<_> = complete_records(&log).collect();
+    for (offer, expected_steps) in [
+        (
+            &fixture.offer,
+            [("prepare", 0, None), ("work", 1, Some("prepare.1"))],
+        ),
+        (&next, [("finish", 0, None), ("work", 1, Some("finish.1"))]),
+    ] {
+        let assignment = &offer["payload"]["assignmentId"];
+        let assignment_records = records
+            .iter()
+            .filter(|record| &record["um.assignment.id"] == assignment);
+        let run = assignment_records
+            .clone()
+            .find(|record| record["event.name"] == "runner.run")
+            .unwrap_or_else(|| panic!("missing runner.run for assignment {assignment}"));
+        let span_id = run["span_id"].as_str().unwrap();
+        let mut steps: Vec<_> = assignment_records
+            .filter(|record| record["event.name"] == "runner.tree_step")
+            .map(|record| {
+                assert_eq!(record["parent_span_id"], span_id, "{record}");
+                (
+                    record["um.step.id"].as_str().unwrap(),
+                    record["um.tree.run_depth"].as_u64().unwrap(),
+                    record
+                        .get("um.tree.run_path")
+                        .map(|path| path.as_str().unwrap()),
+                )
+            })
+            .collect();
+        steps.sort_unstable();
+        assert_eq!(steps, expected_steps, "assignment {assignment}");
+    }
+}
+
+#[tokio::test]
 async fn a_claimed_continuation_workspace_survives_the_kept_run_pass() {
     let fixture = ReleaseFixture::new().await;
     let mut session = fixture.connect().await;
@@ -501,7 +618,7 @@ async fn resume_retained_wait(
     fixture: &ReleaseFixture,
     session: &mut AssignmentSession,
     released: &ReleasedRun,
-) {
+) -> Value {
     let next = continuation_offer(&fixture.offer, released, 20);
 
     session
@@ -529,6 +646,7 @@ async fn resume_retained_wait(
     apply_wait_event(session, &next, &wait).await;
     finish_landed(session, &next).await;
     assert_eq!(fixture.calls(), "prepare\nfinish\n");
+    next
 }
 
 #[tokio::test]
@@ -601,7 +719,7 @@ fn handover_offer(prior: &Value, released: &ReleasedRun) -> Value {
     handover_from(prior, &released.record, 20, &["finish"])
 }
 
-fn handover_from(prior: &Value, record: &Value, number: u64, steps: &[&str]) -> Value {
+pub(super) fn handover_from(prior: &Value, record: &Value, number: u64, steps: &[&str]) -> Value {
     let fixture: Value = serde_json::from_str(HANDOVER_OFFER).unwrap();
     let mut handover = fixture["payload"]["handover"].clone();
     let earlier = &prior["payload"];
@@ -1811,6 +1929,58 @@ async fn handover_rebuilds_the_workspace_before_the_requested_step() {
             .records
             .stored_run(&latest_record(&fixture.records, &next))["attempts"],
         2
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_workspace_rebuild_cannot_open_the_runner_sign_in_directory() {
+    const WORKSPACE: &str = r#"    workspace:
+      type: new
+      rebuild:
+        environmentPassthrough: [TREE_HANDOVER_CALLS]
+        argv:
+          - sh
+          - -ec
+          - |
+            IFS= read -r sign_ins < "$TREE_HANDOVER_CALLS.sign-ins-path"
+            ls -A "$sign_ins" > "$TREE_HANDOVER_CALLS.listing"
+            printf baseedited > file
+"#;
+    let workflow = std::str::from_utf8(HANDOVER_REBUILD).unwrap().replacen(
+        "    workspace: new\n",
+        WORKSPACE,
+        1,
+    );
+    let fixture = ReleaseFixture::single_workflow(workflow.as_bytes()).await;
+    let mut session = fixture.connect().await;
+    session.start(&fixture.offer).await;
+    session.finish_tree(&fixture.offer, "failed").await;
+    let record = latest_record(&fixture.records, &fixture.offer);
+    assert_eq!(fixture.calls(), "checkout\nedit\ntest\n");
+    fs::write(fixture.calls.with_extension("ready"), b"").unwrap();
+
+    let next = handover_from(&fixture.offer, &record, 20, &["test"]);
+    fixture.records.authorize_restore(&next, &record);
+    session.restart().await;
+    let sign_ins = session
+        .state_directory()
+        .join(".runner-agent-login/sign-ins");
+    fs::create_dir_all(&sign_ins).unwrap();
+    fs::write(sign_ins.join("fixture-sign-in"), b"synthetic").unwrap();
+    fs::write(
+        fixture.calls.with_extension("sign-ins-path"),
+        format!("{}\n", sign_ins.display()),
+    )
+    .unwrap();
+
+    session.start_numbered(&next, 21).await;
+    session.finish_tree(&next, "succeeded").await;
+    assert_eq!(fixture.calls(), "checkout\nedit\ntest\ntest\nnotify\n");
+    assert_eq!(
+        fs::read_to_string(fixture.calls.with_extension("listing")).unwrap(),
+        "",
+        "sign-in visibility during a workspace rebuild"
     );
 }
 

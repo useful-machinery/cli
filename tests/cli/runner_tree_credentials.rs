@@ -23,7 +23,10 @@ use super::run;
 use super::run_records::{RunRecordStore, TreeFile};
 use super::runner_agent_login::{clear_service_credentials, private_json_answer};
 use super::runner_grant_tokens::{issued, wait_for_token};
-use super::runner_tree_handover::{continuation_offer, released_run};
+use super::runner_login_check::codex_failed_turn;
+use super::runner_tree_handover::{
+    continuation_offer, handover_from, make_directories_removable, released_run,
+};
 use super::runner_tree_wait::{control_wait, send_control, wait_for_wait};
 use super::sign_in::{
     CODE, CodexDeviceProgram, DeviceOutcome, GENERATION, RENEWAL_ID, SESSION_ID, SignInCloud,
@@ -96,6 +99,7 @@ struct CloudState {
     github: Option<GithubReply>,
     github_member: Option<GithubReply>,
     jira_connected: bool,
+    deploy_key: DeployKeyReply,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +117,34 @@ enum TokenFailureReply {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Default)]
+enum DeployKeyReply {
+    #[default]
+    Unauthorized,
+    Refused(&'static str),
+    Issued,
+}
+
+impl DeployKeyReply {
+    fn answer(self, side: &str) -> RunnerHttpReply {
+        match self {
+            Self::Unauthorized => credential_refusal("unauthorized"),
+            Self::Refused(fixture) => {
+                source_response("409 Conflict", serde_json::from_str(fixture).unwrap()).into()
+            }
+            Self::Issued => {
+                let mut issued: Value = serde_json::from_str(include_str!(
+                    "../fixtures/runner-credential-secret/v1/issued.json"
+                ))
+                .unwrap();
+                issued["side"] = if side == "any" { "org" } else { side }.into();
+                issued["expiresAt"] = wire_time(time::Duration::hours(1)).into();
+                ok(&issued)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum GithubReply {
     Issued {
@@ -120,8 +152,9 @@ enum GithubReply {
         generation: u64,
         refresh_after_seconds: u64,
     },
-    NeedsAttention,
+    NeedsAttention(&'static str),
     NeedsAttentionNoMember,
+    NoMember,
     Revoked,
     Unauthorized,
     Unavailable,
@@ -233,7 +266,7 @@ impl Cloud {
                 let side = body["side"].as_str().unwrap();
                 assert!(matches!(side, "any" | "member" | "org"), "{body}");
                 match (body["key"].as_str(), body["provider"].as_str()) {
-                    (Some("DEPLOY_KEY"), None) => credential_refusal("unauthorized"),
+                    (Some("DEPLOY_KEY"), None) => state.deploy_key.answer(side),
                     (None, Some(provider @ ("anthropic" | "openai"))) => {
                         coding_agent_key_answer(&state, provider, side)
                     }
@@ -289,11 +322,11 @@ impl Cloud {
                         time::Duration::hours(1),
                         refresh_after_seconds,
                     ),
-                    ("github", Some(GithubReply::NeedsAttention)) => source_response(
+                    ("github", Some(GithubReply::NeedsAttention(reason))) => source_response(
                         "409 Conflict",
                         json!({
                             "schemaVersion": 2, "reason": "needs_attention",
-                            "credentialReason": "expired",
+                            "credentialReason": reason,
                         }),
                     )
                     .into(),
@@ -307,6 +340,14 @@ impl Cloud {
                         )
                         .into()
                     }
+                    ("github", Some(GithubReply::NoMember)) => source_response(
+                        "409 Conflict",
+                        serde_json::from_str(include_str!(
+                            "../fixtures/runner-credential-token/v1/refusal-no_member.json"
+                        ))
+                        .unwrap(),
+                    )
+                    .into(),
                     ("github", Some(GithubReply::Revoked)) => source_response(
                         "409 Conflict",
                         json!({"schemaVersion": 2, "reason": "revoked"}),
@@ -401,12 +442,12 @@ fn coding_agent_key_answer(state: &CloudState, provider: &str, side: &str) -> Ru
     } else {
         &[side]
     };
+    let member_key_set_aside =
+        state.member_key_needs_attention && matches!(provider, "anthropic" | "openai");
     let key = sides
         .iter()
         .copied()
-        .filter(|&side| {
-            !(state.member_key_needs_attention && provider == "anthropic" && side == "member")
-        })
+        .filter(|&side| !(member_key_set_aside && side == "member"))
         .find_map(|side| {
             state
                 .coding_agent_keys
@@ -430,8 +471,7 @@ fn coding_agent_key_answer(state: &CloudState, provider: &str, side: &str) -> Ru
         .into();
     }
     // Cloud says why it set the member's key aside once a failure of it is recorded.
-    let set_aside = state.member_key_needs_attention
-        && provider == "anthropic"
+    let set_aside = member_key_set_aside
         && side == "member"
         && state.coding_agent_keys.contains_key(&(provider, side));
     let refusal = if set_aside {
@@ -710,6 +750,76 @@ async fn observed_tree(names: &[&str], configure: impl FnOnce(&mut Value)) -> Ru
     root["name"] = "observeCredentials".into();
     configure(&mut root);
     records(&[(ROOT, root)]).await
+}
+
+async fn wait_for_credential_requests(
+    cloud: &Cloud,
+    offer: &Value,
+    route: &'static str,
+    count: usize,
+) {
+    let cloud = cloud.clone();
+    let assignment = offer["payload"]["assignmentId"].clone();
+    tokio::task::spawn_blocking(move || {
+        poll_until(
+            &format!("{count} requests to {route} from the waiting assignment"),
+            || cloud.requests(route),
+            |requests| {
+                requests
+                    .iter()
+                    .filter(|request| request["assignmentId"] == assignment)
+                    .count()
+                    >= count
+            },
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_unset_offer_keeps_its_runner_at_a_missing_github_wait_and_a_retry_continues_it() {
+    let cloud = Cloud::with_github(GithubReply::Revoked);
+    let records = observed_tree(GITHUB_NAMES, |root| {
+        root["requires"]["integrations"]["github"] = json!({});
+    })
+    .await;
+    let offer = records.offer_without_source(ROOT);
+    let witnesses = Witnesses::new();
+    let observation = witnesses.path("before");
+    let mut session = connect(&records, &cloud, &witnesses, None, &[]).await;
+    session.start(&offer).await;
+
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_eq!(
+        wait["credential"]["requirements"],
+        json!([{"provider": "github", "met": false, "reason": "missing", "repairers": ["member", "org", "host"]}]),
+        "{wait}"
+    );
+    assert!(wait.get("release").is_none(), "{wait}");
+    assert!(!observation.exists());
+
+    // Assignment setup and step resolution each ask once before the first wait probe.
+    wait_for_credential_requests(&cloud, &offer, ACCESS_TOKEN, 3).await;
+    cloud.github(grant());
+    let applied = send_control(
+        &mut session,
+        &offer,
+        4,
+        json!({"kind": "retry", "wait": control_wait(&wait)}),
+    )
+    .await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+    session.finish_tree(&offer, "succeeded").await;
+    assert_eq!(environment(&observation)["GH_TOKEN"], github_token(1));
+    assert!(
+        session
+            .observed
+            .iter()
+            .all(|frame| frame["type"] != "execution_released"),
+        "{:?}",
+        session.observed
+    );
 }
 
 #[tokio::test]
@@ -1344,9 +1454,20 @@ fn codex_sign_in_directory(session: &AssignmentSession) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn runner_step_view_hides_another_actors_claude_sign_in() {
-    // SC-SIGNIN-11
+struct ClaudeStepView {
+    session: AssignmentSession,
+    cloud: Cloud,
+    witnesses: Witnesses,
+    directory: PathBuf,
+    _program: SignInProgram,
+    _stand_in: ClaudeCodeStandIn,
+}
+
+#[cfg(target_os = "linux")]
+async fn claude_step_view<const N: usize>(
+    primary: &RunRecordStore,
+    alternatives: [&RunRecordStore; N],
+) -> ClaudeStepView {
     let sign_ins = SignInCloud::starting();
     let cloud = Cloud::default();
     cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
@@ -1357,12 +1478,21 @@ async fn runner_step_view_hides_another_actors_claude_sign_in() {
     let program = SignInProgram::with_step(
         false,
         &format!(
-            "env > {observation};\n\
-             if has_sign_in; then\n\
-                 printf 'LOGIN_MARKER=present\\n' >> {observation};\n\
-             fi;\n\
-             exec {stand_in} \"$@\"",
+            r#"
+            env > {observation} || exit 1
+            if has_sign_in; then
+                printf 'LOGIN_MARKER=present\n' >> {observation} || exit 1
+            fi
+            {{ IFS= read -r sign_ins; IFS= read -r ada; }} < {paths} || exit 1
+            ls -A "$sign_ins" > {listing} || exit 1
+            if cat "$ada/signed-in" > /dev/null 2>&1; then
+                printf 'login-marker-readable\n' >> {listing} || exit 1
+            fi
+            exec {stand_in} "$@"
+            "#,
             observation = quote(observation.to_str().unwrap()),
+            paths = quote(witnesses.path("after").to_str().unwrap()),
+            listing = quote(witnesses.path("agent-view").to_str().unwrap()),
             stand_in = quote(stand_in.path_directory().join("claude").to_str().unwrap()),
         ),
     );
@@ -1372,6 +1502,36 @@ async fn runner_step_view_hides_another_actors_claude_sign_in() {
     )
     .unwrap();
 
+    let routes = sign_in_tree_routes(primary, alternatives);
+    let session = connect_with_routes(routes, &cloud, &witnesses, Some("cloud"), &[]).await;
+    complete_sign_in(&session, &sign_ins, GENERATION).await;
+    let directory = actor_sign_in_directory(&session, &program);
+    assert!(directory.join("signed-in").is_file());
+    let pid = program.login_parent();
+    assert!(Path::new("/proc").join(pid.to_string()).exists());
+    fs::write(
+        witnesses.path("after"),
+        format!(
+            "{}\n{}\n{pid}\n",
+            directory.parent().unwrap().display(),
+            directory.display()
+        ),
+    )
+    .unwrap();
+    ClaudeStepView {
+        session,
+        cloud,
+        witnesses,
+        directory,
+        _program: program,
+        _stand_in: stand_in,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runner_step_view_hides_another_actors_claude_sign_in() {
+    // SC-SIGNIN-11
     let mut bob = observer(
         "TREE_CREDENTIAL_BEFORE",
         &[
@@ -1398,39 +1558,189 @@ async fn runner_step_view_hides_another_actors_claude_sign_in() {
     let bob_records = records(&[(ROOT, bob)]).await;
     let ada_records = agent_records(&sign_in_agent_workflow().to_string()).await;
     let mode = Some("cloud");
-    let routes = sign_in_tree_routes(&ada_records, [&bob_records]);
-    let mut session = connect_with_routes(routes, &cloud, &witnesses, mode, &[]).await;
-    complete_sign_in(&session, &sign_ins, GENERATION).await;
-    let directory = actor_sign_in_directory(&session, &program);
-    assert!(directory.join("signed-in").is_file());
-    let pid = program.login_parent();
-    assert!(Path::new("/proc").join(pid.to_string()).exists());
-    fs::write(
-        witnesses.path("after"),
-        format!(
-            "{}\n{}\n{pid}\n",
-            directory.parent().unwrap().display(),
-            directory.display()
-        ),
-    )
-    .unwrap();
+    let mut view = claude_step_view(&ada_records, [&bob_records]).await;
 
     let bob = offer_in_mode(bob_records.numbered_offer_without_source(ROOT, 100), mode);
-    session.start_numbered(&bob, 101).await;
-    session.finish_tree(&bob, "succeeded").await;
+    view.session.start_numbered(&bob, 101).await;
+    view.session.finish_tree(&bob, "succeeded").await;
     assert!(
-        cloud
+        view.cloud
             .requests(SIGN_IN)
             .iter()
             .any(|request| { request["assignmentId"] == bob["payload"]["assignmentId"] })
     );
-    assert_eq!(fs::read_to_string(witnesses.path("before")).unwrap(), "");
+    assert_eq!(
+        fs::read_to_string(view.witnesses.path("before")).unwrap(),
+        ""
+    );
 
     let ada = offer_in_mode(ada_records.numbered_offer_without_source(ROOT, 200), mode);
+    view.cloud.step_sign_in(&ada, StepSignIn::Ada(GENERATION));
+    view.session.start_numbered(&ada, 201).await;
+    view.session.finish_tree(&ada, "succeeded").await;
+    assert_step_sign_in(
+        &view.witnesses.path("release"),
+        view.directory.to_str().unwrap(),
+        None,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runner_step_view_hides_another_actors_sign_in_from_an_agent_step() {
+    let records = agent_records(&sign_in_agent_workflow().to_string()).await;
+    let mut view = claude_step_view(&records, []).await;
+    let bob = offer_in_mode(
+        records.numbered_offer_without_source(ROOT, 100),
+        Some("cloud"),
+    );
+    view.session.start_numbered(&bob, 101).await;
+    view.session.finish_tree(&bob, "succeeded").await;
+
+    assert_eq!(
+        fs::read_to_string(view.witnesses.path("agent-view")).unwrap(),
+        ""
+    );
+    assert_step_sign_in(
+        &view.witnesses.path("release"),
+        view.directory.to_str().unwrap(),
+        Some(&coding_agent_key_material("anthropic", 2)),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runner_step_view_survives_unmounting_and_a_nested_namespace() {
+    let mut workflow = observer("TREE_CREDENTIAL_BEFORE", &["TREE_CREDENTIAL_AFTER"], false);
+    workflow["name"] = "observeSignInIsolationAfterUnmounting".into();
+    workflow["requires"] = json!({"integrations": {"claude_code": {"as": "any"}}});
+    workflow["steps"]["observe"]["command"]["argv"][2] = json!(
+        r#"
+        python3 -I -c '
+import ctypes
+import json
+import os
+from pathlib import Path
+from sys import argv
+
+paths, witness = map(Path, argv[1:])
+sign_ins, ada, _ = paths.read_text().splitlines()
+libc = ctypes.CDLL(None, use_errno=True)
+MNT_DETACH = 2
+CLONE_NEWNS, CLONE_NEWUSER = 0x00020000, 0x10000000
+
+def view_after_unmounting():
+    unmounted = libc.umount2(os.fsencode(sign_ins), MNT_DETACH) == 0
+    try:
+        Path(ada, "signed-in").read_bytes()
+    except (FileNotFoundError, PermissionError):
+        readable = False
+    else:
+        readable = True
+    return {"unmounted": unmounted, "listing": sorted(os.listdir(sign_ins)), "readable": readable}
+
+seen = {"step": view_after_unmounting()}
+# Keep the step identity so the process can still write its witness.
+uid, gid = os.getuid(), os.getgid()
+if libc.unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0:
+    Path("/proc/self/setgroups").write_text("deny")
+    Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1")
+    Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1")
+    seen["nested"] = view_after_unmounting()
+witness.write_text(json.dumps(seen))
+        ' "$TREE_CREDENTIAL_AFTER" "$TREE_CREDENTIAL_BEFORE"
+        "#
+    );
+    let bob_records = records(&[(ROOT, workflow)]).await;
+    let ada_records = agent_records(&sign_in_agent_workflow().to_string()).await;
+    let mut view = claude_step_view(&ada_records, [&bob_records]).await;
+    let bob = offer_in_mode(
+        bob_records.numbered_offer_without_source(ROOT, 100),
+        Some("cloud"),
+    );
+    view.session.start_numbered(&bob, 101).await;
+    view.session.finish_tree(&bob, "succeeded").await;
+
+    let seen: Value =
+        serde_json::from_slice(&fs::read(view.witnesses.path("before")).unwrap()).unwrap();
+    let hidden = json!({"unmounted": false, "listing": [], "readable": false});
+    assert_eq!(seen, json!({"step": hidden, "nested": hidden}));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn runner_step_view_gives_a_step_only_its_actors_codex_sign_in() {
+    let sign_ins = SignInCloud::session("codex", "device_code");
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
+    cloud.coding_agent_key("openai", "org", ORG_AGENT_KEY, 2);
+    let witnesses = Witnesses::new();
+    let program = CodexDeviceProgram::new(DeviceOutcome::SignedIn);
+    fs::copy(
+        program.path_directory().join("codex"),
+        witnesses.path("codex"),
+    )
+    .unwrap();
+
+    let workflow = json!({
+        "schemaVersion": 1,
+        "name": "observeCodexSignInView",
+        "requires": {"integrations": {"codex": {"as": "any"}}},
+        "environmentPassthrough": [
+            "TREE_CREDENTIAL_BEFORE", "TREE_CREDENTIAL_AFTER", "TREE_CREDENTIAL_RELEASE"
+        ],
+        "steps": {"observe": {"kind": "cmd", "command": {"argv": ["sh", "-ec", r#"
+            { IFS= read -r sign_ins; IFS= read -r ada; } < "$TREE_CREDENTIAL_AFTER"
+            ls -A "$sign_ins" > "$TREE_CREDENTIAL_BEFORE"
+            if [ "$CODEX_HOME" = "$ada" ]; then
+                printf 'written by the step\n' > "$CODEX_HOME/step-write"
+            else
+                if cat "$ada/auth.json" > /dev/null 2>&1; then
+                    printf 'other-sign-in-readable\n' >> "$TREE_CREDENTIAL_BEFORE"
+                fi
+                cat "$CODEX_HOME/auth.json" > "$TREE_CREDENTIAL_RELEASE"
+            fi
+        "#]}}}
+    });
+    let records = records(&[(ROOT, workflow)]).await;
+    let mode = Some("cloud");
+    let mut session = connect(&records, &cloud, &witnesses, mode, &[]).await;
+    complete_codex_sign_in(&session, &sign_ins, &program).await;
+    let sign_in = codex_sign_in_directory(&session);
+    assert!(sign_in.join("auth.json").is_file());
+    fs::write(
+        witnesses.path("after"),
+        format!(
+            "{}\n{}\n",
+            sign_in.parent().unwrap().display(),
+            sign_in.display()
+        ),
+    )
+    .unwrap();
+
+    let bob = offer_in_mode(records.numbered_offer_without_source(ROOT, 100), mode);
+    session.start_numbered(&bob, 101).await;
+    session.finish_tree(&bob, "succeeded").await;
+    assert_eq!(fs::read_to_string(witnesses.path("before")).unwrap(), "");
+    let bob_auth: Value =
+        serde_json::from_slice(&fs::read(witnesses.path("release")).unwrap()).unwrap();
+    assert_eq!(
+        bob_auth,
+        json!({"OPENAI_API_KEY": coding_agent_key_material("openai", 2)})
+    );
+
+    let ada = offer_in_mode(records.numbered_offer_without_source(ROOT, 200), mode);
     cloud.step_sign_in(&ada, StepSignIn::Ada(GENERATION));
     session.start_numbered(&ada, 201).await;
     session.finish_tree(&ada, "succeeded").await;
-    assert_step_sign_in(&observation, directory.to_str().unwrap(), None);
+    assert_eq!(
+        fs::read_to_string(witnesses.path("before")).unwrap(),
+        format!("{SESSION_ID}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(sign_in.join("step-write")).unwrap(),
+        "written by the step\n"
+    );
 }
 
 #[tokio::test]
@@ -1679,6 +1989,142 @@ async fn a_kept_credential_wait_continues_when_its_actor_signs_in() {
     assert_eq!(
         environment(&observation)["CLAUDE_CONFIG_DIR"],
         actor_home.to_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_kept_exhausted_wait_continues_once_its_reported_reset_has_passed() {
+    for (member, repairers) in [
+        (true, &["member", "org", "host"][..]),
+        (false, &["org", "host"][..]),
+    ] {
+        let cloud = Cloud::default();
+        let witnesses = Witnesses::new();
+        let launches = witnesses.path("launches");
+        let exhausted = ClaudeKeyFailure::UsageLimit.stand_in();
+        let success = ClaudeCodeStandIn::new(&ClaudeCodeScript::response());
+        fs::write(
+            witnesses.path("claude"),
+            format!(
+                r#"#!/bin/sh
+program={success}
+case " $* " in
+    *' --model fixture/claude '*)
+        if [ ! -f {launches} ]; then program={exhausted}; fi
+        printf '%s\n' launch >> {launches} || exit 1
+        ;;
+esac
+exec "$program" "$@"
+"#,
+                launches = quote(launches.to_str().unwrap()),
+                exhausted = quote(exhausted.path_directory().join("claude").to_str().unwrap()),
+                success = quote(success.path_directory().join("claude").to_str().unwrap()),
+            ),
+        )
+        .unwrap();
+        let records = agent_records(&sign_in_agent_workflow().to_string()).await;
+        let offer = records.offer_without_source(ROOT);
+        cloud.run_actor(&offer, member);
+        if !member {
+            cloud.step_sign_in(&offer, StepSignIn::NoMember);
+        }
+        let mut session = connect(
+            &records,
+            &cloud,
+            &witnesses,
+            None,
+            &[("CLAUDE_CODE_OAUTH_TOKEN", "host-sign-in")],
+        )
+        .await;
+        session.start(&offer).await;
+        let wait = wait_for_wait(&mut session, &offer, "credential").await;
+        assert_eq!(
+            wait["credential"]["requirements"],
+            json!([{
+                "provider": "claude_code", "met": false, "reason": "exhausted",
+                "resetsAt": "2025-10-24T20:00:00Z", "repairers": repairers,
+            }]),
+            "{wait}"
+        );
+        assert!(wait.get("release").is_none(), "{wait}");
+
+        session.finish_tree(&offer, "succeeded").await;
+        assert_eq!(fs::read_to_string(&launches).unwrap().lines().count(), 2);
+        assert!(
+            session
+                .observed
+                .iter()
+                .all(|frame| frame["type"] != "execution_released"),
+            "{:?}",
+            session.observed
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_retry_leases_a_refused_sign_in_again() {
+    let sign_ins = SignInCloud::starting();
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
+    let witnesses = Witnesses::new();
+    let launches = witnesses.path("launches");
+    let refused = ClaudeKeyFailure::Unauthorized.stand_in();
+    let success = ClaudeCodeStandIn::new(&ClaudeCodeScript::response());
+    let program = SignInProgram::with_step(
+        false,
+        &format!(
+            r#"
+program={success}
+if [ ! -f {launches} ]; then program={refused}; fi
+printf '%s\n' "${{CLAUDE_CONFIG_DIR-}}" >> {launches} || exit 1
+exec "$program" "$@"
+"#,
+            launches = quote(launches.to_str().unwrap()),
+            refused = quote(refused.path_directory().join("claude").to_str().unwrap()),
+            success = quote(success.path_directory().join("claude").to_str().unwrap()),
+        ),
+    );
+    fs::copy(
+        program.path_directory().join("claude"),
+        witnesses.path("claude"),
+    )
+    .unwrap();
+    let records = agent_records(&sign_in_agent_workflow().to_string()).await;
+    let offer = records.offer_without_source(ROOT);
+    let mut session = connect(&records, &cloud, &witnesses, None, &[]).await;
+    complete_sign_in(&session, &sign_ins, GENERATION).await;
+    let actor_home = actor_sign_in_directory(&session, &program);
+    let actor_home = actor_home.to_str().unwrap();
+    cloud.run_actor(&offer, true);
+    cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION));
+    session.start(&offer).await;
+
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_eq!(
+        wait["credential"]["requirements"][0]["reason"], "refused",
+        "{wait}"
+    );
+    wait_for_credential_requests(&cloud, &offer, SIGN_IN, 2).await;
+    let initial = fs::read_to_string(&launches).unwrap();
+    assert_eq!(initial.lines().collect::<Vec<_>>(), [actor_home]);
+
+    let applied = send_control(
+        &mut session,
+        &offer,
+        4,
+        json!({"kind": "retry", "wait": control_wait(&wait)}),
+    )
+    .await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+    assert_eq!(
+        applied["payload"]["actionOutcome"], "succeeded",
+        "{applied}"
+    );
+    session.finish_tree(&offer, "succeeded").await;
+    let retried = fs::read_to_string(&launches).unwrap();
+    assert_eq!(
+        retried.lines().collect::<Vec<_>>(),
+        [actor_home, actor_home]
     );
 }
 
@@ -2082,8 +2528,8 @@ fn failing_coding_agent(failure: ClaudeKeyFailure) -> (ClaudeCodeStandIn, Witnes
     (claude, witnesses)
 }
 
-async fn coding_agent_failure_records(integration: &str) -> RunRecordStore {
-    let document = json!({
+fn coding_agent_failure_workflow(integration: &str) -> Value {
+    json!({
         "schemaVersion": 1,
         "name": "observeTokenFailure",
         "requires": {"integrations": {integration: {"as": "any"}}},
@@ -2098,8 +2544,6 @@ async fn coding_agent_failure_records(integration: &str) -> RunRecordStore {
             }
         }}
     })
-    .to_string();
-    agent_records(&document).await
 }
 
 async fn observe_coding_agent_token_failure(
@@ -2120,7 +2564,7 @@ async fn observe_coding_agent_token_failure(
     let (claude, witnesses) = failing_coding_agent(failure);
     // The failed step waits for its credential. A retry resolves it again from the same
     // workflow and assignment while the failure's issued key is still held.
-    let records = coding_agent_failure_records(integration).await;
+    let records = agent_records(&coding_agent_failure_workflow(integration).to_string()).await;
     let mode = Some("cloud");
     let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
     let mut session = connect(&records, &cloud, &witnesses, mode, &[]).await;
@@ -2241,11 +2685,52 @@ async fn observe_coding_agent_token_failure(
 }
 
 #[tokio::test]
+async fn an_undeclared_coding_agent_step_waits_rather_than_use_a_stored_key() {
+    let cloud = Cloud::default();
+    cloud.coding_agent_key("anthropic", "member", MEMBER_AGENT_KEY, 3);
+    cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
+    let witnesses = Witnesses::new();
+    let claude = ClaudeCodeStandIn::new(&ClaudeCodeScript::response());
+    fs::copy(
+        claude.path_directory().join("claude"),
+        witnesses.path("claude"),
+    )
+    .unwrap();
+    let mut workflow = sign_in_agent_workflow();
+    workflow.as_object_mut().unwrap().remove("requires");
+    workflow["environmentPassthrough"] = json!(["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"]);
+    let records = agent_records(&workflow.to_string()).await;
+    let mode = Some("cloud");
+    let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
+    cloud.run_actor(&offer, true);
+    let mut session = connect(&records, &cloud, &witnesses, mode, &[]).await;
+    session.start(&offer).await;
+
+    let progress = session
+        .until("a credential wait or execution finish", |frame| {
+            frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+                && (frame["type"] == "execution_finished"
+                    || (frame["type"] == "tree_progress" && frame["payload"]["state"] == "waiting"))
+        })
+        .await;
+    let requests = cloud.requests(SECRET);
+    assert!(requests.is_empty(), "{requests:?}");
+    assert!(claude.launches().is_empty());
+    let wait = &progress["payload"]["wait"];
+    assert_eq!(wait["kind"], "credential", "{progress}");
+    assert_eq!(
+        wait["credential"]["requirements"],
+        json!([{"provider": "claude_code", "met": false, "reason": "missing", "repairers": ["member", "org"]}]),
+        "{wait}"
+    );
+}
+
+#[tokio::test]
 async fn claude_code_key_failure_wait_omits_the_member_when_the_run_has_none() {
     let cloud = Cloud::default();
     cloud.coding_agent_key("anthropic", "org", ORG_AGENT_KEY, 2);
     let (_claude, witnesses) = failing_coding_agent(ClaudeKeyFailure::Unauthorized);
-    let records = coding_agent_failure_records("claude_code").await;
+    let records = agent_records(&coding_agent_failure_workflow("claude_code").to_string()).await;
     let mode = Some("cloud");
     let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
     cloud.step_sign_in(&offer, StepSignIn::NoMember);
@@ -2263,6 +2748,108 @@ async fn claude_code_key_failure_wait_omits_the_member_when_the_run_has_none() {
         json!([{"provider": "claude_code", "met": false, "reason": "refused", "repairers": ["org"]}]),
         "{wait}"
     );
+}
+
+#[tokio::test]
+async fn a_codex_key_failure_is_reported_and_waits_without_a_reset() {
+    let mut workflow = coding_agent_failure_workflow("codex");
+    workflow["environmentPassthrough"] = json!(["CODEX_HOME"]);
+    workflow["agentProfiles"] = json!({"codex": {"harness": {
+        "kind": "codex", "config": {"model": "fixture/codex", "effort": "high"}
+    }}});
+    workflow["steps"]["invoke"]["agent"]["profile"] = "codex".into();
+    let records = agent_records(&workflow.to_string()).await;
+
+    for (error, outcome) in [
+        ("unauthorized", "refused"),
+        ("usageLimitExceeded", "exhausted"),
+    ] {
+        let cloud = Cloud::default();
+        cloud.coding_agent_key("openai", "member", MEMBER_AGENT_KEY, 3);
+        cloud.coding_agent_key("openai", "org", ORG_AGENT_KEY, 2);
+        let codex = CodexStandIn::new(&codex_failed_turn(error));
+        let witnesses = Witnesses::new();
+        fs::copy(
+            codex.path_directory().join("codex"),
+            witnesses.path("codex"),
+        )
+        .unwrap();
+        let mode = Some("cloud");
+        let offer = offer_in_mode(records.offer_without_source(ROOT), mode);
+        let mut session = connect(&records, &cloud, &witnesses, mode, &[]).await;
+        session
+            .offer_and_prepare(&offer, time::Duration::minutes(15))
+            .await;
+        let accepted = session.expect(&offer, "assignment_accepted").await;
+        session.authorize_start(&offer, 2).await;
+        let progress = session
+            .until("a credential wait or execution finish", |frame| {
+                frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+                    && (frame["type"] == "execution_finished"
+                        || (frame["type"] == "tree_progress"
+                            && frame["payload"]["state"] == "waiting"))
+            })
+            .await;
+        let wait = &progress["payload"]["wait"];
+        assert_eq!(wait["kind"], "credential", "{progress}");
+        assert_eq!(
+            wait["credential"]["requirements"],
+            json!([{"provider": "codex", "met": false, "reason": outcome, "repairers": ["member", "org"]}]),
+            "{wait}"
+        );
+
+        let mut report: Value = serde_json::from_str(include_str!(
+            "../fixtures/runner-credential-token-failure/v1/request.json"
+        ))
+        .unwrap();
+        report["bootId"] = accepted["bootId"].clone();
+        report["assignmentId"] = offer["payload"]["assignmentId"].clone();
+        report["tokenId"] = MEMBER_AGENT_KEY.into();
+        report["outcome"] = outcome.into();
+        assert_eq!(cloud.requests(TOKEN_FAILURE), [report]);
+
+        let initial = only_recorded_launch(codex.launches());
+        session
+            .socket
+            .send_frame(&effect(
+                &offer,
+                "run_control",
+                10,
+                json!({
+                    "controlId": format!("rct_{:026}", 10),
+                    "control": {"kind": "retry", "wait": control_wait(wait)}
+                }),
+            ))
+            .await;
+        let again = wait_for_wait(&mut session, &offer, "credential").await;
+        assert_ne!(again["since"], wait["since"], "{again}");
+        let launches = codex.launches();
+        assert_eq!(launches.len(), 2, "{launches:?}");
+        let retried = launches
+            .iter()
+            .find(|launch| launch.directory != initial.directory)
+            .unwrap();
+        for (launch, version) in [(&initial, 3), (retried, 2)] {
+            let home = launch
+                .process
+                .environment
+                .iter()
+                .find_map(|(name, value)| (name == "CODEX_HOME").then_some(Path::new(value)))
+                .unwrap();
+            let auth: Value =
+                serde_json::from_slice(&fs::read(home.join("auth.json")).unwrap()).unwrap();
+            assert_eq!(
+                auth,
+                json!({"OPENAI_API_KEY": coding_agent_key_material("openai", version)})
+            );
+        }
+
+        session.cancel_gracefully(&offer, 20).await;
+        session.finish_tree(&offer, "cancelled").await;
+        session.wait_for_idle().await;
+        session.signal_stop();
+        assert!(session.wait_for_exit().await.success());
+    }
 }
 
 #[tokio::test]
@@ -2733,7 +3320,7 @@ async fn step_github_member_changes_to(member: GithubReply) {
         generation: org_generation,
         refresh_after_seconds: 600,
     });
-    cloud.github_member(GithubReply::NeedsAttention);
+    cloud.github_member(GithubReply::NeedsAttention("expired"));
     let records = step_github_tree().await;
     let witnesses = Witnesses::new();
     let gate = witnesses.path("gate");
@@ -2922,8 +3509,8 @@ async fn wait_for_github_token(path: &Path, generation: u64) {
 #[tokio::test]
 async fn the_installation_file_refreshes_and_revokes_independently_after_promotion() {
     let records = repeated_github_step().await;
-    let cloud = Cloud::with_github(GithubReply::NeedsAttention);
-    cloud.github_member(GithubReply::NeedsAttention);
+    let cloud = Cloud::with_github(GithubReply::NeedsAttention("expired"));
+    cloud.github_member(GithubReply::NeedsAttention("expired"));
     let witnesses = Witnesses::new();
     let gate = witnesses.path("gate");
     make_gate(&gate);
@@ -2991,7 +3578,7 @@ async fn the_installation_file_refreshes_and_revokes_independently_after_promoti
 
 async fn github_demotion_reports(reply: GithubReply, reason: &str) {
     let records = repeated_github_step().await;
-    let cloud = Cloud::with_github(GithubReply::NeedsAttention);
+    let cloud = Cloud::with_github(GithubReply::NeedsAttention("expired"));
     let witnesses = Witnesses::new();
     let gate = witnesses.path("gate");
     make_gate(&gate);
@@ -3054,7 +3641,7 @@ async fn a_demotion_reports_the_cloud_refusal() {
     tokio::join!(
         github_demotion_reports(GithubReply::Unauthorized, "unauthorized"),
         github_demotion_reports(GithubReply::Revoked, "revoked"),
-        github_demotion_reports(GithubReply::NeedsAttention, "needs_attention"),
+        github_demotion_reports(GithubReply::NeedsAttention("expired"), "needs_attention"),
     );
 }
 
@@ -3189,6 +3776,193 @@ async fn cloud_waits_for_the_organization_when_a_github_requirement_has_no_membe
     );
 }
 
+#[tokio::test]
+async fn cloud_refusals_give_provider_and_secret_waits_their_reason_and_repairers() {
+    let records = observed_tree(GITHUB_NAMES, |_| {}).await;
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    for reason in [
+        "expired",
+        "refused",
+        "exhausted",
+        "scope_missing",
+        "unverified_authority",
+    ] {
+        let cloud = Cloud::with_github(GithubReply::NeedsAttention(reason));
+        let wait = credential_wait_before_the_step(&records, &cloud, &offer, &[]).await;
+        assert_eq!(
+            wait["credential"]["requirements"],
+            json!([{"provider": "github", "met": false, "reason": reason, "repairers": ["member", "org"]}]),
+            "{wait}"
+        );
+    }
+
+    for (side, reply, reason, repairers) in [
+        (
+            "member",
+            DeployKeyReply::Unauthorized,
+            "missing",
+            &["member"][..],
+        ),
+        (
+            "any",
+            DeployKeyReply::Unauthorized,
+            "missing",
+            &["member", "org"][..],
+        ),
+        (
+            "any",
+            DeployKeyReply::Refused(include_str!(
+                "../fixtures/runner-credential-secret/v1/refusal-any-no_member.json"
+            )),
+            "missing",
+            &["org"][..],
+        ),
+        (
+            "any",
+            DeployKeyReply::Refused(include_str!(
+                "../fixtures/runner-credential-secret/v1/refusal.json"
+            )),
+            "expired",
+            &["member", "org"][..],
+        ),
+    ] {
+        let records = observed_tree(&[], |root| {
+            root["requires"]["secrets"]["DEPLOY_KEY"] = json!({"as": side});
+        })
+        .await;
+        let cloud = Cloud::default();
+        cloud.0.lock().unwrap().deploy_key = reply;
+        let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+        let wait = credential_wait_before_the_step(&records, &cloud, &offer, &[]).await;
+        assert_eq!(
+            wait["credential"]["requirements"],
+            json!([{"secret": "DEPLOY_KEY", "met": false, "reason": reason, "repairers": repairers}]),
+            "{wait}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_github_requirement_fails_when_the_run_has_no_member() {
+    let records = observed_tree(GITHUB_NAMES, |root| {
+        root["requires"]["integrations"]["github"] = json!({"as": "member"});
+    })
+    .await;
+    let cloud = Cloud::with_github(GithubReply::NoMember);
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    let terminal = session
+        .until("the assignment's failure or credential wait", |frame| {
+            frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+                && (frame["type"] == "execution_finished"
+                    || (frame["type"] == "tree_progress"
+                        && frame["payload"]["wait"]["kind"] == "credential"))
+        })
+        .await;
+    assert_eq!(terminal["type"], "execution_finished", "{terminal}");
+    let outcome = &terminal["payload"]["outcome"];
+    assert_eq!(outcome["outcome"], "failed", "{terminal}");
+    assert_eq!(
+        outcome["primaryIssue"]["detail"]["code"], "credential_unavailable",
+        "{terminal}"
+    );
+    assert_eq!(
+        terminal["payload"]["diagnostic"],
+        json!({"credentialProvider": "github", "credentialCause": "no_member"}),
+        "{terminal}"
+    );
+    assert!(!witnesses.path("before").exists(), "{terminal}");
+}
+
+async fn jira_and_secret_tree(with_github: bool) -> RunRecordStore {
+    observed_tree(&["JIRA_TOKEN", "DEPLOY_KEY"], |root| {
+        root["requires"]["integrations"]["jira-acme"] = json!({"as": "org"});
+        root["requires"]["secrets"]["DEPLOY_KEY"] = json!({"as": "org"});
+        if with_github {
+            root["requires"]["integrations"]["github"] = json!({});
+        }
+        root["steps"]["observe"]["command"]["argv"][2] = json!(
+            r#"printf 'JIRA_TOKEN=%s\nDEPLOY_KEY=%s\n' "$JIRA_TOKEN" "$DEPLOY_KEY" > "$TREE_CREDENTIAL_BEFORE""#
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_credential_wait_lists_every_requirement_and_releases_without_a_host_repairer() {
+    let records = jira_and_secret_tree(true).await;
+    let cloud = Cloud::with_github(grant());
+    cloud
+        .0
+        .lock()
+        .unwrap()
+        .providers
+        .push(provider("jira-acme", "JIRA_TOKEN", "JIRA_TOKEN_FILE"));
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    let wait = released_run(&mut session, &offer, &records, "credential")
+        .await
+        .wait;
+    assert_eq!(wait["step"], json!(["observe"]), "{wait}");
+    assert_eq!(
+        wait["credential"]["requirements"],
+        json!([
+            {"provider": "github", "met": true},
+            {"provider": "jira-acme", "met": false, "reason": "missing", "repairers": ["org"]},
+            {"secret": "DEPLOY_KEY", "met": false, "reason": "missing", "repairers": ["org"]},
+        ]),
+        "{wait}"
+    );
+    assert!(wait.get("release").is_some(), "{wait}");
+    assert!(!witnesses.path("before").exists());
+}
+
+#[tokio::test]
+async fn a_continued_run_holds_its_credential_wait_until_every_requirement_is_provided() {
+    let records = jira_and_secret_tree(false).await;
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().providers =
+        vec![provider("jira-acme", "JIRA_TOKEN", "JIRA_TOKEN_FILE")];
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    let released = released_run(&mut session, &offer, &records, "credential").await;
+
+    cloud.0.lock().unwrap().jira_connected = true;
+    let next = continuation_offer(&offer, &released, 20);
+    session.start_numbered(&next, 21).await;
+    let wait = wait_for_wait(&mut session, &next, "credential").await;
+    assert_eq!(wait["since"], released.wait["since"], "{wait}");
+    assert_eq!(wait["step"], released.wait["step"], "{wait}");
+    assert_eq!(wait["credential"], released.wait["credential"], "{wait}");
+    let assignment = next["payload"]["assignmentId"].clone();
+    wait_for_credential_requests(&cloud, &next, SECRET, 1).await;
+    assert!(!witnesses.path("before").exists());
+
+    cloud.0.lock().unwrap().deploy_key = DeployKeyReply::Issued;
+    let finish = session
+        .until_before_ack_within("execution_finished", Duration::from_secs(60), |frame| {
+            frame["type"] == "execution_finished" && frame["payload"]["assignmentId"] == assignment
+        })
+        .await;
+    assert_eq!(
+        finish["payload"]["outcome"]["outcome"], "succeeded",
+        "{finish}"
+    );
+    session.socket.acknowledge(&finish).await.unwrap();
+    let observed = environment(&witnesses.path("before"));
+    assert_eq!(observed["JIRA_TOKEN"], JIRA_TOKEN);
+    assert_eq!(observed["DEPLOY_KEY"], "test");
+    assert!(!session.observed.iter().any(|frame| {
+        frame["type"] == "execution_released" && frame["payload"]["assignmentId"] == assignment
+    }));
+}
+
 // SC-RUNNERCRED-21
 #[tokio::test]
 async fn an_organization_can_connect_a_listed_provider_while_its_step_waits() {
@@ -3241,6 +4015,85 @@ async fn an_organization_can_connect_a_listed_provider_while_its_step_waits() {
             .requests(ACCESS_TOKEN)
             .iter()
             .all(|request| { request["provider"] == "jira-acme" && request["side"] == "org" })
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_runner_reports_a_released_credential_wait_and_continues_when_it_is_provided()
+{
+    let records = observed_tree(&[], |root| {
+        root["requires"]["integrations"]["jira-acme"] = json!({"as": "org"});
+        root["steps"]["observe"]["command"]["argv"][2] = json!(
+            r#"test -n "$JIRA_TOKEN"
+               test "$(cat "$JIRA_TOKEN_FILE")" = "$JIRA_TOKEN"
+               printf '%s\n' "$JIRA_TOKEN" >> "$TREE_CREDENTIAL_BEFORE""#
+        );
+    })
+    .await;
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().providers =
+        vec![provider("jira-acme", "JIRA_TOKEN", "JIRA_TOKEN_FILE")];
+    let offer = offer_in_mode(records.offer_without_source(ROOT), Some("cloud"));
+    let witnesses = Witnesses::new();
+    let mut session = connect(&records, &cloud, &witnesses, Some("cloud"), &[]).await;
+    session.start(&offer).await;
+    let released = released_run(&mut session, &offer, &records, "credential").await;
+    let next = handover_from(&offer, &released.record, 20, &[]);
+    records.authorize_restore(&next, &released.record);
+
+    session.restart().await;
+    assert_ne!(session.hello["bootId"], released.record["bootId"]);
+    let prior_directory = released.workspace.parent().unwrap();
+    if prior_directory.exists() {
+        make_directories_removable(prior_directory);
+        fs::remove_dir_all(prior_directory).unwrap();
+    }
+    session.start_numbered(&next, 21).await;
+    let wait = wait_for_wait(&mut session, &next, "credential").await;
+    assert_eq!(wait["since"], released.wait["since"], "{wait}");
+    assert_eq!(wait["step"], released.wait["step"], "{wait}");
+    assert_eq!(wait["credential"], released.wait["credential"], "{wait}");
+
+    let assignment = next["payload"]["assignmentId"].clone();
+    tokio::task::spawn_blocking({
+        let cloud = cloud.clone();
+        let assignment = assignment.clone();
+        move || {
+            poll_until(
+                "the replacement's jira-acme access-token request",
+                || cloud.requests(ACCESS_TOKEN),
+                |requests| {
+                    requests.iter().any(|request| {
+                        request["assignmentId"] == assignment && request["provider"] == "jira-acme"
+                    })
+                },
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!witnesses.path("before").exists());
+    cloud.0.lock().unwrap().jira_connected = true;
+
+    let finish = session
+        .until_before_ack_within("execution_finished", Duration::from_secs(60), |frame| {
+            frame["type"] == "execution_finished" && frame["payload"]["assignmentId"] == assignment
+        })
+        .await;
+    assert_eq!(
+        finish["payload"]["outcome"]["outcome"], "succeeded",
+        "{finish}"
+    );
+    session.socket.acknowledge(&finish).await.unwrap();
+    assert!(!session.observed.iter().any(|frame| {
+        frame["type"] == "execution_released" && frame["payload"]["assignmentId"] == assignment
+    }));
+    assert_eq!(
+        fs::read_to_string(witnesses.path("before"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [JIRA_TOKEN]
     );
 }
 

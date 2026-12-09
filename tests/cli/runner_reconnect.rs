@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,14 +12,17 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error, Message, error::ProtocolError};
 use useful_test_support::watchdog::{host_scaled_duration, host_scaled_watchdog};
 
-use super::assignment::{AssignmentFixture, Source, WATCHDOG, cloud_frame, effect, runner_status};
+use super::assignment::{
+    AssignmentFixture, Source, WATCHDOG, cloud_frame, complete_records, effect, runner_status,
+};
 use super::gateway::{
     RunnerMessage, RunnerSession, RunnerWelcome, accept_runner_connection, accept_runner_socket,
     protocol_schema,
 };
 use super::runner_enrollment::{serve_command, write_private_json};
 use super::runner_status::{ServeStatusFixture, enrolled_state_document};
-use super::{http_response, monotonic_now};
+use super::runner_work_root::{assignment_directory, retained_workspace};
+use super::{http_response, monotonic_now, poll_until};
 
 pub(super) struct ServingRunner {
     pub(super) child: Child,
@@ -479,6 +482,75 @@ async fn reconnect_replays_an_unacknowledged_execution_finish_byte_for_byte() {
 }
 
 #[tokio::test]
+async fn a_stop_or_drop_answer_discards_an_unacknowledged_finish() {
+    for answer in ["stop", "drop"] {
+        let fixture = AssignmentFixture::new(false, Source::Available);
+        let offer = &fixture.offer;
+        let assignment_id = &offer["payload"]["assignmentId"];
+        let mut session = fixture.connect(None).await;
+        session.start(offer).await;
+        let finished = |frame: &Value| {
+            frame["type"] == "execution_finished"
+                && frame["payload"]["assignmentId"] == *assignment_id
+        };
+        session
+            .until_before_ack("execution_finished", finished)
+            .await;
+
+        let config: Value =
+            serde_json::from_slice(&fs::read(session.config_path()).unwrap()).unwrap();
+        let control_socket = PathBuf::from(config["controlSocketPath"].as_str().unwrap());
+        tokio::task::spawn_blocking(move || {
+            poll_until(
+                "the runner to hold a finishing assignment",
+                || runner_status(&control_socket),
+                |response| {
+                    response.as_ref().is_ok_and(|response| {
+                        response["outcome"] == "ok"
+                            && response["status"]["assignmentCounts"]["finishing"] == 1
+                    })
+                },
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+
+        let workspace = assignment_directory(&session, offer).join("workspace");
+        assert!(workspace.is_dir(), "finishing assignment has no workspace");
+        session.reconnect_answering(answer).await;
+        assert_eq!(
+            session.hello["payload"]["heldAssignments"],
+            json!([{"assignmentId": assignment_id, "state": "finishing"}]),
+            "reconnect with {answer}"
+        );
+
+        if answer == "stop" {
+            let retained = retained_workspace(&mut session, offer).await;
+            assert_eq!(retained, workspace);
+            assert!(workspace.is_dir(), "stopped assignment lost its workspace");
+        } else {
+            session.wait_for_idle().await;
+            assert!(!workspace.exists(), "dropped assignment kept its workspace");
+        }
+        session.flush_observations().await;
+        assert!(
+            !session.observed.iter().any(finished),
+            "reconnect with {answer} replayed execution_finished"
+        );
+        if answer == "drop" {
+            assert!(
+                !session.observed.iter().any(|frame| {
+                    frame["type"] == "workspace_retention_report"
+                        && frame["payload"]["assignmentId"] == *assignment_id
+                }),
+                "dropped assignment reported workspace retention"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_missing_welcome_abandons_the_socket_without_sending_a_close() {
     let runner = ServingRunner::start().await;
     let mut first = runner.upgrade().await;
@@ -573,6 +645,48 @@ async fn policy_unsupported_and_size_closes_end_the_runner() {
         runner
             .assert_terminal_exit(&format!("Gateway close {code}"))
             .await;
+    }
+}
+
+#[tokio::test]
+async fn a_close_refusing_admission_before_the_welcome_exits_5_once_and_releases_the_boot() {
+    // SC-RUNNERVERSION-1: Cloud refuses admission after hello and before welcome.
+    for code in [CloseCode::Policy, CloseCode::Unsupported, CloseCode::Size] {
+        let mut runner = ServingRunner::start().await;
+        let mut socket = runner.upgrade().await;
+        let opening = hello(&mut socket).await;
+        let boot_directory = runner
+            .config
+            .work_root()
+            .join(opening["bootId"].as_str().unwrap());
+        assert!(
+            boot_directory.is_dir(),
+            "runner did not create its boot directory"
+        );
+        close(&mut socket, Some(code)).await;
+        runner
+            .assert_exit(&format!("pre-welcome Gateway close {code}"), 5)
+            .await;
+        assert!(
+            !boot_directory.exists(),
+            "close {code} left its boot directory"
+        );
+
+        let log = fs::read(runner.config.state_directory().join("logs/runner.log")).unwrap();
+        let records: Vec<_> = complete_records(&log)
+            .filter(|record| record["event.name"] == "runner.gateway_connection")
+            .collect();
+        assert_eq!(
+            records.len(),
+            1,
+            "connection records after close {code}: {records:?}"
+        );
+        let record = &records[0];
+        assert_eq!(
+            record["um.connection.failure_kind"], "terminal_protocol",
+            "{record}"
+        );
+        assert!(record.get("um.connection.backoff_ms").is_none(), "{record}");
     }
 }
 

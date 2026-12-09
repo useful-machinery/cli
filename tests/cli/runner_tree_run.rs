@@ -1,21 +1,24 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rustix::process::test_kill_process;
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::{Value, json};
+use useful_test_support::watchdog::host_scaled_watchdog;
 
 use super::api_test_support::split_request;
 use super::assignment::{
-    AssignmentFixture, AssignmentSession, Source, complete_records, control_exchange,
+    AssignmentFixture, AssignmentSession, Source, WATCHDOG, complete_records, control_exchange,
     control_schema, source_response, wait_for_step_pid, wire_time,
 };
 use super::gateway::RunnerHttpReply;
-use super::poll_until;
 use super::run_records::{RecordReply, RecordRoute, RunRecordStore, TreeFile};
 use super::runner_control_answers::OVERVIEW_REQUEST;
 use super::workflow_mirror::LinearStub;
+use super::{monotonic_now, poll_until};
 
 const WORKFLOW_PATH: &str = "workflow.yaml";
 
@@ -348,10 +351,7 @@ exports:
     assert_eq!(recent["failureCode"], code, "{recent}");
 }
 
-#[tokio::test]
-async fn succeeded_tree_run_can_choose_an_outcome_named_failed() {
-    let records = single_workflow(
-        br#"schemaVersion: 1
+const CHOSEN_OUTCOME_WORKFLOW: &[u8] = br#"schemaVersion: 1
 name: chosenOutcome
 outcomes: [failed, blocked]
 outcome: {from: outputs.report.verdict, onFailure: blocked}
@@ -361,12 +361,73 @@ steps:
     command: {argv: [sh, -ec, 'printf failed > verdict.txt']}
     outputs:
       verdict: {kind: text, from: path, path: verdict.txt}
-"#,
-    )
-    .await;
+"#;
+
+#[tokio::test]
+async fn succeeded_tree_run_can_choose_an_outcome_named_failed() {
+    let records = single_workflow(CHOSEN_OUTCOME_WORKFLOW).await;
     let (mut session, offer) = start_without_source(&records, &[]).await;
     let finish = session.finish_tree(&offer, "succeeded").await;
     assert_eq!(finish["payload"]["chosenOutcome"], "failed", "{finish}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_and_teardown_events_report_the_workflow_name_and_chosen_outcome() {
+    let records = single_workflow(CHOSEN_OUTCOME_WORKFLOW).await;
+    let (mut session, offer) = start_without_source(&records, &[]).await;
+    session.finish_tree(&offer, "succeeded").await;
+    let run = run_event(&session, &offer);
+    assert_eq!(run["um.run.result"], "succeeded", "{run}");
+    assert_eq!(run["um.run.chosen_outcome"], "failed", "{run}");
+    assert_eq!(run["um.workflow.name"], "chosenOutcome", "{run}");
+
+    let log = fs::read(session.log_path()).unwrap();
+    let events: Vec<_> = complete_records(&log)
+        .filter(|event| event["um.assignment.id"] == offer["payload"]["assignmentId"])
+        .collect();
+    let teardown = events
+        .iter()
+        .find(|event| event["event.name"] == "runner.run.teardown")
+        .unwrap_or_else(|| panic!("no teardown record: {events:?}"));
+    assert_eq!(teardown["um.workflow.name"], "chosenOutcome", "{teardown}");
+    assert_eq!(teardown["um.run.chosen_outcome"], "failed", "{teardown}");
+    assert_eq!(teardown["trace_id"], run["trace_id"].as_str().unwrap());
+    assert_eq!(teardown["parent_span_id"], run["span_id"].as_str().unwrap());
+
+    let execution = events
+        .iter()
+        .find(|event| event["event.name"] == "runner.run.execution")
+        .unwrap_or_else(|| panic!("no execution record: {events:?}"));
+    assert_eq!(
+        execution["um.workflow.name"], "chosenOutcome",
+        "{execution}"
+    );
+    assert!(
+        execution["um.tree.first_step_wait_ms"].is_i64(),
+        "{execution}"
+    );
+    assert!(
+        execution.get("um.run.chosen_outcome").is_none(),
+        "{execution}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.get("um.tree.first_step_wait_ms").is_some())
+            .count(),
+        1,
+        "{events:?}"
+    );
+    drop(session);
+
+    let records = single_workflow(REFUSED_CREATE_WORKFLOW.concat().as_bytes()).await;
+    let work = tempfile::tempdir().unwrap();
+    let written = work.path().join("written");
+    let (mut session, offer) =
+        start_without_source(&records, &[("TREE_RUN_WRITTEN", written.as_os_str())]).await;
+    session.finish_tree(&offer, "failed").await;
+    let run = run_event(&session, &offer);
+    assert!(run.get("um.run.chosen_outcome").is_none(), "{run}");
 }
 
 #[tokio::test]
@@ -402,6 +463,11 @@ steps:
     kind: cmd
     command: {argv: [sh, -ec, 'printf ran > "$TREE_RUN_WRITTEN"']}
 "#;
+
+const REFUSED_CREATE_WORKFLOW: [&str; 2] = [
+    WRITE_WITNESS_WORKFLOW,
+    "requires:\n  tools: [useful-test-tree-run-tool-that-does-not-exist]\n",
+];
 
 #[tokio::test]
 async fn a_tree_digest_mismatch_declines_the_assignment_before_running_a_step() {
@@ -597,50 +663,324 @@ exports:
     assert!(finish["payload"].get("exports").is_none(), "{finish}");
 }
 
-#[tokio::test]
-async fn gracefully_cancelling_a_tree_run_reaps_its_blocking_step() {
-    let records = single_workflow(
-        br#"schemaVersion: 1
+const HELD_TREE_WORKFLOW: &[u8] = br#"schemaVersion: 1
 name: cancellableTree
 environmentPassthrough: [TREE_RUN_GATE, TREE_RUN_PID]
 steps:
   block:
     kind: cmd
     command: {argv: [sh, -ec, 'printf "%s\n" "$$" > "$TREE_RUN_PID"; read -r release < "$TREE_RUN_GATE"']}
-"#,
-    )
-    .await;
-    let work = tempfile::tempdir().unwrap();
-    let gate = work.path().join("gate");
-    let pid_file = work.path().join("step-pid");
+"#;
+
+async fn start_held_tree(
+    records: &RunRecordStore,
+    work: &Path,
+    environment: &[(&str, &OsStr)],
+) -> (AssignmentSession, Value, Pid) {
+    let gate = work.join("gate");
+    let pid_file = work.join("step-pid");
     nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
-    let (mut session, offer) = start_without_source(
-        &records,
-        &[
-            ("TREE_RUN_GATE", gate.as_os_str()),
-            ("TREE_RUN_PID", pid_file.as_os_str()),
-        ],
-    )
-    .await;
-    let pid = wait_for_step_pid(&pid_file);
+    let mut environment = environment.to_vec();
+    environment.extend([
+        ("TREE_RUN_GATE", gate.as_os_str()),
+        ("TREE_RUN_PID", pid_file.as_os_str()),
+    ]);
+    let (session, offer) = start_without_source(records, &environment).await;
+    let pid = tokio::task::block_in_place(|| wait_for_step_pid(&pid_file));
     assert_eq!(test_kill_process(pid), Ok(()));
+    (session, offer, pid)
+}
+
+fn wait_for_process_to_disappear(description: &str, pid: Pid) {
+    tokio::task::block_in_place(|| {
+        let _ = poll_until(
+            description,
+            || test_kill_process(pid),
+            |state| *state == Err(rustix::io::Errno::SRCH),
+        );
+    });
+}
+
+fn wait_for_finalizer_marker(path: &Path) {
+    tokio::task::block_in_place(|| {
+        poll_until(
+            &format!("the finalizer to write {}", path.display()),
+            || path.is_file(),
+            |seen| *seen,
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gracefully_cancelling_a_tree_run_reaps_its_blocking_step() {
+    let records = single_workflow(HELD_TREE_WORKFLOW).await;
+    let work = tempfile::tempdir().unwrap();
+    let (mut session, offer, pid) = start_held_tree(&records, work.path(), &[]).await;
 
     session.cancel_gracefully(&offer, 4).await;
     let finish = session.finish_tree(&offer, "cancelled").await;
     assert_eq!(finish["payload"]["outcome"]["reason"], "user_request");
-    let _ = poll_until(
-        "cancelled tree step process to disappear",
-        || test_kill_process(pid),
-        |state| *state == Err(rustix::io::Errno::SRCH),
+    wait_for_process_to_disappear("cancelled tree step process to disappear", pid);
+}
+
+// SC-WFFINALIZE-3
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graceful_cancel_lets_a_tree_finalizer_outlive_the_cancellation_grace() {
+    let records = RunRecordStore::start(&[
+        TreeFile {
+            path: WORKFLOW_PATH,
+            bytes: br#"schemaVersion: 1
+name: parentWithChildCleanup
+environmentPassthrough: [TREE_RUN_GATE, TREE_RUN_PID, TREE_FINALIZER_MARKERS]
+outcomes: [succeeded, failed]
+steps:
+  child:
+    kind: workflow
+    workflow: child.yaml
+    on: {succeeded: exit.succeeded, failed: exit.failed}
+"#,
+            executable: false,
+        },
+        TreeFile {
+            path: "child.yaml",
+            bytes: br#"schemaVersion: 1
+environmentPassthrough: [TREE_RUN_GATE, TREE_RUN_PID, TREE_FINALIZER_MARKERS]
+steps:
+  block:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf "%s\n" "$$" > "$TREE_RUN_PID"; read -r release < "$TREE_RUN_GATE"']}
+finalizers:
+  cleanup:
+    kind: cmd
+    when: [cancelled]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          trap 'printf "TERM\n" >> "$TREE_FINALIZER_MARKERS/signal"' TERM
+          trap 'printf "INT\n" >> "$TREE_FINALIZER_MARKERS/signal"' INT
+          : > "$TREE_FINALIZER_MARKERS/start"
+          for delay in 1 2 3; do sleep 1; done
+          : > "$TREE_FINALIZER_MARKERS/end"
+"#,
+            executable: false,
+        },
+    ])
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let (mut session, offer, _) = start_held_tree(
+        &records,
+        work.path(),
+        &[("TREE_FINALIZER_MARKERS", work.path().as_os_str())],
+    )
+    .await;
+
+    session.cancel_gracefully(&offer, 4).await;
+    wait_for_finalizer_marker(&work.path().join("start"));
+    let finish = session.finish_tree(&offer, "cancelled").await;
+    assert_eq!(
+        finish["payload"]["outcome"]["reason"], "user_request",
+        "{finish}"
     );
+    assert!(work.path().join("end").is_file(), "{finish}");
+    assert!(!work.path().join("signal").exists(), "{finish}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_stops_a_gracefully_cancelled_tree_finalizer_after_the_grace() {
+    let records = single_workflow(
+        br#"schemaVersion: 1
+name: cancellableTreeWithCleanup
+environmentPassthrough: [TREE_RUN_GATE, TREE_RUN_PID, TREE_FINALIZER_MARKERS, TREE_FINALIZER_PID]
+steps:
+  block:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf "%s\n" "$$" > "$TREE_RUN_PID"; read -r release < "$TREE_RUN_GATE"']}
+finalizers:
+  cleanup:
+    kind: cmd
+    when: [cancelled]
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          printf "%s\n" "$$" > "$TREE_FINALIZER_PID"
+          : > "$TREE_FINALIZER_MARKERS/start"
+          sleep 2
+          : > "$TREE_FINALIZER_MARKERS/past-grace"
+          until [ -f "$TREE_FINALIZER_MARKERS/release" ]; do sleep 0.05; done
+          : > "$TREE_FINALIZER_MARKERS/end"
+"#,
+    )
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let pid_file = work.path().join("finalizer-pid");
+    let (mut session, offer, _) = start_held_tree(
+        &records,
+        work.path(),
+        &[
+            ("TREE_FINALIZER_MARKERS", work.path().as_os_str()),
+            ("TREE_FINALIZER_PID", pid_file.as_os_str()),
+        ],
+    )
+    .await;
+
+    session.cancel_gracefully(&offer, 4).await;
+    wait_for_finalizer_marker(&work.path().join("start"));
+    let finalizer_pid = tokio::task::block_in_place(|| wait_for_step_pid(&pid_file));
+    wait_for_finalizer_marker(&work.path().join("past-grace"));
+    session.signal_stop();
+    let interrupted = session
+        .until(
+            "interruption of the assignment during finalization",
+            |frame| {
+                frame["type"] == "execution_interrupted"
+                    && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+            },
+        )
+        .await;
+    assert_eq!(
+        interrupted["payload"]["reason"], "graceful_shutdown",
+        "{interrupted}"
+    );
+    assert_eq!(
+        interrupted["payload"]["terminalOutcome"]["reason"], "runner_shutdown",
+        "{interrupted}"
+    );
+    let exit = session.wait_for_exit().await;
+    assert!(exit.success(), "runner shutdown: {exit}");
+    wait_for_process_to_disappear("stopped tree finalizer process to disappear", finalizer_pid);
+    fs::write(work.path().join("release"), []).unwrap();
+    assert!(!work.path().join("end").exists());
+    assert!(
+        !session.observed.iter().any(|frame| {
+            frame["type"] == "execution_finished"
+                && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+        }),
+        "{:?}",
+        session.observed
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn workflow_processes() -> HashMap<Pid, (Option<Pid>, bool)> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let pid = Pid::from_raw(entry.file_name().to_str()?.parse().ok()?)?;
+            let path = entry.path();
+            let stat = fs::read_to_string(path.join("stat")).ok()?;
+            // After the parenthesized executable name come the state and parent PID.
+            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            let parent = Pid::from_raw(parent.parse().ok()?);
+            let creates_workflow = fs::read(path.join("cmdline")).is_ok_and(|args| {
+                args.split(|&byte| byte == 0).skip(1).take(3).eq([
+                    b"workflow".as_slice(),
+                    b"run",
+                    b"create",
+                ])
+            });
+            Some((pid, (parent, creates_workflow)))
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn workflow_processes() -> HashMap<Pid, (Option<Pid>, bool)> {
+    // A BSD `ps` reads everything after a keyword's `=` as its header, so each column
+    // takes its own `-o`.
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "args="])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = Pid::from_raw(fields.next()?.parse().ok()?)?;
+            let parent = Pid::from_raw(fields.next()?.parse().ok()?);
+            let creates_workflow = fields.skip(1).take(3).eq(["workflow", "run", "create"]);
+            Some((pid, (parent, creates_workflow)))
+        })
+        .collect()
+}
+
+fn tree_create_process(runner_pid: Pid) -> Option<Pid> {
+    let processes = workflow_processes();
+    processes
+        .iter()
+        .find_map(|(&pid, &(parent, creates_workflow))| {
+            (creates_workflow
+                && std::iter::successors(parent, |pid| processes.get(pid)?.0)
+                    .take(processes.len())
+                    .any(|ancestor| ancestor == runner_pid))
+            .then_some(pid)
+        })
+}
+
+struct StoppedTreeProcess(Option<Pid>);
+
+impl Drop for StoppedTreeProcess {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // Let the runner's normal cleanup proceed if the stopped child outlives the test.
+            let _ = kill_process(pid, Signal::CONT);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_process_that_never_accepts_the_cancel_is_killed_at_the_grace() {
+    let records = single_workflow(HELD_TREE_WORKFLOW).await;
+    let work = tempfile::tempdir().unwrap();
+    let (mut session, offer, step_pid) = start_held_tree(&records, work.path(), &[]).await;
+    let create_pid =
+        tree_create_process(session.runner_pid()).expect("runner's workflow run create");
+    kill_process(create_pid, Signal::STOP).unwrap();
+    let mut stopped = StoppedTreeProcess(Some(create_pid));
+
+    let sent_at = monotonic_now();
+    let terminal = host_scaled_watchdog("cancel to reach a terminal frame", WATCHDOG, async {
+        session.cancel_gracefully(&offer, 4).await;
+        session
+            .until("terminal frame for the stopped workflow", |frame| {
+                (frame["type"] == "execution_finished" || frame["type"] == "execution_interrupted")
+                    && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+            })
+            .await
+    })
+    .await;
+    let elapsed = monotonic_now().duration_since(sent_at);
+    let grace = Duration::from_secs(
+        offer["payload"]["executionSpec"]["executionLimits"]["cancellationGraceSeconds"]
+            .as_u64()
+            .unwrap(),
+    );
+    assert!(
+        elapsed >= grace,
+        "terminal frame arrived after {elapsed:?}: {terminal}"
+    );
+    assert_eq!(terminal["type"], "execution_finished", "{terminal}");
+    assert_eq!(
+        terminal["payload"]["outcome"]["outcome"], "cancelled",
+        "{terminal}"
+    );
+    assert_eq!(
+        terminal["payload"]["outcome"]["reason"], "user_request",
+        "{terminal}"
+    );
+    wait_for_process_to_disappear("stopped tree create process to disappear", create_pid);
+    stopped.0 = None;
+    wait_for_process_to_disappear("stopped tree step process to disappear", step_pid);
 }
 
 #[tokio::test]
 async fn a_refused_create_finishes_the_attempt_with_the_refusal_code() {
-    let workflow = format!(
-        "{WRITE_WITNESS_WORKFLOW}requires:\n  tools: [useful-test-tree-run-tool-that-does-not-exist]\n"
-    );
-    let records = single_workflow(workflow.as_bytes()).await;
+    let records = single_workflow(REFUSED_CREATE_WORKFLOW.concat().as_bytes()).await;
     let work = tempfile::tempdir().unwrap();
     let written = work.path().join("written");
     let (mut session, offer) =

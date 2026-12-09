@@ -15,12 +15,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use useful_test_support::watchdog::{host_scaled_timeout, host_scaled_watchdog};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use useful_test_support::watchdog::{
+    host_scaled_duration, host_scaled_timeout, host_scaled_watchdog,
+};
 use useful_test_support::{ScriptedHttpServer, request_header, split_request};
 
 use super::assignment::{
     AssignmentFixture, AssignmentSession, Source, WATCHDOG, cloud_frame, control_exchange,
-    runner_status, wire_time,
+    execution_transitions, release_step_gate, runner_status, wire_time,
 };
 use super::gateway::{
     RunnerHttpReply, RunnerSession, RunnerWelcome, accept_runner_connection_answering,
@@ -36,6 +40,7 @@ use super::runner_enrollment::{
 };
 use super::runner_grant_tokens::issued;
 use super::runner_status::ServeStatusFixture;
+use super::runner_work_root::{ATTEMPT, assignment_directory, retained_workspace_report};
 use super::{
     http_response, http_response_with_headers, json_http_response, monotonic_now, poll_until, run,
 };
@@ -258,7 +263,7 @@ async fn read_upgrade(reader: &mut BufReader<TcpStream>) -> String {
     head
 }
 
-async fn answer_upgrade(stream: TcpStream, status: &str, expected: &HeaderValue) {
+pub(super) async fn answer_upgrade(stream: TcpStream, status: &str, expected: &HeaderValue) {
     host_scaled_watchdog("answer runner upgrade", WATCHDOG, async {
         let mut request = BufReader::new(stream);
         let head = read_upgrade(&mut request).await;
@@ -792,7 +797,207 @@ async fn a_refused_credential_gives_up_an_accepted_assignment() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_workflow_advances_through_a_gateway_outage_and_reports_in_order_after_reconnect() {
+    let files = tempfile::tempdir().unwrap();
+    let gate = files.path().join("hold");
+    let witness = files.path().join("after");
+    nix::unistd::mkfifo(
+        &gate,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let workflow = json!({
+        "schemaVersion": 1,
+        "steps": {
+            "hold": {
+                "kind": "cmd",
+                "command": {"argv": ["sh", "-c", "read -r release < \"$1\"", "hold", gate]}
+            },
+            "after": {
+                "kind": "cmd",
+                "dependsOn": ["hold"],
+                "command": {"argv": ["sh", "-c", ": > \"$1\"", "after", witness]}
+            }
+        }
+    });
+    let fixture = AssignmentFixture::two_invocation_workflow(&workflow.to_string(), false);
+    let offer = &fixture.offer;
+    let mut session = fixture.connect(None).await;
+    let boot_id = session.hello["bootId"].clone();
+    session.start(offer).await;
+    session
+        .expect_matching(offer, "execution_transition", |frame| {
+            let event = &frame["payload"]["workflowEvent"];
+            event["stepId"] == "hold" && event["to"] == "running"
+        })
+        .await;
+    session.flush_observations().await;
+    session.stop_serving_http().await;
+    session.socket.send(Message::Close(None)).await.unwrap();
+
+    for _ in 0..2 {
+        let stream = session.accept_upgrade().await;
+        answer_upgrade(
+            stream,
+            "503 Service Unavailable",
+            &session.socket.authorization,
+        )
+        .await;
+    }
+    tokio::task::spawn_blocking(move || {
+        release_step_gate(&gate);
+        poll_until(
+            "dependent step to run during the outage",
+            || witness.is_file(),
+            |seen| *seen,
+        );
+    })
+    .await
+    .unwrap();
+    let stream = session.accept_upgrade().await;
+    answer_upgrade(
+        stream,
+        "503 Service Unavailable",
+        &session.socket.authorization,
+    )
+    .await;
+    let observed_before_reconnect = session.observed.len();
+
+    session.accept_reconnect_answering("continue").await;
+    assert_eq!(session.hello["bootId"], boot_id);
+    let assignment_id = &offer["payload"]["assignmentId"];
+    assert_eq!(
+        session.hello["payload"]["heldAssignments"],
+        json!([{"assignmentId": assignment_id, "state": "running"}]),
+    );
+    session.finish(offer, "succeeded").await;
+
+    let after_succeeded = |payload: &Value| {
+        let event = &payload["workflowEvent"];
+        payload["assignmentId"] == *assignment_id
+            && event["stepId"] == "after"
+            && event["to"] == "succeeded"
+    };
+    let (before, after) = session.observed.split_at(observed_before_reconnect);
+    assert!(!execution_transitions(before).any(after_succeeded));
+    assert!(execution_transitions(after).any(after_succeeded));
+    let sequences: Vec<_> = execution_transitions(&session.observed)
+        .filter(|payload| payload["assignmentId"] == *assignment_id)
+        .map(|payload| payload["executionEventSequence"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sequences, (1..=sequences.len() as u64).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_runner_refused_on_reconnect_stops_its_running_step_and_keeps_the_workspace() {
+    for policy_close in [true, false] {
+        let fixture = AssignmentFixture::new(true, Source::Available);
+        let (mut session, pid) = running_step(&fixture, &[]).await;
+        let directory = assignment_directory(&session, &fixture.offer);
+        session.flush_observations().await;
+        session.stop_serving_http().await;
+        session.socket.send(Message::Close(None)).await.unwrap();
+        let stream = session.accept_upgrade().await;
+        if policy_close {
+            host_scaled_watchdog("refuse runner admission", WATCHDOG, async {
+                let mut socket = accept_runner_socket(stream).await;
+                socket.receive_hello().await;
+                socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: "".into(),
+                    })))
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(session.wait_for_exit().await.code(), Some(5));
+        } else {
+            answer_upgrade(stream, "401 Unauthorized", &session.socket.authorization).await;
+            wait_for_authentication_failure(&session).await;
+        }
+
+        wait_for_step_exit(pid).await;
+        assert!(!fixture.written.exists());
+        assert!(directory.join("workspace").is_dir());
+        let marker = fs::read_to_string(directory.join(ATTEMPT)).unwrap();
+        assert!(marker.lines().any(|line| line == "disposition=interrupted"));
+    }
+}
+
+// SC-RUNNERCONNECT-2
+#[tokio::test]
+async fn withdrawn_authority_interrupts_the_run_keeps_its_workspace_and_leaves_the_runner_serving()
+{
+    let fixture = AssignmentFixture::new(true, Source::Available);
+    let offer = &fixture.offer;
+    let (mut session, pid) = running_step(&fixture, &[]).await;
+    session
+        .socket
+        .send_frame(&cloud_frame(
+            "authority_withdrawn",
+            4,
+            json!({"reason": "registration_disabled"}),
+        ))
+        .await;
+    session.flush_observations().await;
+    let interrupted = match session.observed.iter().find(|frame| {
+        frame["type"] == EXECUTION_INTERRUPTED
+            && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+    }) {
+        Some(frame) => frame.clone(),
+        None => session.expect(offer, EXECUTION_INTERRUPTED).await,
+    };
+    assert_eq!(interrupted["payload"]["reason"], "graceful_shutdown");
+    let (_, workspace) = retained_workspace_report(&mut session, offer).await;
+    assert!(workspace.is_dir());
+    wait_for_step_exit(pid).await;
+    session.flush_observations().await;
+    assert!(
+        !session
+            .observed
+            .iter()
+            .any(|frame| frame["type"] == "runner_stopping")
+    );
+    assert!(
+        !session
+            .observed
+            .iter()
+            .any(|frame| frame["type"] == "artifact_result_register")
+    );
+
+    session.stop_serving_http().await;
+    session.socket.send(Message::Close(None)).await.unwrap();
+    let stream = session.accept_upgrade().await;
+    answer_upgrade(stream, "401 Unauthorized", &session.socket.authorization).await;
+    wait_for_authentication_failure(&session).await;
+    session.signal_stop();
+    assert_eq!(session.wait_for_exit().await.code(), Some(0));
+}
+
+async fn wait_for_authentication_failure(session: &AssignmentSession) {
+    let config = session.config_path().to_owned();
+    tokio::task::spawn_blocking(move || wait_for_connection(&config, "authentication_failed"))
+        .await
+        .unwrap();
+}
+
+async fn wait_for_step_exit(pid: Pid) {
+    tokio::task::spawn_blocking(move || {
+        let _ = poll_until(
+            "step process to exit",
+            || test_kill_process(pid),
+            |state| *state == Err(rustix::io::Errno::SRCH),
+        );
+    })
+    .await
+    .unwrap();
+}
+
 const STOP_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_STOP_WITHIN: Duration = Duration::from_secs(15);
+const STOP_DEADLINE_SLACK: Duration = Duration::from_secs(5);
 const EXECUTION_INTERRUPTED: &str = "execution_interrupted";
 
 #[test]
@@ -812,6 +1017,58 @@ fn sigterm_stops_a_runner_parked_by_unauthorized_upgrades() {
         requests
             .iter()
             .all(|request| request.starts_with("GET /v1/runner/connect "))
+    );
+}
+
+#[tokio::test]
+async fn sigterm_during_an_outage_ends_within_stop_within_and_keeps_the_workspace() {
+    let fixture = AssignmentFixture::new(true, Source::Available);
+    let (mut session, pid) = running_step(&fixture, &["--stop-within", "15s"]).await;
+    let directory = assignment_directory(&session, &fixture.offer);
+    session.flush_observations().await;
+    session.stop_serving_http().await;
+    session.socket.send(Message::Close(None)).await.unwrap();
+    let stream = session.accept_upgrade().await;
+    answer_upgrade(
+        stream,
+        "503 Service Unavailable",
+        &session.socket.authorization,
+    )
+    .await;
+
+    let socket = config_path_field(session.config_path(), "controlSocketPath");
+    tokio::task::spawn_blocking(move || {
+        poll_until(
+            "runner to record both the socket close and the refused upgrade",
+            || serde_json::from_slice::<Value>(&control_exchange(&socket, OVERVIEW_REQUEST)),
+            |overview| {
+                overview.as_ref().is_ok_and(|overview| {
+                    overview["overview"]["connection"]["attemptsSinceConnected"].as_u64() >= Some(2)
+                })
+            },
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let signalled_at = monotonic_now();
+    session.signal_stop();
+    let exit = session.wait_for_exit().await;
+    let elapsed = monotonic_now().duration_since(signalled_at);
+    assert_eq!(exit.code(), Some(1));
+    assert!(
+        elapsed <= MIN_STOP_WITHIN + host_scaled_duration(STOP_DEADLINE_SLACK),
+        "runner exited {elapsed:?} after SIGTERM during the outage"
+    );
+
+    wait_for_step_exit(pid).await;
+    assert!(directory.join("workspace").is_dir());
+    let marker = fs::read_to_string(directory.join(ATTEMPT)).unwrap();
+    assert!(
+        marker
+            .lines()
+            .any(|line| line == "disposition=outcome_unknown")
     );
 }
 
@@ -1222,6 +1479,118 @@ async fn sigterm_interrupts_a_run_already_cancelling_at_the_users_request() {
         "shutdown finished execution: {:?}",
         session.observed
     );
+}
+
+#[tokio::test]
+async fn sigterm_exits_at_the_stop_within_deadline_when_a_step_outlasts_it() {
+    let fixture = AssignmentFixture::with_interruptible_step(60);
+    let (mut session, pid) = running_step(&fixture, &["--stop-within", "15s"]).await;
+    let directory = assignment_directory(&session, &fixture.offer);
+    let signalled_at = monotonic_now();
+    session.signal_stop();
+    let stopping = session
+        .until("runner_stopping", |frame| {
+            frame["type"] == "runner_stopping"
+        })
+        .await;
+    assert!(
+        stopping["payload"]["stopWithinSeconds"]
+            .as_u64()
+            .is_some_and(|seconds| (1..=15).contains(&seconds)),
+        "{stopping}"
+    );
+    fixture.wait_for_step_interrupt().await;
+
+    let exit = session.wait_for_exit().await;
+    let elapsed = monotonic_now().duration_since(signalled_at);
+    assert_eq!(exit.code(), Some(1));
+    assert!(
+        (MIN_STOP_WITHIN..=MIN_STOP_WITHIN + host_scaled_duration(STOP_DEADLINE_SLACK))
+            .contains(&elapsed),
+        "runner exited {elapsed:?} after SIGTERM"
+    );
+    wait_for_step_exit(pid).await;
+    assert!(directory.join("workspace").is_dir());
+
+    for invalid in ["14s", "316s"] {
+        let output = run(&[
+            "runner",
+            "serve",
+            "--config",
+            session.config_path(),
+            "--stop-within",
+            invalid,
+        ]);
+        assert_eq!(output.status.code(), Some(2), "--stop-within {invalid}");
+    }
+}
+
+#[tokio::test]
+async fn a_stopping_runner_declines_offers_and_reannounces_the_time_left_on_reconnect() {
+    let fixture = AssignmentFixture::with_interruptible_step(60);
+    let (mut session, _) = running_step(&fixture, &["--stop-within", "60s"]).await;
+    session.signal_stop();
+    let first_stopping = session
+        .until("runner_stopping", |frame| {
+            frame["type"] == "runner_stopping"
+        })
+        .await;
+    let first_seconds = first_stopping["payload"]["stopWithinSeconds"]
+        .as_u64()
+        .unwrap();
+
+    let mut second_offer = fixture.offer.clone();
+    second_offer["messageId"] = "cmsg_01k0z6r1w8f4jy2m7q9v3x5ad1".into();
+    second_offer["payload"]["effectId"] = "eff_01k0z6r1w8f4jy2m7q9v3x5ad1".into();
+    second_offer["payload"]["assignmentId"] = "asn_01k0z6r1w8f4jy2m7q9v3x5ad1".into();
+    second_offer["payload"]["runId"] = "run_01k0z6r1w8f4jy2m7q9v3x5ad1".into();
+    second_offer["payload"]["attemptId"] = "atm_01k0z6r1w8f4jy2m7q9v3x5ad1".into();
+    session.socket.send_frame(&second_offer).await;
+    let rejected = session.expect(&second_offer, "assignment_rejected").await;
+    assert_eq!(
+        rejected["payload"]["decline"]["type"],
+        "capacity_unavailable"
+    );
+
+    fixture.wait_for_step_interrupt().await;
+    fixture.release_step();
+    let assignment = &fixture.offer["payload"]["assignmentId"];
+    let is_interruption = |frame: &Value| {
+        frame["type"] == EXECUTION_INTERRUPTED && frame["payload"]["assignmentId"] == *assignment
+    };
+    let interrupted = session
+        .until_before_ack(EXECUTION_INTERRUPTED, is_interruption)
+        .await;
+    session.reconnect().await;
+    assert!(
+        session.hello["payload"]["heldAssignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|held| held["assignmentId"] == *assignment),
+        "{}",
+        session.hello
+    );
+
+    let stopping = session
+        .until_before_ack("runner_stopping on reconnect", |frame| {
+            frame["type"] == "runner_stopping"
+        })
+        .await;
+    assert_ne!(stopping["messageId"], first_stopping["messageId"]);
+    assert!(
+        stopping["payload"]["stopWithinSeconds"]
+            .as_u64()
+            .is_some_and(|seconds| (1..=first_seconds).contains(&seconds)),
+        "{stopping}"
+    );
+    session.socket.acknowledge(&stopping).await.unwrap();
+    let replayed = session
+        .until_before_ack("replayed execution_interrupted", is_interruption)
+        .await;
+    assert_eq!(replayed["messageId"], interrupted["messageId"]);
+    session.socket.acknowledge(&replayed).await.unwrap();
+    assert_eq!(session.wait_for_exit().await.code(), Some(0));
 }
 
 #[tokio::test]

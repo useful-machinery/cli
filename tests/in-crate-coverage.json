@@ -406,10 +406,11 @@
       "status": "settled",
       "coveredBy": [
         "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_work_root.rs",
         "tests/cli/workflow_run.rs",
         "tests/cli/workflow_step_stop.rs"
       ],
-      "uncovered": "The local step-stop cases observe grace, cleanup and long temporary paths, and the runner SIGKILL case observes a guarded step and its descendant stop. The registration handshake, owner death before release, zombie inspection and exact reaping order stay in process."
+      "uncovered": "The local step-stop cases observe grace, cleanup and long temporary paths, and the runner SIGKILL case observes a guarded step and its descendant stop. A runner restarted after SIGKILL waits for the earlier process's guarded step. The registration handshake, owner death before release, zombie inspection and exact reaping order stay in process."
     },
     {
       "path": "crates/execution/src/workflow/claude_code",
@@ -526,7 +527,7 @@
         "tests/cli/workflow_step_stop.rs",
         "tests/cli/workflow_step_workspaces.rs"
       ],
-      "uncovered": "The executor's internal ordering of dispatch, cancellation arbitration, observation delivery, agent quiescence and staging release stays in process. Codex-originated token failures, exhaustion without a reset and additional typed failure classifications stay in crate tests."
+      "uncovered": "The executor's internal ordering of dispatch, cancellation arbitration, observation delivery, agent quiescence and staging release stays in process. Typed failure classifications other than a refused or exhausted credential stay in crate tests."
     },
     {
       "path": "crates/execution/src/workflow/export_presentation",
@@ -575,6 +576,7 @@
       "area": "engine",
       "status": "settled",
       "coveredBy": [
+        "tests/cli/runner_tree_wait.rs",
         "tests/cli/workflow_continue.rs",
         "tests/cli/workflow_run.rs"
       ]
@@ -849,6 +851,8 @@
       "coveredBy": [
         "tests/cli/recovery.rs",
         "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/runner_step_isolation.rs",
+        "tests/cli/runner_tree_credentials.rs",
         "tests/cli/workflow_conditions.rs",
         "tests/cli/workflow_continue.rs",
         "tests/cli/workflow_finalizers.rs",
@@ -866,9 +870,11 @@
       "area": "engine",
       "status": "settled",
       "coveredBy": [
+        "tests/cli/runner_execution_evidence.rs",
+        "tests/cli/runner_step_isolation.rs",
         "tests/cli/runner_tree_credentials.rs"
       ],
-      "uncovered": "UID and GID mappings, dropped capabilities, signal and wait status propagation, launch errno, and the namespace probe are covered by the in-crate worker tests."
+      "uncovered": "Launch errno and the namespace probe are covered by the in-crate worker tests."
     },
     {
       "path": "crates/execution/src/workflow/subject_index",
@@ -962,6 +968,7 @@
       "area": "engine",
       "status": "settled",
       "coveredBy": [
+        "tests/cli/runner_tree_credentials.rs",
         "tests/cli/runner_tree_wait.rs",
         "tests/cli/workflow_continue.rs",
         "tests/cli/workflow_nested.rs",
@@ -975,6 +982,7 @@
       "area": "engine",
       "status": "settled",
       "coveredBy": [
+        "tests/cli/runner_tree_handover.rs",
         "tests/cli/workflow_continue.rs",
         "tests/cli/workflow_run_record.rs"
       ],
@@ -1048,6 +1056,7 @@
       "area": "other",
       "status": "settled",
       "coveredBy": [
+        "tests/cli/runner_agent_login_setup.rs",
         "tests/cli/runner_grant_tokens.rs",
         "tests/cli/runner_tree_credentials.rs"
       ],
@@ -1239,6 +1248,8 @@
         "tests/cli/runner_session.rs",
         "tests/cli/runner_source.rs",
         "tests/cli/runner_status.rs",
+        "tests/cli/runner_telemetry.rs",
+        "tests/cli/runner_tree_run.rs",
         "tests/cli/runner_work_root.rs",
         "tests/cli/runner_workflow_git.rs"
       ],
@@ -1249,6 +1260,8 @@
       "area": "runner-sessions",
       "status": "settled",
       "coveredBy": [
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_serve_loop.rs",
         "tests/cli/runner_tree_handover.rs",
         "tests/cli/runner_work_root.rs"
       ],
@@ -1260,7 +1273,9 @@
       "status": "settled",
       "coveredBy": [
         "tests/cli/runner_reconnect.rs",
-        "tests/cli/runner_tree_handover.rs"
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_tree_handover.rs",
+        "tests/cli/runner_work_root.rs"
       ],
       "uncovered": "Exact ordering between encoding and durable acknowledgement in the private outbox stays in crate tests."
     },
@@ -1363,13 +1378,14 @@
       "area": "runner-sessions",
       "status": "settled",
       "coveredBy": [
-        "tests/cli/runner_reconnect.rs",
-        "tests/cli/runner_session.rs",
-        "tests/cli/runner_conversations.rs",
         "tests/cli/runner_artifact_delivery.rs",
+        "tests/cli/runner_conversations.rs",
+        "tests/cli/runner_reconnect.rs",
+        "tests/cli/runner_serve_loop.rs",
+        "tests/cli/runner_session.rs",
         "tests/cli/runner_status.rs"
       ],
-      "uncovered": "Stalled and failed outbound writes and timer ordering require controlled transport and clocks. Progress-counter overflow and the complete private cause-to-error mapping require synthetic counter state and access to the cause enum. Connection telemetry also stays in process, apart from the registration-mode records the reconnect test reads: the protocol log's records of a decline, a failed close send and a failed read, and the effect-acknowledgement events."
+      "uncovered": "Stalled and failed outbound writes and timer ordering require controlled transport and clocks. Progress-counter overflow and the complete private cause-to-error mapping require synthetic counter state and access to the cause enum. The reconnect tests read registration-mode records and the runner.gateway_connection admission refusal record. The protocol log's records of a decline, a failed close send and a failed read, and the effect-acknowledgement events stay in process."
     },
     {
       "path": "crates/runner/src/service/control",
@@ -1378,6 +1394,7 @@
       "coveredBy": [
         "tests/cli/runner_control.rs",
         "tests/cli/runner_control_answers.rs",
+        "tests/cli/runner_control_run_view.rs",
         "tests/cli/runner_disk_reclaim.rs",
         "tests/cli/runner_home.rs",
         "tests/cli/runner_prune.rs",
@@ -1558,7 +1575,7 @@
         "tests/cli/runner_work_root.rs",
         "tests/cli/runner_workflow_git.rs"
       ],
-      "uncovered": "Direct staged-record adoption, unreadable or oversized records, outbox refusals, scripted-child faults, exact fence and control ordering, claim-release counting, per-cause run attributes, the 64 MiB log cap, the 256-character overview subject defense, the 30 s and 120 s evaluation intervals and the 60 s command bound, and the final record delivery's wait for a silent Cloud stay in crate tests. The disk gate and step fence a gated tree's commands receive pass between two useful processes and stay in crate tests. The ignored tree_serving_owner_fixture supports the in-crate abrupt-owner-death test."
+      "uncovered": "Direct staged-record adoption, unreadable or oversized records, outbox refusals, scripted-child faults, exact fence and control ordering, claim-release counting, per-cause run attributes, the 64 MiB log cap, the 256-character overview subject defense, the 30 s and 120 s evaluation intervals and the 60 s command bound, and a final record request that Cloud never answers stay in crate tests. The disk gate and step fence a gated tree's commands receive pass between two useful processes and stay in crate tests. The ignored tree_serving_owner_fixture supports the in-crate abrupt-owner-death test."
     },
     {
       "path": "crates/runner/src/service/tree_run/record_delivery.rs",
@@ -1795,6 +1812,7 @@
         "tests/cli/codex_installation.rs",
         "tests/cli/pi_installation.rs",
         "tests/cli/runner_administration.rs",
+        "tests/cli/runner_agent_login_setup.rs",
         "tests/cli/runner_control_answers.rs",
         "tests/cli/runner_disk_reclaim.rs",
         "tests/cli/runner_doctor.rs",
@@ -1829,6 +1847,7 @@
         "tests/cli/publication.rs",
         "tests/cli/recovery.rs",
         "tests/cli/run.rs",
+        "tests/cli/runner_tree_wait.rs",
         "tests/cli/workflow_continue.rs",
         "tests/cli/workflow_doctor.rs",
         "tests/cli/workflow_mirror.rs",

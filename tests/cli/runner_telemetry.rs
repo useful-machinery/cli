@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -20,7 +21,7 @@ use useful_test_support::watchdog::host_scaled_watchdog;
 
 use super::assignment::{
     AssignmentFixture, AssignmentSession, Source, WATCHDOG, complete_records, effect,
-    execution_transitions, runner_status, wait_for_logged_record,
+    execution_transitions, release_step_gate, runner_status, wait_for_logged_record,
 };
 use super::gateway::{GatewayTask, accept_runner_connection, decode_runner_frame};
 use super::run_records::{RunRecordStore, TreeFile};
@@ -49,6 +50,8 @@ steps:
 const RUNNER_RUN: &str = "runner.run";
 const RUNNER_CHECKOUT: &str = "runner.run.checkout";
 const RUNNER_STEP: &str = "runner.step_execution";
+const RUNNER_TREE_STEP: &str = "runner.tree_step";
+const RUNNER_STARTED: &str = "runner.started";
 const GATEWAY_CONNECTION: &str = "runner.gateway_connection";
 const LOG_DIAGNOSTIC: &str = "runner.telemetry_log";
 const LOG_LIMIT: usize = 32 * 1024 * 1024;
@@ -348,6 +351,257 @@ async fn exports_tree_span_ids_and_writes_the_same_main_records_to_both_sinks() 
             "stderr is missing the exact log record {line}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_tree_steps_are_recorded_once_as_children_of_the_run() {
+    let workflows = RunRecordStore::start(&[
+        TreeFile {
+            path: WORKFLOW_PATH,
+            bytes: br#"schemaVersion: 1
+name: treeTelemetry
+environmentPassthrough: [TREE_TELEMETRY_GATE]
+outcomes: [succeeded, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: child.yaml
+    on: {succeeded: exit.succeeded, failed: exit.failed}
+"#,
+            executable: false,
+        },
+        TreeFile {
+            path: "child.yaml",
+            bytes: br#"schemaVersion: 1
+environmentPassthrough: [TREE_TELEMETRY_GATE]
+steps:
+  prepare:
+    kind: cmd
+    command: {argv: [sh, -ec, 'printf prepared']}
+  work:
+    kind: cmd
+    dependsOn: [prepare]
+    command: {argv: [sh, -ec, 'read -r release < "$TREE_TELEMETRY_GATE"']}
+finalizers:
+  cleanup:
+    kind: cmd
+    when: [succeeded]
+    command: {argv: [sh, -ec, 'printf cleanup']}
+"#,
+            executable: false,
+        },
+    ])
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let gate = work.path().join("gate");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let offer = workflows.offer_without_source(WORKFLOW_PATH);
+    let mut session = AssignmentSession::connect(
+        None,
+        None,
+        workflows.routes(),
+        &[("TREE_TELEMETRY_GATE", gate.as_os_str())],
+    )
+    .await;
+
+    session.start(&offer).await;
+    session
+        .until("the first child step to succeed", |frame| {
+            frame["type"] == "tree_progress"
+                && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+                && frame["payload"]["steps"].as_array().is_some_and(|steps| {
+                    steps
+                        .iter()
+                        .any(|step| step["step"] == "prepare" && step["state"] == "succeeded")
+                })
+        })
+        .await;
+    tokio::task::block_in_place(|| release_step_gate(&gate));
+    session.finish_tree(&offer, "succeeded").await;
+    session.wait_for_idle().await;
+    session.signal_stop();
+    assert!(session.wait_for_exit().await.success());
+
+    let log = fs::read(session.log_path()).unwrap();
+    let records = complete_records(&log).collect::<Vec<_>>();
+    let run = record_named(&records, RUNNER_RUN);
+    let trace_id = run["trace_id"].as_str().unwrap();
+    let span_id = run["span_id"].as_str().unwrap();
+    let mut steps = BTreeMap::new();
+    for record in records
+        .iter()
+        .filter(|record| record["event.name"] == RUNNER_TREE_STEP)
+    {
+        assert_eq!(record["trace_id"], trace_id, "{record}");
+        assert_eq!(record["parent_span_id"], span_id, "{record}");
+        for (attribute, field) in [
+            ("um.run.id", "runId"),
+            ("um.assignment.id", "assignmentId"),
+            ("um.attempt.id", "attemptId"),
+        ] {
+            assert_eq!(record[attribute], offer["payload"][field], "{record}");
+        }
+        assert!(record["duration_ms"].is_u64(), "{record}");
+
+        let path = record
+            .get("um.tree.run_path")
+            .map(|path| path.as_str().unwrap());
+        let key = (
+            path,
+            record["um.tree.run_attempt"].as_u64().unwrap(),
+            record["um.step.role"].as_str().unwrap(),
+            record["um.step.id"].as_str().unwrap(),
+        );
+        let depth = record["um.tree.run_depth"].as_u64().unwrap();
+        let outcome = record["um.outcome"].as_str().unwrap();
+        assert!(
+            steps.insert(key, (depth, outcome)).is_none(),
+            "duplicate step record: {record}"
+        );
+    }
+    assert_eq!(
+        steps,
+        BTreeMap::from([
+            ((None, 1, "ordinary", "build"), (0, "success")),
+            ((Some("build.1"), 1, "ordinary", "prepare"), (1, "success")),
+            ((Some("build.1"), 1, "ordinary", "work"), (1, "success")),
+            ((Some("build.1"), 1, "finalizer", "cleanup"), (1, "success")),
+        ])
+    );
+
+    for frame in session
+        .observed
+        .iter()
+        .filter(|frame| frame["type"] == "tree_progress")
+    {
+        for step in frame["payload"]["steps"].as_array().unwrap() {
+            let outcome = match step["state"].as_str().unwrap() {
+                "succeeded" => "success",
+                "failed" => "failure",
+                "cancelled" => "cancelled",
+                _ => continue,
+            };
+            let levels = step["run"].as_array().unwrap();
+            let path = levels
+                .iter()
+                .map(|level| {
+                    let step = level["step"].as_str().unwrap();
+                    let ordinal = level["ordinal"].as_u64().unwrap();
+                    match level["item"].as_u64() {
+                        Some(item) => format!("{step}[{item}].{ordinal}"),
+                        None => format!("{step}.{ordinal}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let key = (
+                (!path.is_empty()).then_some(path.as_str()),
+                step["runAttempt"].as_u64().unwrap(),
+                "ordinary",
+                step["step"].as_str().unwrap(),
+            );
+            assert_eq!(
+                steps.get(&key),
+                Some(&(levels.len() as u64, outcome)),
+                "{step}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_boot_records_its_start_once_and_numbers_its_runs() {
+    let workflows = workflow_records().await;
+    let mut session = AssignmentSession::connect(None, None, workflows.routes(), &[]).await;
+    let first = workflows.offer_without_source(WORKFLOW_PATH);
+    let second = workflows.numbered_offer_without_source(WORKFLOW_PATH, 20);
+    let third = workflows.numbered_offer_without_source(WORKFLOW_PATH, 30);
+
+    session.start(&first).await;
+    session.finish_tree(&first, "succeeded").await;
+    session.wait_for_idle().await;
+    let first_hello = session.hello.clone();
+
+    session.reconnect().await;
+    assert_eq!(session.hello["bootId"], first_hello["bootId"]);
+    assert_eq!(session.hello["runnerId"], first_hello["runnerId"]);
+    session.start_numbered(&second, 21).await;
+    session.finish_tree(&second, "succeeded").await;
+    session.wait_for_idle().await;
+
+    session.restart().await;
+    let second_hello = session.hello.clone();
+    assert_ne!(second_hello["bootId"], first_hello["bootId"]);
+    assert_eq!(second_hello["runnerId"], first_hello["runnerId"]);
+    session.start_numbered(&third, 31).await;
+    session.finish_tree(&third, "succeeded").await;
+    session.wait_for_idle().await;
+    session.signal_stop();
+    assert!(session.wait_for_exit().await.success());
+
+    let log = fs::read(session.log_path()).unwrap();
+    let records = complete_records(&log).collect::<Vec<_>>();
+    let starts = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record["event.name"] == RUNNER_STARTED)
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for ((index, start), hello) in starts.into_iter().zip([&first_hello, &second_hello]) {
+        assert_eq!(start["um.runner.id"], hello["runnerId"], "{start}");
+        assert_eq!(start["um.runner.boot_id"], hello["bootId"], "{start}");
+        let first_connection = records
+            .iter()
+            .position(|record| {
+                record["event.name"] == GATEWAY_CONNECTION
+                    && record["um.runner.boot_id"] == hello["bootId"]
+            })
+            .unwrap();
+        assert!(index < first_connection, "{start}");
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut uptimes = Vec::new();
+    for (offer, ordinal) in [(&first, 1), (&second, 2), (&third, 1)] {
+        let id = &offer["payload"]["assignmentId"];
+        let run_records = records
+            .iter()
+            .filter(|record| {
+                record["um.assignment.id"] == *id
+                    && matches!(
+                        record["event.name"].as_str(),
+                        Some(RUNNER_RUN | RUNNER_TREE_STEP)
+                    )
+            })
+            .collect::<Vec<_>>();
+        for name in [RUNNER_RUN, RUNNER_TREE_STEP] {
+            assert!(
+                run_records
+                    .iter()
+                    .any(|record| record["event.name"] == name),
+                "{id} missing {name}"
+            );
+        }
+        for record in &run_records {
+            assert_eq!(record["um.runner.assignment_ordinal"], ordinal, "{record}");
+        }
+        #[cfg(target_os = "linux")]
+        uptimes.push(
+            run_records
+                .iter()
+                .map(|record| {
+                    record["um.host.uptime_ms"]
+                        .as_u64()
+                        .unwrap_or_else(|| panic!("{record}"))
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        uptimes[0].iter().max().unwrap() <= uptimes[1].iter().min().unwrap(),
+        "{uptimes:?}"
+    );
 }
 
 #[tokio::test]

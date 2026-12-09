@@ -3,16 +3,21 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rustix::{io::Errno, process::test_kill_process};
 use serde_json::{Value, json};
 
 use super::OneShotServer;
+#[cfg(target_os = "linux")]
+use super::assignment::wait_for_step_pid;
 use super::assignment::{
     AssignmentFixture, AssignmentSession, Source, cloud_frame, complete_records, wire_time,
 };
+use super::poll_until;
 use super::run_records::{RunRecordStore, TreeFile};
 use super::runner_enrollment::{ConnectionWitness, ServeProcess, StandardInput, serve_command};
 use super::runner_prune::prune;
 use super::runner_status::ServeStatusFixture;
+use super::runner_tree_handover::{assignment_numbered, terminal_for};
 
 const LOCK: &str = ".useful-runner-serve.lock";
 const CHILDREN: &str = ".useful-runner-children";
@@ -200,6 +205,99 @@ fn boot_directory(session: &AssignmentSession) -> PathBuf {
 
 pub(super) fn assignment_directory(session: &AssignmentSession, offer: &Value) -> PathBuf {
     boot_directory(session).join(offer["payload"]["assignmentId"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn a_drop_answer_stops_the_running_step_and_removes_its_workspace() {
+    let fixture = AssignmentFixture::new(true, Source::Available);
+    let offer = fixture.offer.clone();
+    let mut session = fixture.connect(None).await;
+    session.start(&offer).await;
+    let pid = fixture.step_pid();
+    let workspace = assignment_directory(&session, &offer).join("workspace");
+    assert!(workspace.is_dir(), "{}", workspace.display());
+
+    session.reconnect_answering("drop").await;
+    tokio::task::spawn_blocking(move || {
+        let _ = poll_until(
+            "dropped step to exit",
+            || test_kill_process(pid),
+            |status| *status == Err(Errno::SRCH),
+        );
+    })
+    .await
+    .unwrap();
+    session.wait_for_idle().await;
+    session.flush_observations().await;
+    assert!(!workspace.exists(), "{}", workspace.display());
+
+    let mut second = assignment_numbered(&offer, 100);
+    second["payload"]["runId"] = "run_00000000000000000000000100".into();
+    session.start_numbered(&second, 101).await;
+    // The step writes into the fixture's directory, so the fixture outlives the release.
+    fixture.release_step();
+    session.finish(&second, "succeeded").await;
+    session.flush_observations().await;
+
+    for frame in &session.observed {
+        assert!(!terminal_for(&offer, frame), "{frame}");
+        assert!(
+            frame["type"] != "workspace_retention_report"
+                || frame["payload"]["assignmentId"] != offer["payload"]["assignmentId"],
+            "{frame}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_runner_restarted_after_sigkill_serves_a_new_boot_and_replays_nothing_of_the_old_one() {
+    let files = tempfile::tempdir().unwrap();
+    let pid_file = files.path().join("pid");
+    let gate = files.path().join("hold");
+    nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let workflow = json!({
+        "schemaVersion": 1,
+        "steps": {
+            "first": {"kind": "cmd", "command": {"argv": ["true"]}},
+            "hold": {
+                "kind": "cmd",
+                "dependsOn": ["first"],
+                "command": {"argv": [
+                    "sh", "-c", "printf '%s\\n' \"$$\" > \"$1\"; read -r release < \"$2\"",
+                    "hold", pid_file, gate
+                ]}
+            }
+        }
+    });
+    let fixture = AssignmentFixture::two_invocation_workflow(&workflow.to_string(), false);
+    let offer = &fixture.offer;
+    let assignment_id = &offer["payload"]["assignmentId"];
+    let mut session = fixture.connect(None).await;
+    session.withhold_observation_acknowledgements();
+    session.start(offer).await;
+    let pid = tokio::task::spawn_blocking(move || wait_for_step_pid(&pid_file))
+        .await
+        .unwrap();
+    session.flush_observations().await;
+    let workspace = assignment_directory(&session, offer).join("workspace");
+    let old_boot = session.hello["bootId"].clone();
+    let old_observations = session.observed.len();
+
+    session.kill_and_restart().await;
+    assert_ne!(session.hello["bootId"], old_boot);
+    assert_eq!(session.hello["payload"]["heldAssignments"], json!([]));
+    assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+    session.flush_observations().await;
+    for frame in &session.observed[old_observations..] {
+        assert_ne!(&frame["payload"]["assignmentId"], assignment_id, "{frame}");
+    }
+    assert!(workspace.is_dir(), "{}", workspace.display());
+    let bytes = fs::read(session.log_path()).unwrap();
+    assert!(complete_records(&bytes).any(|record| {
+        record["event.name"] == "runner.workspace_retained"
+            && &record["um.assignment.id"] == assignment_id
+    }));
 }
 
 #[tokio::test]

@@ -1098,6 +1098,161 @@ impl CredentialWaitFixture {
 }
 
 #[test]
+fn a_credential_failure_waits_without_spending_a_recovery_round() {
+    let workflow = CREDENTIAL_WAIT_AGENT.replacen(
+        "  answer:\n    kind: agent\n",
+        "  answer:\n    kind: agent\n    recovery: {retries: 1}\n",
+        1,
+    );
+    let bundle = TreeBundle::new(&workflow);
+    bundle.write_source("system.md", "system");
+    bundle.write_source("message.md", "prompt");
+    let claude = ClaudeCodeFixture::with_execution(
+        "2.1.300 (Claude Code)",
+        COMPLETE_HELP,
+        true,
+        CREDENTIAL_WAIT_CLAUDE,
+    );
+    let config = bundle.execution_root().join("claude");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("reset"), "refused\n").unwrap();
+    let path = fixture_path_with_host_tools(&[claude.path_directory()]);
+    let with_claude = |mut command: std::process::Command| {
+        command
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .candidate_output()
+            .unwrap()
+    };
+    let run = bundle.result("credential-wait-before-recovery");
+    let sessions = config.join("sessions");
+
+    let terminal = completed(&with_claude(isolated_command(&bundle.args(&run))));
+    assert_eq!(terminal["outcome"], "waiting", "{terminal}");
+    assert_eq!(terminal["wait"]["kind"], "credential", "{terminal}");
+    assert_eq!(fs::read_to_string(&sessions).unwrap().lines().count(), 1);
+
+    let retried = last_document(&with_claude(control_command(None, "retry", &run, &[])));
+    assert_eq!(retried["outcome"], "succeeded", "{retried}");
+    assert_eq!(fs::read_to_string(&sessions).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn a_credential_wait_lets_a_running_sibling_finish_and_runs_no_finalizer() {
+    // The agent uses scratch so retry does not invalidate a writer in the shared workspace.
+    let bundle = TreeBundle::new(
+        r#"schemaVersion: 1
+environmentPassthrough: [CLAUDE_CONFIG_DIR]
+agentProfiles:
+  local:
+    harness:
+      kind: claude_code
+      config:
+        model: fixture/claude
+        effort: high
+steps:
+  answer:
+    kind: agent
+    workspace: none
+    agent:
+      profile: local
+      systemPrompt: system.md
+      message:
+        text:
+          - file: message.md
+  sibling:
+    kind: cmd
+    command:
+      argv:
+        - sh
+        - -ec
+        - |
+          echo ran >> sibling-ran
+          until [ -f sibling-release ]; do
+            [ -d "$PWD" ] || exit 1
+            sleep 0.01
+          done
+finalizers:
+  record:
+    kind: cmd
+    command: {argv: [sh, -ec, 'echo ran >> finalizer-ran']}
+"#,
+    );
+    bundle.write_source("system.md", "system");
+    bundle.write_source("message.md", "prompt");
+    let claude = ClaudeCodeFixture::with_execution(
+        "2.1.300 (Claude Code)",
+        COMPLETE_HELP,
+        true,
+        CREDENTIAL_WAIT_CLAUDE,
+    );
+    let root = bundle.execution_root();
+    let config = root.join("claude");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("reset"), "refused\n").unwrap();
+    let path = fixture_path_with_host_tools(&[claude.path_directory()]);
+    let run = bundle.result("credential-wait-with-sibling");
+    let sibling = root.join("sibling-ran");
+    let finalizer = root.join("finalizer-ran");
+
+    let mut live = LiveRun {
+        process: isolated_command(&bundle.args(&run))
+            .arg("--max-parallel=2")
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_buffered()
+            .unwrap(),
+        release: root.join("sibling-release"),
+    };
+    super::workflow_scheduling::wait_for_file(&sibling);
+    poll_until(
+        "the agent's failure while its sibling is held",
+        || read_json(&run.join("state.json")),
+        |state| {
+            let steps = &state["attempts"][0]["progress"]["steps"];
+            step(steps, "answer")["state"] == "failed"
+        },
+    );
+    assert!(live.process.try_wait().unwrap().is_none());
+    fs::write(&live.release, "").unwrap();
+
+    let output = live.output();
+    assert!(
+        !finalizer.exists(),
+        "a finalizer ran during the credential wait"
+    );
+    let terminal = completed(&output);
+    assert_eq!(terminal["outcome"], "waiting", "{terminal}");
+    assert_eq!(terminal["wait"]["kind"], "credential", "{terminal}");
+    let first = attempt_result(&run, 1);
+    assert_eq!(
+        step(&first["steps"], "sibling")["state"],
+        "succeeded",
+        "{first}"
+    );
+
+    let retried = last_document(
+        &control_command(None, "retry", &run, &[])
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .candidate_output()
+            .unwrap(),
+    );
+    assert_eq!(retried["outcome"], "succeeded", "{retried}");
+    let second = attempt_result(&run, 2);
+    assert_eq!(
+        step(&second["steps"], "sibling")["state"],
+        "inherited",
+        "{second}"
+    );
+    assert_eq!(fs::read_to_string(&sibling).unwrap(), "ran\n");
+    assert_eq!(fs::read_to_string(&finalizer).unwrap(), "ran\n");
+}
+
+#[test]
 fn a_credential_wait_is_recorded_locally_and_carried_through_a_stage() {
     let facts = serde_json::json!({
         "requirements": [{

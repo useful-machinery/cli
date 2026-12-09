@@ -3,6 +3,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -606,9 +608,13 @@ pub(super) fn cloud_frame(kind: &str, number: u64, payload: Value) -> Value {
 }
 
 impl AssignmentSession {
-    pub(super) fn signal_stop(&self) {
+    pub(super) fn runner_pid(&self) -> Pid {
         let pid = i32::try_from(self.runner.id().unwrap()).unwrap();
-        kill_process(Pid::from_raw(pid).unwrap(), Signal::TERM).unwrap();
+        Pid::from_raw(pid).unwrap()
+    }
+
+    pub(super) fn signal_stop(&self) {
+        kill_process(self.runner_pid(), Signal::TERM).unwrap();
     }
 
     pub(super) async fn wait_for_exit(&mut self) -> ExitStatus {
@@ -621,6 +627,16 @@ impl AssignmentSession {
         self.signal_stop();
         let exit = self.wait_for_exit().await;
         assert!(exit.success(), "runner shutdown: {exit}");
+        self.stop_serving_http().await;
+        self.runner = self.command.spawn().unwrap();
+        self.accept_reconnect().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn kill_and_restart(&mut self) {
+        self.runner.start_kill().unwrap();
+        let exit = self.wait_for_exit().await;
+        assert_eq!(exit.signal(), Some(Signal::KILL.as_raw()), "{exit}");
         self.stop_serving_http().await;
         self.runner = self.command.spawn().unwrap();
         self.accept_reconnect().await;
@@ -674,7 +690,7 @@ impl AssignmentSession {
         self.accept_reconnect_answering("continue").await;
     }
 
-    async fn accept_reconnect_answering(&mut self, answer: &str) {
+    pub(super) async fn accept_reconnect_answering(&mut self, answer: &str) {
         let (socket, hello, http) = host_scaled_watchdog(
             "runner to reconnect",
             WATCHDOG,

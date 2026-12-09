@@ -27,7 +27,7 @@ fn isolated_service(home: &Path, command: &mut Command, bin: &Path) {
     }
 }
 
-fn codex_failed_turn(error: &str) -> CodexScript {
+pub(super) fn codex_failed_turn(error: &str) -> CodexScript {
     let mut protocol = CodexProtocol::default();
     protocol.turn.push(
         json!({

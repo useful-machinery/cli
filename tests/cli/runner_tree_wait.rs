@@ -1292,6 +1292,94 @@ steps:
     finish_landed(&mut session, &offer).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_host_check_cannot_open_the_runner_sign_in_directory() {
+    const HOST_ROOT: &str = r#"schemaVersion: 1
+name: heldHost
+environmentPassthrough: [TREE_HOST_FIXTURE]
+requires:
+  check:
+    argv:
+      - sh
+      - -ec
+      - |
+        IFS= read -r sign_ins < "$TREE_HOST_FIXTURE/sign-ins-path"
+        ls -A "$sign_ins" > "$TREE_HOST_FIXTURE/listing.tmp"
+        mv "$TREE_HOST_FIXTURE/listing.tmp" "$TREE_HOST_FIXTURE/listing"
+        test -f "$TREE_HOST_FIXTURE/host-healthy"
+outcomes: [landed, failed]
+steps:
+  build:
+    kind: workflow
+    workflow: stage.yaml
+    on:
+      planned: exit.landed
+      failed: exit.failed
+      host_failed:
+        wait: host
+        then: build
+        limit: 2
+        else: exit.failed
+"#;
+    let stage = super::workflow_continue::HOST_FAILING_STAGE
+        .replace("schemaVersion: 1", "schemaVersion: 1\nenvironmentPassthrough: [TREE_HOST_FIXTURE]")
+        .replace(
+            "argv: [decide]",
+            r#"argv: [sh, -ec, 'printf planned > verdict.txt; test -f "$TREE_HOST_FIXTURE/host-healthy" || exit 71']"#,
+        );
+    let records = workflow_store(&[(ROOT, HOST_ROOT), ("stage.yaml", &stage)]).await;
+    let work = tempfile::tempdir().unwrap();
+    let mut session = AssignmentSession::connect(
+        None,
+        None,
+        records.routes(),
+        &[("TREE_HOST_FIXTURE", work.path().as_os_str())],
+    )
+    .await;
+    let sign_ins = session
+        .state_directory()
+        .join(".runner-agent-login/sign-ins");
+    fs::create_dir_all(&sign_ins).unwrap();
+    fs::write(sign_ins.join("fixture-sign-in"), b"synthetic").unwrap();
+    fs::write(
+        work.path().join("sign-ins-path"),
+        format!("{}\n", sign_ins.display()),
+    )
+    .unwrap();
+
+    let offer = records.offer_without_source(ROOT);
+    let wait = start_waiting(&mut session, &offer, "host").await;
+    let witness = work.path().join("listing");
+    // The scripted Gateway shares this runtime, so it must keep serving during the poll.
+    let listing = tokio::task::spawn_blocking(move || {
+        super::poll_until(
+            "the host check's sign-in listing",
+            || fs::read_to_string(&witness),
+            Result::is_ok,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(listing, "", "sign-in visibility during a host check");
+
+    fs::write(work.path().join("host-healthy"), b"").unwrap();
+    let applied = send_control(
+        &mut session,
+        &offer,
+        4,
+        json!({"kind": "retry", "wait": control_wait(&wait)}),
+    )
+    .await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+    assert_eq!(
+        applied["payload"]["actionOutcome"], "succeeded",
+        "{applied}"
+    );
+    finish_landed(&mut session, &offer).await;
+}
+
 #[tokio::test]
 async fn withdrawal_is_recorded_while_the_step_finishes() {
     let records = workflow_store(&[

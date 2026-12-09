@@ -429,15 +429,18 @@ pub(super) fn assignment(socket: &Path, offer: &Value, step: Option<&str>) -> Va
 
 /// A build that ignores the test snapshot bound keeps its one-second bound and can close
 /// a request unanswered when building an answer cut to the response limit. This asks again
-/// until the runner answers.
-pub(super) fn assignment_once_answered(socket: &Path, offer: &Value) -> Value {
+/// until the runner answers, and returns the detail and its wire answer length.
+pub(super) fn assignment_once_answered(socket: &Path, offer: &Value) -> (Value, usize) {
     let request = assignment_request(offer, None);
     let bytes = poll_until(
         "the runner to answer the assignment request",
         || control_exchange(socket, &request),
         |bytes| !bytes.is_empty(),
     );
-    held_assignment(&control_response(&bytes), offer)
+    (
+        held_assignment(&control_response(&bytes), offer),
+        bytes.len(),
+    )
 }
 
 fn assert_sync_refused(config: &str, error: &str) {

@@ -172,6 +172,9 @@ mod runner_sign_in;
 mod runner_source;
 #[path = "cli/runner_status.rs"]
 mod runner_status;
+#[cfg(target_os = "linux")]
+#[path = "cli/runner_step_isolation.rs"]
+mod runner_step_isolation;
 #[path = "cli/runner_telemetry.rs"]
 mod runner_telemetry;
 #[path = "cli/runner_tree_credentials.rs"]

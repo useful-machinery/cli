@@ -14,6 +14,7 @@ use super::poll_until;
 use super::run_records::{RecordReply, RecordRoute, RunRecordStore, TreeFile};
 use super::runner_agent_login::clear_service_credentials;
 use super::runner_control::{assignment, assignment_once_answered, overview, socket_path};
+use super::runner_control_answers::LARGE_ANSWER_LIMIT;
 use super::workflow_run::fixture_path_with_host_tools;
 
 const WORKFLOW: &str = "workflow.yaml";
@@ -207,11 +208,21 @@ async fn assignment_reports_steps_that_do_not_fit_in_the_answer() {
         || overview_entry(&socket, &offer),
         |entry| entry["runningSteps"] == json!([running_step("hold", "running", 1)]),
     );
-    let detail = assignment_once_answered(&socket, &offer);
+    let (detail, answer_len) = assignment_once_answered(&socket, &offer);
     let run = &detail["run"];
-    let shown: Vec<_> = run["steps"]
-        .as_array()
-        .unwrap()
+    let steps = run["steps"].as_array().unwrap();
+    assert!(steps.len() > 1, "the answer must show a padded step");
+    assert!(
+        answer_len <= LARGE_ANSWER_LIMIT,
+        "answer is {answer_len} bytes"
+    );
+    // All padded steps have the same encoded length. One more also adds a comma.
+    let step_len = serde_json::to_vec(steps.last().unwrap()).unwrap().len();
+    assert!(
+        answer_len + step_len + 1 > LARGE_ANSWER_LIMIT,
+        "another {step_len}-byte step fits in the {answer_len}-byte answer"
+    );
+    let shown: Vec<_> = steps
         .iter()
         .map(|step| step["id"].as_str().unwrap())
         .collect();

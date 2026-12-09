@@ -20,8 +20,8 @@ use super::runner_agent_login::{
     AGENT_LOGIN_ID, CODEX_MATERIAL, ServedRunner, clear_service_credentials, private_json_answer,
 };
 use super::runner_enrollment::{
-    JOIN_KEY_ID, future_expiry, join_base, join_key_artifact, join_response_body,
-    write_private_json,
+    JOIN_KEY_ID, ServeProcess, StandardInput, future_expiry, join_base, join_key_artifact,
+    join_response_body, serve_command, write_private_json,
 };
 use super::runner_status::ServeStatusFixture;
 use super::sign_in::{CodexDeviceProgram, DeviceOutcome};
@@ -251,6 +251,33 @@ fn written_readiness(path: &Path) -> Value {
     schema.validate(&document).unwrap();
     assert_eq!(document["schemaVersion"], 3);
     document
+}
+
+#[test]
+fn serve_refuses_to_start_when_its_sign_in_directory_cannot_be_prepared() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}/v1/runner/connect", listener.local_addr().unwrap());
+    let fixture = ServeStatusFixture::new(&endpoint);
+    let sign_in_directory = fixture.state_directory().join(".runner-agent-login");
+    let contents = b"regular file occupying the sign-in directory";
+    fs::write(&sign_in_directory, contents).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let mut command = serve_command(&["--config", &fixture.config]);
+    command
+        .env("HOME", home.path())
+        .env("USEFUL_HOME", home.path().join("useful"));
+    let runner = ServeProcess::start(command, StandardInput::Null);
+
+    let (status, stderr) = runner.wait_for_exit();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert_eq!(fs::read(&sign_in_directory).unwrap(), contents);
+    let connection = listener.accept();
+    assert!(
+        matches!(&connection, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "{connection:?}"
+    );
 }
 
 #[test]

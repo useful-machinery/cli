@@ -123,6 +123,33 @@ steps:
 }
 
 #[tokio::test]
+async fn a_runner_step_reports_its_exit_code_and_a_fatal_signal() {
+    for (script, exit_code) in [("exit 7", Some(7)), ("kill -TERM $$", None)] {
+        let workflow = json!({
+            "schemaVersion": 1,
+            "steps": {"check": cmd(json!({"argv": ["sh", "-c", script]}))}
+        });
+        let fixture = AssignmentFixture::with_workflow(&workflow.to_string());
+        let mut session = fixture.connect(None).await;
+        #[cfg(target_os = "linux")]
+        assert_eq!(session.hello["payload"]["isolatesSteps"], 1);
+        session.start(&fixture.offer).await;
+        session.finish(&fixture.offer, "failed").await;
+
+        let detail = &finish(&session)["outcome"]["primaryIssue"]["detail"];
+        if let Some(exit_code) = exit_code {
+            assert_eq!(
+                *detail,
+                json!({"phase": "execution", "code": "command_exit", "exitCode": exit_code})
+            );
+        } else {
+            assert_eq!(detail["code"], "command_exit", "{detail}");
+            assert!(detail.get("exitCode").is_none(), "{detail}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_blocked_advisory_step_reports_its_failed_control_prerequisite() {
     let fixture = AssignmentFixture::two_invocation_workflow(
         r#"schemaVersion: 1
