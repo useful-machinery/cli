@@ -620,7 +620,7 @@
         "tests/cli/workflow_status.rs",
         "tests/cli/workflow_view.rs"
       ],
-      "uncovered": "The gate tests kill between commits. Faults inside one commit, including a partial temporary write, a failed or unsupported exchange, and oversized encoding, stay in crate tests. So do native lock-holder and PID exercises, rebound-path races, Cloud retained evidence with a linked ancestor, cache and read-once behavior, the quiescence bound and unavailable host identity, the reader's per-state table, and distinct predicates that share a refusal code. Portable record capture's run_changing and ownership_unproven also require injected conditions."
+      "uncovered": "The gate tests kill between commits. Faults inside one commit, including a partial temporary write, a failed or unsupported exchange, and oversized encoding, stay in crate tests. So do native lock-holder and PID exercises, rebound-path races, cache and read-once behavior, the quiescence bound and unavailable host identity, the reader's per-state table, and distinct predicates that share a refusal code. Portable record capture's run_changing and ownership_unproven also require injected conditions."
     },
     {
       "path": "crates/execution/src/workflow/login_check",

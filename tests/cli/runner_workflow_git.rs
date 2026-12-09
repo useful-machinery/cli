@@ -972,6 +972,45 @@ async fn a_continuation_runs_no_step_when_an_inherited_step_contradicts_the_prio
 }
 
 #[tokio::test]
+async fn a_continuation_refuses_retained_evidence_behind_a_linked_ancestor() {
+    let fixture = AssignmentFixture::two_invocation_workflow(INHERITING_WORKFLOW, false);
+    let server = serve(&fixture).await;
+    let broker = Broker::new(&server, Provider::GitHub);
+    let mut session = broker.connect().await;
+    let offer = &fixture.offer;
+    session.start(offer).await;
+    session.finish(offer, "failed").await;
+    let (report, workspace) = retained(&mut session, offer, "failed").await;
+    fs::remove_file(workspace.join("value.txt")).unwrap();
+    fs::write(workspace.join("ready"), b"").unwrap();
+
+    let next = inheriting_offer(offer, &report, "succeeded");
+    session
+        .prepare_numbered(&next, time::Duration::minutes(15), 21)
+        .await;
+    session.expect(&next, "continuation_ready").await;
+
+    let private = assignment_directory(&session, offer).join("private");
+    let relocated = private.with_file_name("private-relocated");
+    fs::rename(&private, &relocated).unwrap();
+    symlink(&relocated, &private).unwrap();
+    assert!(private.join("cloud-retained-v1").is_dir());
+
+    session.start_prepared(&next, 22).await;
+    let aborted = session.expect(&next, "execution_aborted").await;
+    assert_eq!(
+        aborted["payload"]["reason"], "execution_environment_lost",
+        "{aborted}"
+    );
+    assert_eq!(
+        aborted["payload"]["lastExecutionEventSequence"], 0,
+        "{aborted}"
+    );
+    assert_eq!(fs::read(workspace.join("calls")).unwrap(), b"a\nb\n");
+    assert!(!workspace.join("seen").exists());
+}
+
+#[tokio::test]
 async fn a_gitlab_continuation_rewires_its_origin_for_the_attempt_then_restores_it() {
     let fixture = AssignmentFixture::with_command_step(
         false,
