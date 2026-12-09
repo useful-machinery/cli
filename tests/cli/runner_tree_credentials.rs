@@ -1293,6 +1293,7 @@ async fn codex_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
         json!([{"provider": "codex", "met": false, "reason": "missing", "repairers": ["member"]}])
     );
     session.cancel_forcibly(&bob_member, 310).await;
+    session.finish_tree(&bob_member, "cancelled").await;
 
     let no_member = offer_in_mode(member.numbered_offer_without_source(ROOT, 400), mode);
     cloud.step_sign_in(&no_member, StepSignIn::NoMember);
@@ -1551,6 +1552,7 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
         "claude_code"
     );
     session.cancel_forcibly(&offer, 510).await;
+    session.finish_tree(&offer, "cancelled").await;
 
     fs::write(&refuse, []).unwrap();
     let offer = offer_in_mode(records.numbered_offer_without_source(ROOT, 600), mode);
@@ -1560,6 +1562,7 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
     assert_eq!(wait["credential"]["requirements"][0]["reason"], "refused");
     assert_step_sign_in(&observation, actor_path, None);
     session.cancel_forcibly(&offer, 610).await;
+    session.finish_tree(&offer, "cancelled").await;
 
     let offer = offer_in_mode(records.numbered_offer_without_source(ROOT, 700), mode);
     cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION));

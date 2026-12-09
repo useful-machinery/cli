@@ -2464,16 +2464,17 @@ impl PendingLocalContinuation {
     }
 
     /// What of this waiting run's carried state does not resolve against `workflow`, another
-    /// revision's, with `inputs` the run's inputs projected onto it: in this order, a record
+    /// revision's, with `inputs` the run's inputs projected onto it. First comes a record
     /// `position` naming no `workflow` step, or an element of a step that is not `forEach`
-    /// (`position_unresolved`); the root wait record's `then`, or its `onHandBack`, naming no
-    /// step, or the waiting or continuation step of a carried wait that is not a `workflow`
-    /// step of the nested workflow its root step names (`wait_target_unresolved`); the
-    /// retained outcome of a `workflow` step the continuation from either target would
-    /// inherit that is not a key of its `on` edges (`outcome_unrouted`); and a fan-out wait's
-    /// element beyond the list its step now reads, or under a step that is not `forEach`
-    /// (`items_unresolved`). One miss per code and step; none when everything resolves. A run
-    /// without a root wait record is `StateConflict`. Nothing is written.
+    /// (`position_unresolved`). Next is a root wait record's `then` or `onHandBack` naming no
+    /// step, or a carried wait's waiting or continuation step failing to resolve to a
+    /// `workflow` step of the nested workflow its root step names (`wait_target_unresolved`).
+    /// For a credential wait directly in that nested workflow, any defined waiting step
+    /// resolves. Next is an inherited outcome of a `workflow` step the continuation from
+    /// either target would keep that is not a key of its `on` edges (`outcome_unrouted`).
+    /// Last is a fan-out wait's element beyond the list its step now reads, or under a step
+    /// that is not `forEach` (`items_unresolved`). There is one miss per code and step.
+    /// A run without a root wait record is `StateConflict`. Nothing is written.
     pub fn resolve_carry(
         &self,
         workflow: &ResolvedWorkflow,
@@ -2532,15 +2533,15 @@ impl PendingLocalContinuation {
                 );
             }
         }
-        // The waiting and continuation steps of a carried wait must both be workflow steps
-        // of the nested workflow the root step names in this revision.
-        if let (Some(step), Some(waiting)) = (
+        // The nested targets must be workflow steps. A credential wait directly in the
+        // nested workflow can wait on a step of any kind.
+        if let (Some(step), Some(position)) = (
             wait.step.first().and_then(Value::as_str),
-            wait.nested_position()
-                .and_then(|position| position.first())
-                .and_then(Value::as_str),
-        ) && let Some(defined) = workflow_step(step)
+            wait.nested_position(),
+        ) && let Some(waiting) = position.first().and_then(Value::as_str)
+            && let Some(defined) = workflow_step(step)
         {
+            let credential_leaf = wait.kind == WaitKind::Credential && position.len() == 1;
             let root = &workflow.source.source_root;
             let child =
                 super::resolution::resolve_workflow_file(root, &root.join(&defined.workflow));
@@ -2549,10 +2550,10 @@ impl PendingLocalContinuation {
                 .filter(|target| *target != waiting);
             for target in std::iter::once(waiting).chain(continuation) {
                 let defines = child.as_ref().is_ok_and(|child| {
-                    matches!(
-                        child.definition.steps.get(target),
-                        Some(super::validated::ValidatedStep::Workflow(_))
-                    )
+                    child.definition.steps.get(target).is_some_and(|step| {
+                        (credential_leaf && target == waiting)
+                            || matches!(step, super::validated::ValidatedStep::Workflow(_))
+                    })
                 });
                 if !defines {
                     miss(

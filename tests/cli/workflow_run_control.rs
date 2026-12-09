@@ -1426,6 +1426,84 @@ fn a_credential_wait_is_carried_by_an_upgrade_and_retried() {
     );
 }
 
+#[test]
+fn an_upgrade_carries_a_credential_wait_entered_in_a_nested_run() {
+    let bundle = TreeBundle::new(CREDENTIAL_WAIT_ROOT);
+    bundle.write_source("child.yaml", CREDENTIAL_WAIT_AGENT);
+    bundle.write_source("system.md", "system");
+    bundle.write_source("message.md", "prompt");
+    let root = CREDENTIAL_WAIT_ROOT.replacen("schemaVersion: 1\n", WAIT_TREE_HEADER, 1);
+    let published = PublishedWaitTree::publish_root(bundle, &root);
+    let claude = ClaudeCodeFixture::with_execution(
+        "2.1.300 (Claude Code)",
+        COMPLETE_HELP,
+        true,
+        CREDENTIAL_WAIT_CLAUDE,
+    );
+    let config = published.bundle.execution_root().join("claude");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("reset"), format!("{CREDENTIAL_FUTURE_RESET}\n")).unwrap();
+    let path = fixture_path_with_host_tools(&[claude.path_directory()]);
+    let with_claude = |mut command: std::process::Command| {
+        command
+            .env("PATH", &path)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .output()
+            .unwrap()
+    };
+    let terminal = completed(&with_claude(
+        published.create_command(&published.definition, &[]),
+    ));
+    assert_eq!(terminal["wait"]["kind"], "credential", "{terminal}");
+    assert_eq!(
+        terminal["wait"]["step"],
+        serde_json::json!(["stage", "answer"]),
+        "{terminal}"
+    );
+    let predecessor = PathBuf::from(terminal["runDirectory"].as_str().unwrap());
+    let predecessor_id = run_record(&predecessor)["id"].as_str().unwrap().to_owned();
+    let home = Some(&published.home);
+    let upgrade = || with_claude(control_command(home, "upgrade", &predecessor_id, &[]));
+
+    published.bundle.write_source(
+        "child.yaml",
+        &CREDENTIAL_WAIT_AGENT.replace("answer", "reply"),
+    );
+    assert_eq!(published.republish(&[])["revision"]["n"], 2);
+    upgrade_refused(&upgrade(), "successor", &["wait_target_unresolved"]);
+    assert_eq!(run_record(&predecessor)["state"], "waiting");
+
+    published.bundle.write_source(
+        "child.yaml",
+        &format!("{CREDENTIAL_WAIT_AGENT}# revision 3\n"),
+    );
+    assert_eq!(published.republish(&[])["revision"]["n"], 3);
+    let upgraded = completed(&upgrade());
+    assert_eq!(upgraded["outcome"], "upgraded", "{upgraded}");
+    assert_eq!(upgraded["wait"], terminal["wait"], "{upgraded}");
+    let successor = PathBuf::from(upgraded["runDirectory"].as_str().unwrap());
+    assert_ne!(successor, predecessor);
+    assert_eq!(run_record(&predecessor)["outcome"], "superseded");
+
+    let retried = last_document(&with_claude(control_command(
+        home,
+        "retry",
+        &successor,
+        &[],
+    )));
+    assert_eq!(retried["outcome"], "succeeded", "{retried}");
+    assert_eq!(
+        retried["result"]["continuation"]["reason"], "retry",
+        "{retried}"
+    );
+    let children = successor.join("children/stage");
+    assert_eq!(ordinals_of(&children), ["000001", "000002"]);
+    assert_eq!(run_record(&children.join("000001"))["state"], "waiting");
+    let retried_child = run_record(&children.join("000002"));
+    assert_eq!(retried_child["outcome"], "succeeded", "{retried_child}");
+    assert_eq!(retried_child["revision"], 3, "{retried_child}");
+}
+
 // `pause` parks the run before its step until `unpause` names it, and `create --pause-before` sets
 // a stop before the first step starts.
 #[test]
