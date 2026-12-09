@@ -2855,7 +2855,7 @@ struct SuccessorStageChildrenFixture {
     child_path: PathBuf,
     child_before_upgrade: BTreeMap<PathBuf, Option<Vec<u8>>>,
     _writable_trees: [WritableTreeCopyOnDrop; 4],
-    _fixture: AdmittedFixture,
+    fixture: AdmittedFixture,
 }
 
 async fn successor_with_imported_design_child() -> SuccessorStageChildrenFixture {
@@ -2967,7 +2967,7 @@ steps:
             successor_writable,
             copy_writable,
         ],
-        _fixture: fixture,
+        fixture,
     }
 }
 
@@ -3015,7 +3015,9 @@ async fn a_successor_imports_the_predecessors_stage_children_without_their_works
 #[tokio::test]
 async fn a_successor_reads_imported_stage_history_from_the_copied_child() {
     let fixture = successor_with_imported_design_child().await;
-    let history = stage_history(&fixture.successor_path, false, None).unwrap();
+    let alias = fixture.fixture.run_path("alias");
+    std::os::unix::fs::symlink(&fixture.successor_path, &alias).unwrap();
+    let history = stage_history(&alias, false, None).unwrap();
     let design = history
         .0
         .iter()

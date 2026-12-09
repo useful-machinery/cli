@@ -1130,7 +1130,8 @@ pub(super) fn stage_history(
     include_readers: bool,
     requested_digest: Option<&str>,
 ) -> Result<StageHistory, LocalRunDirectoryError> {
-    let (_, root) = open_run_root(directory)?;
+    let (directory, root) = open_run_root(directory)?;
+    let directory = directory.as_path();
     let state = read_state(&root)?;
     let mut stages = Vec::new();
     let mut budget = RetainedReadBudget::default();
