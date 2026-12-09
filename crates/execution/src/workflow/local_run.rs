@@ -2534,12 +2534,12 @@ impl PendingLocalContinuation {
         }
         // The waiting and continuation steps of a carried wait must both be workflow steps
         // of the nested workflow the root step names in this revision.
-        if wait.is_carried()
-            && let (Some(step), Some(waiting)) = (
-                wait.step.first().and_then(Value::as_str),
-                wait.step.last().and_then(Value::as_str),
-            )
-            && let Some(defined) = workflow_step(step)
+        if let (Some(step), Some(waiting)) = (
+            wait.step.first().and_then(Value::as_str),
+            wait.nested_position()
+                .and_then(|position| position.first())
+                .and_then(Value::as_str),
+        ) && let Some(defined) = workflow_step(step)
         {
             let root = &workflow.source.source_root;
             let child =
@@ -6240,6 +6240,11 @@ pub struct ChildRunParent {
 }
 
 impl ChildRunParent {
+    /// The directory in which this parent records its run and creates its children.
+    pub fn run_directory(&self) -> &Path {
+        &self.normalized
+    }
+
     /// The parent's `run.json`, which a child's record descends from.
     pub fn record(&self) -> &WorkflowRunRecord {
         &self.record
@@ -9405,7 +9410,7 @@ pub fn replayed_nested_wait(
 impl AttemptControls {
     /// The control values attempt `attempt_number` of the nested run at `nested` starts with.
     /// Controls are recorded on the root at `root` alone, the nested run being at the root's
-    /// path `prefix` (`[<step>]` or `[<step>, {"item": n}]`): the wait copies of the nested
+    /// path `prefix` (each step and its item, when it fans out): the wait copies of the nested
     /// run's earlier attempts are paired with the root's wait copies by identity and full path
     /// or by replay. A carried wait that continues at its own step supplies `answers` at
     /// that step, even in a fresh nested run. A wait that continues at another step
@@ -10027,14 +10032,13 @@ pub enum WaitChild {
     /// fan-out waiting at element n, `children/<step>/<n>/<NNNNNN>`, relative to the run
     /// directory.
     Owned { locator: PathBuf, item: Option<u64> },
-    /// A wait the root carries from a nested run, whose `step` is the root step's path
-    /// followed by the nested step: `locator` is the waiting element's nested run in
-    /// `Owned`'s canonical form, and `child`, the rest of the payload's path, the nested
-    /// step's own child relative to the nested run, canonical as a plain step's.
+    /// A wait carried from a nested run: `locator` names the immediate nested run in
+    /// `Owned`'s canonical form, and `step` and `child` are the remaining waiting position
+    /// and child path relative to that nested run.
     Carried {
         locator: PathBuf,
         item: Option<u64>,
-        step: String,
+        step: Vec<Value>,
         child: PathBuf,
     },
     /// Anything else: another step's or element's child, a path that is not canonical, or a
@@ -10050,38 +10054,54 @@ pub fn wait_child(wait: &WaitRecord) -> WaitChild {
     let Some(locator) = wait.payload.get("child") else {
         return WaitChild::Absent;
     };
-    let (step, element, nested) = match wait.step.as_slice() {
-        [Value::String(step)] => (step.as_str(), None, None),
-        [Value::String(step), Value::String(nested)] => (step.as_str(), None, Some(nested)),
-        position => match (wait.fan_out_element(), position.get(2)) {
-            (Some((step, item)), None) => (step, Some(item), None),
-            (Some((step, item)), Some(Value::String(nested))) => (step, Some(item), Some(nested)),
-            _ => return WaitChild::Unowned,
-        },
-    };
     let Some(locator) = locator.as_str() else {
         return WaitChild::Unowned;
     };
     let segments = locator.split('/').collect::<Vec<_>>();
-    let Some(taken) = canonical_child(step, element, &segments) else {
+    let Some((taken, item, nested_position)) = canonical_child_at(&wait.step, &segments) else {
         return WaitChild::Unowned;
     };
     let (head, rest) = segments.split_at(taken);
-    match nested {
-        None if rest.is_empty() => WaitChild::Owned {
-            locator: PathBuf::from(locator),
-            item: element,
-        },
-        Some(nested) if canonical_child(nested, None, rest) == Some(rest.len()) => {
-            WaitChild::Carried {
-                locator: PathBuf::from(head.join("/")),
-                item: element,
-                step: nested.clone(),
-                child: PathBuf::from(rest.join("/")),
-            }
-        }
-        _ => WaitChild::Unowned,
+    let mut position = nested_position;
+    let mut segments = rest;
+    while !position.is_empty() {
+        let Some((taken, _, nested)) = canonical_child_at(position, segments) else {
+            return WaitChild::Unowned;
+        };
+        position = nested;
+        segments = &segments[taken..];
     }
+    if !segments.is_empty() {
+        return WaitChild::Unowned;
+    }
+    if nested_position.is_empty() {
+        WaitChild::Owned {
+            locator: PathBuf::from(locator),
+            item,
+        }
+    } else if wait.is_carried() {
+        WaitChild::Carried {
+            locator: PathBuf::from(head.join("/")),
+            item,
+            step: nested_position.to_vec(),
+            child: PathBuf::from(rest.join("/")),
+        }
+    } else {
+        WaitChild::Unowned
+    }
+}
+
+/// Consumes the first step and its optional fan-out item and checks its child locator.
+fn canonical_child_at<'a>(
+    position: &'a [Value],
+    segments: &[&str],
+) -> Option<(usize, Option<u64>, &'a [Value])> {
+    let [Value::String(step), rest @ ..] = position else {
+        return None;
+    };
+    let item = fan_out_element(position).map(|(_, item)| item);
+    let nested = &rest[usize::from(item.is_some())..];
+    Some((canonical_child(step, item, segments)?, item, nested))
 }
 
 /// How many of `segments` the canonical child locator of `step`, at fan-out element
@@ -10091,7 +10111,10 @@ fn canonical_child(step: &str, element: Option<u64>, segments: &[&str]) -> Optio
     if !super::schema_common::is_identifier(step) {
         return None;
     }
-    let expected_element = element.and_then(attempt_directory_name);
+    let expected_element = match element {
+        Some(item) => Some(attempt_directory_name(item)?),
+        None => None,
+    };
     let (ordinal, taken) = match (segments, expected_element.as_deref()) {
         ([CHILDREN_DIRECTORY, named, ordinal, ..], None) if *named == step => (*ordinal, 3),
         ([CHILDREN_DIRECTORY, named, named_element, ordinal, ..], Some(expected))

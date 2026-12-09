@@ -5517,6 +5517,43 @@ async fn retry_control_continues_the_run_itself() {
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
 }
 
+async fn reports_after_immediate_repair_retry(exit_steps: Vec<Value>) -> Vec<ExecutionReport> {
+    let mut fixture = control_wait_fixture_tuned("repair", &[], |dependencies| {
+        // The retry exits before any record poll beside the command can see attempt 2 running.
+        dependencies.with_resume_intervals(ResumeIntervals {
+            record: Duration::from_secs(3600),
+            ..TEST_INTERVALS
+        })
+    });
+    stage_state(&fixture.log, "landed", "", &[(2, exit_steps)]);
+    start(&mut fixture).await;
+    wait_for_waiting(&mut fixture).await;
+    send_control(&mut fixture, CONTROL_ID, resolving("retry", "repair"));
+    finished_reports(&mut fixture.manager).await
+}
+
+#[tokio::test]
+async fn retry_control_that_exits_immediately_clears_the_wait_before_finish() {
+    let reports = reports_after_immediate_repair_retry(vec![]).await;
+
+    assert_eq!(terminal_count(&reports), 1);
+    assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
+    let roots = progress(&reports);
+    let (_, attempt, state, position) = roots.last().expect("expected a progress report");
+    assert_eq!((*attempt, *state, position), (2, "running", &json!([])));
+}
+
+#[tokio::test]
+async fn retry_control_that_exits_immediately_reports_changed_steps_without_the_wait() {
+    let reports = reports_after_immediate_repair_retry(vec![step("merge", "succeeded")]).await;
+
+    let frames = step_frames(&reports);
+    let (sequence, steps) = frames.last().expect("expected a progress report");
+    assert_eq!(steps, &[observed(json!([]), 2, "merge", "succeeded")]);
+    let roots = progress(&reports);
+    assert_eq!(roots.last(), Some(&(*sequence, 2, "running", json!([]))));
+}
+
 // A Cloud `retry` naming a held `host` wait is applied with `workflow run retry`, which
 // continues the run itself; no `resume` follows it.
 #[tokio::test]
@@ -5540,19 +5577,7 @@ async fn retry_control_continues_a_run_waiting_for_a_credential() {
 }
 
 async fn retry_held_wait(mut fixture: Fixture, kind: &str) {
-    fs::write(fixture.log.join("gate"), b"").unwrap();
-    fs::write(fixture.log.join("proceed"), b"").unwrap();
-    start(&mut fixture).await;
-    wait_for_waiting(&mut fixture).await;
-    crate::service::test_support::with_watchdog(poll_resumes_while(&fixture.log, |resumed| {
-        resumed == 0
-    }))
-    .await
-    .expect("the held wait was not evaluated");
-    // The control waits for the pause after the evaluation, which holds the wait.
-    send_control(&mut fixture, CONTROL_ID, resolving("retry", kind));
-    fs::remove_file(fixture.log.join("gate")).unwrap();
-    let reports = finished_reports(&mut fixture.manager).await;
+    let reports = retry_during_held_wait(&mut fixture, kind).await;
 
     let commands = logged_lines(&fixture.log, "control.args");
     assert_eq!(commands.len(), 1);
@@ -5565,6 +5590,88 @@ async fn retry_held_wait(mut fixture: Fixture, kind: &str) {
     );
     assert_eq!(terminal_count(&reports), 1);
     assert_eq!(chosen_outcome(&reports).as_deref(), Some("landed"));
+}
+
+async fn retry_during_held_wait(fixture: &mut Fixture, kind: &str) -> Vec<ExecutionReport> {
+    fs::write(fixture.log.join("gate"), b"").unwrap();
+    fs::write(fixture.log.join("proceed"), b"").unwrap();
+    start(fixture).await;
+    wait_for_waiting(fixture).await;
+    crate::service::test_support::with_watchdog(poll_resumes_while(&fixture.log, |resumed| {
+        resumed == 0
+    }))
+    .await
+    .expect("the held wait was not evaluated");
+    // The control waits for the pause after the evaluation, which holds the wait.
+    send_control(fixture, CONTROL_ID, resolving("retry", kind));
+    fs::remove_file(fixture.log.join("gate")).unwrap();
+    finished_reports(&mut fixture.manager).await
+}
+
+#[tokio::test]
+async fn rejected_retry_at_a_held_wait_for_a_credential_is_refused_and_the_run_lands() {
+    let mut fixture = credential_wait_fixture("gated refuse continue");
+    let reports = retry_during_held_wait(&mut fixture, "credential").await;
+
+    assert_refused_retry_landed(&reports);
+    assert_eq!(order(&fixture.log), ["resume", "retry", "resume"]);
+}
+
+#[tokio::test]
+async fn rejected_retry_at_a_held_wait_for_a_control_is_refused_and_the_run_lands() {
+    let mut fixture = control_wait_fixture("repair", &[("TREE_TEST_RESUMES", "refuse continue")]);
+    start(&mut fixture).await;
+    wait_for_waiting(&mut fixture).await;
+    send_control(&mut fixture, CONTROL_ID, resolving("retry", "repair"));
+    let reports = finished_reports(&mut fixture.manager).await;
+
+    assert_refused_retry_landed(&reports);
+    assert_eq!(order(&fixture.log), ["retry", "resume"]);
+}
+
+fn assert_refused_retry_landed(reports: &[ExecutionReport]) {
+    assert_eq!(
+        control_applications(reports),
+        [refused(CONTROL_ID, "continuation_nodes_unsatisfied")]
+    );
+    assert_landed_without_aborting(reports);
+}
+
+#[tokio::test]
+async fn rejected_evaluations_of_a_held_wait_without_a_control_retry_until_the_run_lands() {
+    let mut fixture = credential_wait_fixture("refuse refuse continue");
+    fs::write(fixture.log.join("proceed"), b"").unwrap();
+    let reports = execute(&mut fixture).await;
+
+    assert_landed_without_aborting(&reports);
+    assert_eq!(resumes(&fixture.log), 3);
+}
+
+fn assert_landed_without_aborting(reports: &[ExecutionReport]) {
+    assert!(
+        reports
+            .iter()
+            .all(|report| !matches!(report, ExecutionReport::Aborted { .. })),
+        "{reports:#?}"
+    );
+    assert_eq!(terminal_count(reports), 1);
+    assert_eq!(chosen_outcome(reports).as_deref(), Some("landed"));
+}
+
+#[tokio::test]
+async fn unanswered_resume_of_a_held_wait_aborts_the_run() {
+    let mut fixture = credential_wait_fixture("silent");
+    let reports = execute(&mut fixture).await;
+
+    assert_eq!(resumes(&fixture.log), 1);
+    assert!(
+        matches!(
+            reports.last(),
+            Some(ExecutionReport::Aborted { reason, .. }) if reason == "runner_internal_failure"
+        ),
+        "{reports:#?}"
+    );
+    assert_eq!(terminal_count(&reports), 1);
 }
 
 #[tokio::test]
@@ -5678,6 +5785,9 @@ async fn withdraw_control_on_a_waiting_run_ends_it_withdrawn_without_a_resume() 
     assert_eq!(resumes(&fixture.log), 0);
     assert_eq!(order(&fixture.log), ["withdraw"]);
     assert_eq!(terminal_count(&reports), 1);
+    let roots = progress(&reports);
+    let (_, attempt, state, _) = roots.last().expect("expected a progress report");
+    assert_eq!((*attempt, *state), (1, "waiting"));
     let Some(ExecutionReport::TreeFinished { outcome, exit, .. }) = reports.last() else {
         panic!("expected a tree finish: {reports:#?}");
     };

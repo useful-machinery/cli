@@ -24,7 +24,7 @@ use super::run_records::{RunRecordStore, TreeFile};
 use super::runner_agent_login::{clear_service_credentials, private_json_answer};
 use super::runner_grant_tokens::{issued, wait_for_token};
 use super::runner_tree_handover::{continuation_offer, released_run};
-use super::runner_tree_wait::wait_for_wait;
+use super::runner_tree_wait::{control_wait, send_control, wait_for_wait};
 use super::sign_in::{
     CODE, CodexDeviceProgram, DeviceOutcome, GENERATION, SIGN_IN_ID, SignInCloud, SignInProgram,
 };
@@ -1673,6 +1673,149 @@ async fn a_kept_credential_wait_continues_when_its_actor_signs_in() {
     assert_eq!(
         environment(&observation)["CLAUDE_CONFIG_DIR"],
         actor_home.to_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn retries_keep_then_continue_a_two_level_credential_wait() {
+    let witnesses = Witnesses::new();
+    let host_home = witnesses.path("host-claude");
+    fs::create_dir(&host_home).unwrap();
+    let refused = ClaudeKeyFailure::Unauthorized.stand_in();
+    let success = ClaudeCodeStandIn::new(&ClaudeCodeScript::response());
+    fs::write(
+        witnesses.path("claude"),
+        format!(
+            "#!/bin/sh\n\
+             if [ -f \"${{CLAUDE_CONFIG_DIR-}}/repaired\" ]; then exec {success} \"$@\"; fi\n\
+             exec {refused} \"$@\"\n",
+            success = quote(success.path_directory().join("claude").to_str().unwrap()),
+            refused = quote(refused.path_directory().join("claude").to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+
+    let mut leaf = sign_in_agent_workflow();
+    let properties = leaf.as_object_mut().unwrap();
+    properties.remove("name");
+    properties.remove("requires");
+    leaf["environmentPassthrough"] = json!(["CLAUDE_CONFIG_DIR"]);
+    let records = RunRecordStore::start(&[
+        TreeFile {
+            path: ROOT,
+            bytes: b"schemaVersion: 1
+name: nestedCredentialWait
+environmentPassthrough: [CLAUDE_CONFIG_DIR]
+inputs:
+  parts: {kind: json, default: parts.json}
+outcomes: [succeeded, failed]
+steps:
+  parts:
+    kind: workflow
+    workflow: part.yaml
+    forEach: inputs.parts
+    on: {succeeded: exit.succeeded, failed: exit.failed}
+",
+            executable: false,
+        },
+        TreeFile {
+            path: "parts.json",
+            bytes: br#"["only"]"#,
+            executable: false,
+        },
+        TreeFile {
+            path: "part.yaml",
+            bytes: b"schemaVersion: 1
+environmentPassthrough: [CLAUDE_CONFIG_DIR]
+outcomes: [succeeded, failed]
+steps:
+  partBuild:
+    kind: workflow
+    workflow: build.yaml
+    on: {succeeded: exit.succeeded, failed: exit.failed}
+",
+            executable: false,
+        },
+        TreeFile {
+            path: "build.yaml",
+            bytes: leaf.to_string().as_bytes(),
+            executable: false,
+        },
+        TreeFile {
+            path: "system.md",
+            bytes: b"Exercise the fixture harness.",
+            executable: false,
+        },
+    ])
+    .await;
+    let cloud = Cloud::default();
+    let offer = records.offer_without_source(ROOT);
+    cloud.run_actor(&offer, true);
+    let mut session = connect(
+        &records,
+        &cloud,
+        &witnesses,
+        None,
+        &[("CLAUDE_CONFIG_DIR", host_home.to_str().unwrap())],
+    )
+    .await;
+    session.start(&offer).await;
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+
+    let applied = send_control(
+        &mut session,
+        &offer,
+        4,
+        json!({"kind": "retry", "wait": control_wait(&wait)}),
+    )
+    .await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+    assert_eq!(applied["payload"]["actionOutcome"], "waiting", "{applied}");
+    let again = wait_for_wait(&mut session, &offer, "credential").await;
+    let since = |wait: &Value| {
+        time::OffsetDateTime::parse(
+            wait["since"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+    };
+    assert!(since(&again) > since(&wait), "{wait} -> {again}");
+    for wait in [&wait, &again] {
+        assert_eq!(
+            wait["step"],
+            json!(["parts", {"item": 1}, "partBuild", "invoke"]),
+            "{wait}"
+        );
+        assert_eq!(
+            wait["credential"]["requirements"][0]["reason"], "refused",
+            "{wait}"
+        );
+    }
+
+    // Repair the host login in place so polling cannot identify a different credential.
+    fs::write(host_home.join("repaired"), b"").unwrap();
+    let applied = send_control(
+        &mut session,
+        &offer,
+        5,
+        json!({"kind": "retry", "wait": control_wait(&again)}),
+    )
+    .await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+    assert_eq!(
+        applied["payload"]["actionOutcome"], "succeeded",
+        "{applied}"
+    );
+    session.finish_tree(&offer, "succeeded").await;
+    session.wait_for_idle().await;
+    session.flush_observations().await;
+    assert!(
+        session
+            .observed
+            .iter()
+            .all(|frame| frame["type"] != "execution_aborted"),
+        "{:?}",
+        session.observed
     );
 }
 

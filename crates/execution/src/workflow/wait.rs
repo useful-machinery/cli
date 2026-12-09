@@ -868,13 +868,13 @@ impl WaitRecord {
         .ok_or(LocalRunDirectoryError::WaitRecordInvalid)
     }
 
-    /// The record of the wait a root carries from its nested run's record `nested`: the
+    /// The record of the wait a run carries from its nested run's record `nested`: the
     /// nested wait's `kind`, `since` and `payload`, its `child` replaced by `child`, the
-    /// nested run's child relative to the root's run directory; `step` the path `prefix`
-    /// from the root to the nested run, `[<step>]` or `[<step>, {"item": n}]`, followed by
-    /// the nested wait's `step`; `then` the root's step, `nestedThen` the nested continuation
-    /// when it differs from the waiting step, and the rule the kind derives for the root run,
-    /// whose `run.id` and `wait.id` the controls recorded on the root
+    /// nested run's child relative to the carrying run's directory; `step` the path `prefix`
+    /// from the carrying run to its immediate child, `[<step>]` or `[<step>, {"item": n}]`,
+    /// followed by the nested wait's `step`; `then` the carrying run's step, `nestedThen`
+    /// the nested continuation when it differs from the waiting step, and the rule the kind
+    /// derives for the carrying run, whose `run.id` and `wait.id` its controls
     /// correlate with; a `stop` correlates its lift by the stop's `payload.before` in place
     /// of `then`. A kind that derives no rule, or a record that is not valid, is
     /// `WaitRecordInvalid`.
@@ -916,11 +916,17 @@ impl WaitRecord {
         self.step.len() >= 2 && self.step.last().is_some_and(Value::is_string)
     }
 
+    /// The waiting position relative to the immediate nested run of a carried wait.
+    pub fn nested_position(&self) -> Option<&[Value]> {
+        let prefix_len = 1 + usize::from(self.fan_out_element().is_some());
+        self.is_carried().then(|| &self.step[prefix_len..])
+    }
+
     /// The continuation step of a carried wait within the nested workflow.
     pub(crate) fn nested_continuation_step(&self) -> Option<&str> {
         self.nested_then
             .as_deref()
-            .or_else(|| self.step.last().and_then(Value::as_str))
+            .or_else(|| self.nested_position()?.first()?.as_str())
     }
 
     /// The wait's identity `<kind>@<since>`, which a control names in its `wait`.
@@ -1854,15 +1860,15 @@ pub fn position_path(position: &[Value]) -> String {
 }
 
 /// The fan-out step and element a position names: its step and n when the position is
-/// `[<step>, {"item": n}]` or, for a nested run's step at that element, that path followed
-/// by the nested step's id, read from its first two elements; `None` for a bare `[<step>]`
-/// or any other shape.
+/// `[<step>, {"item": n}]` or that path followed by a nested step position. Returns
+/// `None` for a bare `[<step>]` or any other shape.
 pub(crate) fn fan_out_element(position: &[Value]) -> Option<(&str, u64)> {
     let ([Value::String(step), Value::Object(element)]
     | [
         Value::String(step),
         Value::Object(element),
         Value::String(_),
+        ..,
     ]) = position
     else {
         return None;

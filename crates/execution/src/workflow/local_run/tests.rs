@@ -4582,6 +4582,43 @@ fn a_wait_names_its_own_child_only_by_the_canonical_locator() {
 }
 
 #[test]
+fn a_carried_wait_names_each_child_by_its_canonical_locator() {
+    for (position, child, expected) in [
+        (
+            json!(["stage", "build"]),
+            "children/stage/000001/children/build/000002",
+            WaitChild::Carried {
+                locator: PathBuf::from("children/stage/000001"),
+                item: None,
+                step: vec![json!("build")],
+                child: PathBuf::from("children/build/000002"),
+            },
+        ),
+        (
+            json!(["parts", {"item": 2}, "partBuild", "gate"]),
+            "children/parts/000002/000001/children/partBuild/000001/children/gate/000003",
+            WaitChild::Carried {
+                locator: PathBuf::from("children/parts/000002/000001"),
+                item: Some(2),
+                step: vec![json!("partBuild"), json!("gate")],
+                child: PathBuf::from("children/partBuild/000001/children/gate/000003"),
+            },
+        ),
+    ] {
+        let mut wait = repair_wait_naming(position, json!(child));
+        wait.then = wait.step[0].as_str().unwrap().to_owned();
+        assert_eq!(wait_child(&wait), expected);
+    }
+
+    let mut wait = repair_wait_naming(
+        json!(["parts", {"item": 2}, "partBuild", "gate"]),
+        json!("children/parts/000002/000001/children/other/000001/children/gate/000003"),
+    );
+    wait.then = "parts".to_owned();
+    assert_eq!(wait_child(&wait), WaitChild::Unowned);
+}
+
+#[test]
 fn a_run_id_locates_its_run_under_the_home_and_the_home_lists_every_run() {
     let fixture = tree_fixture();
     let home_root = fixture.run_path("home");

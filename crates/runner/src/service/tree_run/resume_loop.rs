@@ -2,9 +2,11 @@
 //! attempt. After `useful workflow run create` and each later `useful` process exits, the loop
 //! reads `run.json`: `exited` ends the loop; `waiting` reads `wait.json` and, for a rule
 //! with source `um` or `cloud`, runs `useful workflow run resume` once a control or event
-//! is applied. For other conditions it runs on entry and then at an interval, longer while
-//! the condition is unavailable; `running` with no process left (an abandoned attempt or an
-//! unchained `continued` edge) runs `resume` once. A cancellation of a waiting run is
+//! is applied. For other conditions it runs on entry and then at an interval. If the engine
+//! rejects a retry or resume and leaves the same wait in place, the loop evaluates it again
+//! at the longer interval for an unavailable condition. An unanswered resume at the same
+//! wait aborts the attempt. A `running` record with no process left (an abandoned attempt or
+//! an unchained `continued` edge) runs `resume` once. A cancellation of a waiting run is
 //! `useful workflow run cancel`; the runner's shutdown ends the loop with the record
 //! as it stands. Between and during the processes the loop reports each new root position as
 //! `tree_progress`, numbered from 1 apart from the attempt's transitions, with the step
@@ -67,7 +69,7 @@ use futures_util::future::FusedFuture as _;
 use opentelemetry::KeyValue;
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
-use useful_execution::{CancellationReason, CancellationSource, ConditionError, wait_identity};
+use useful_execution::{CancellationReason, CancellationSource, wait_identity};
 use useful_runner_protocol::{
     RunControl, RunControlAction, RunControlApplication, RunControlOutcome, RunControlSkip,
     RunControlWait, RunWaitEvent, RunWaitEventApplication, RunWaitEventOutcome, TreeProgressWait,
@@ -252,35 +254,21 @@ pub(in crate::service) enum DriveFailure {
 /// progress report for steps alone.
 pub(in crate::service) type ReportSink<'a> = &'a (dyn Fn(ExecutionReport) -> bool + Sync);
 
-/// What the last `resume` of a still-waiting run said about its wait.
+/// What the last `retry` or `resume` of a still-waiting run said about its wait.
 enum Answer {
     /// `outcome` `waiting`: the wait holds.
     Held,
-    /// Refused with `wait_condition_unavailable`: the condition could not be read.
-    Unavailable,
-    /// Anything else leaves the wait unresolved with no reason to ask again.
-    Refused,
+    /// `outcome` `rejected`: the engine declined to continue, so ask again later.
+    Rejected,
+    /// No document with a recognized answer about the wait.
+    Unanswered,
 }
 
 fn answer(document: Option<&Value>) -> Answer {
-    let Some(document) = document else {
-        return Answer::Refused;
-    };
-    if document["outcome"] == "waiting" {
-        return Answer::Held;
-    }
-    let unavailable = document["outcome"] == "rejected"
-        && document["diagnostics"]
-            .as_array()
-            .is_some_and(|diagnostics| {
-                diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic["code"] == ConditionError::UNAVAILABLE)
-            });
-    if unavailable {
-        Answer::Unavailable
-    } else {
-        Answer::Refused
+    match document.and_then(|document| document["outcome"].as_str()) {
+        Some("waiting") => Answer::Held,
+        Some("rejected") => Answer::Rejected,
+        _ => Answer::Unanswered,
     }
 }
 
@@ -373,12 +361,13 @@ impl Progress<'_> {
     /// observations among `steps` that are new or changed, at most 64 a report. A report for
     /// steps alone restates the last root observation, or, before any, the record's attempt
     /// and position with no wait. A waiting record whose wait record is still unwritten
-    /// reports nothing. An exited record reports newly discovered resume steps as root news
-    /// before offering any changed step observations separately. A report for steps alone
-    /// that the sink refuses is not a failure: its observations and those after it stay
-    /// unreported, under the same sequence, for the next read to offer again. This updates
-    /// whether the run is waiting only when the loop queues a report that carries the root
-    /// as news. The last read is kept for the overview on every observation.
+    /// reports nothing. An exited record reports root news when it has newly discovered
+    /// resume steps or exits in an attempt after the last reported wait. Any changed step
+    /// observations follow separately. If the sink refuses a report for steps alone, the
+    /// loop continues and offers those observations and any that follow under the same
+    /// sequence on the next read. This updates whether the run is waiting only when the
+    /// loop queues a report that carries the root as news. The last read is kept for the
+    /// overview on every observation.
     fn observe(
         &mut self,
         run: &TreeRun,
@@ -412,7 +401,13 @@ impl Progress<'_> {
                 .is_none_or(|root| root.resumed_from.is_none());
         let observed = match (record.state, wait) {
             (RecordState::Waiting, None) => return Ok(()),
-            (RecordState::Exited, _) => new_resume_steps.then(|| observe_root(None)),
+            (RecordState::Exited, _) => {
+                let finished_after_wait = self
+                    .last
+                    .as_ref()
+                    .is_some_and(|root| root.wait.is_some() && record.attempts > root.attempt);
+                (new_resume_steps || finished_after_wait).then(|| observe_root(None))
+            }
             (RecordState::Running, _) => Some(observe_root(None)),
             (RecordState::Waiting, Some(wait)) => Some(observe_root(Some(TreeProgressWait {
                 kind: wait.kind.clone(),
@@ -937,12 +932,12 @@ async fn drive_to_end(driver: &mut Driver<'_>) -> Result<TreeEnd, DriveFailure> 
                         (false, true) => Pause::Now,
                         (awaits_delivery_or_control, false) => match answer(exit.document.as_ref())
                         {
-                            Answer::Refused => {
-                                return Err(DriveFailure::Cause("tree_run_resume_refused"));
+                            Answer::Unanswered => {
+                                return Err(DriveFailure::Cause("tree_run_resume_unanswered"));
                             }
-                            _ if awaits_delivery_or_control => Pause::Control,
+                            Answer::Rejected => Pause::For(run.intervals.unavailable),
+                            Answer::Held if awaits_delivery_or_control => Pause::Control,
                             Answer::Held => Pause::For(run.intervals.held),
-                            Answer::Unavailable => Pause::For(run.intervals.unavailable),
                         },
                     }
                 }
@@ -1362,7 +1357,8 @@ impl Driver<'_> {
     /// Applies `control` to the run at `directory`, which no process holds, and reports its
     /// application. A control naming a wait the run does not currently wait on is skipped
     /// `wait_not_current` and runs nothing. A `retry` runs as the loop's next command, `Ran`
-    /// with its exit once it applied or was cancelled; a `withdraw` that applied is
+    /// with its exit once it applied, was cancelled or was rejected by the engine, the
+    /// rejection reported `refused`; a `withdraw` that applied is
     /// `Changed`, for the loop to read the record it left, and is followed by no `resume`;
     /// any other control that applied is `Due`, for `resume` to act on it; and one that did
     /// not, or that the assignment's cancellation abandoned unreported, leaves the run
@@ -1411,9 +1407,7 @@ impl Driver<'_> {
                     .await;
             let applied = matches!(outcome, RunControlOutcome::Applied { .. });
             self.report_control(control.control_id, outcome)?;
-            let handover_refused = self.progress.restored_attempt.is_some()
-                && refusal(exit.document.as_ref()).is_some();
-            if applied || handover_refused || exit.cancellation.is_some() {
+            if applied || refusal(exit.document.as_ref()).is_some() || exit.cancellation.is_some() {
                 return Ok(Some(Woken::Ran(exit)));
             }
             let waiting = self

@@ -1668,12 +1668,12 @@ fn lift_arguments(run_directory: &Path, step: Option<&str>) -> Vec<OsString> {
     arguments
 }
 
-/// The application a control command's last JSON document reports: `refused` with its first
-/// diagnostic's code, `applied` with any other `outcome` the protocol carries (1 to 64
-/// characters), and `None` for one that reports neither.
+/// The application a control command's last JSON document reports. A `refused` or `rejected`
+/// outcome needs a first diagnostic with a valid code to report `refused`. Any other outcome
+/// the protocol carries (1 to 64 characters) is `applied`. Otherwise this returns `None`.
 fn reported(document: &Value) -> Option<RunControlOutcome> {
     match document["outcome"].as_str()? {
-        "refused" => document["diagnostics"][0]["code"]
+        "refused" | "rejected" => document["diagnostics"][0]["code"]
             .as_str()
             .filter(|code| is_diagnostic_slug(code))
             .map(|code| RunControlOutcome::Refused {

@@ -2054,10 +2054,10 @@ pub(in crate::service) mod tree_fixture {
     /// `$TREE_TEST_LOG/answer` when that file exists, reporting the wait unchanged while it
     /// still reads `gated` or is absent, `unavailable`
     /// refuses with `wait_condition_unavailable`, `refuse` refuses with
-    /// `continuation_nodes_unsatisfied`, `stall` starts nothing and prints nothing until `run
-    /// cancel` runs, and `continue` starts the record's next attempt at
-    /// that position, then lands the run once `$TREE_TEST_LOG/proceed` exists, its result
-    /// `{"outcome":"succeeded"}`. `run cancel --control=cancel` ends a waiting
+    /// `continuation_nodes_unsatisfied`, `silent` exits without printing a document, `stall`
+    /// starts nothing and prints nothing until `run cancel` runs, and `continue` starts the
+    /// record's next attempt at that position. Once `$TREE_TEST_LOG/proceed` exists it lands
+    /// the run with result `{"outcome":"succeeded"}`. `run cancel --control=cancel` ends a waiting
     /// record `canceled`. A stage `$TREE_TEST_LOG/stages/<name>/` is copied into the run
     /// directory: `create` before the first record is written, `exited` after `create` writes
     /// an `exited` record, `resume<n>` by the n-th `resume` (after `continue` writes attempt 2)
@@ -2320,6 +2320,9 @@ case "$1 $2 $3" in
   unavailable)
     stage "resume$n"
     printf '{"schemaVersion":1,"outcome":"rejected","exitStatus":1,"phase":"continuation","runDirectory":"%s","attemptNumber":1,"diagnostics":[{"code":"wait_condition_unavailable","message":"unavailable"}]}\n' "$run"
+    exit 1
+    ;;
+  silent)
     exit 1
     ;;
   stall)

@@ -5,10 +5,10 @@
 //! parent's and the child's locks before the parent's wait is consumed; `begin` starts the
 //! child's next attempt once the parent's dispatcher requests the step.
 //!
-//! A wait the root carries from a nested run is continued one level down: `prepare_wait`
-//! verifies the waiting element's nested run under the root's lock and then its own, admits
-//! its next attempt from the nested wait's `then` and prepares stage recovery when the
-//! continuation returns to the waiting step, with the nested run as the parent.
+//! `prepare_wait` continues a carried wait one level at a time. It verifies the waiting
+//! element's nested run under the parent's lock and then its own, admits its next attempt
+//! from the nested wait's `then` and prepares recovery for that step from the nested run's
+//! records and the root's controls.
 //!
 //! `prepare_abandoned` uses the abandoned parent's child's record to carry a nested wait or
 //! admit continuation from the recorded work under the child's lock.
@@ -19,14 +19,14 @@ use std::path::{Path, PathBuf};
 use useful_execution::{
     AdmittedWorkflow, AttemptControls, CancellationSource, ChildRunDirectory, ChildRunRequest,
     ContinuationDefinitionMode, ContinuationEdgeV1, ContinuationReasonV1, ControlContext,
-    FailedAttemptRestart, InheritedWorkspace, LocalAttemptOwner, LocalContinuationOpen,
-    LocalRetryRejection, LocalRunDirectoryError, LocalStageWorkspaceRebuild, LocalWorkspaceRebuild,
-    PendingLocalContinuation, ReplayControlSource, ResolutionFailure, ResolvedWorkflow, RunState,
-    StageWorkspaceCreator, TreeCopyMismatch, ValidatedStep, ValidatedTree, WaitChild, WaitKind,
-    WaitRecord, WorkflowRunPresentationResult, acquire_local_continuation, attempt_controls,
-    completed_inputs_match, dispatched_child_run, last_adopted_workspace_point,
-    latest_attempt_failed, resolve_workflow_file, resolve_workflow_file_with_agent_profiles,
-    wait_child,
+    ControlEvent, FailedAttemptRestart, InheritedWorkspace, LocalAttemptOwner,
+    LocalContinuationOpen, LocalRetryRejection, LocalRunDirectoryError, LocalStageWorkspaceRebuild,
+    LocalWorkspaceRebuild, PendingLocalContinuation, ReplayControlSource, ResolutionFailure,
+    ResolvedWorkflow, RunState, StageWorkspaceCreator, TreeCopyMismatch, ValidatedStep,
+    ValidatedTree, WaitChild, WaitKind, WaitRecord, WorkflowRunPresentationResult,
+    acquire_local_continuation, attempt_controls, completed_inputs_match, dispatched_child_run,
+    last_adopted_workspace_point, latest_attempt_failed, resolve_workflow_file,
+    resolve_workflow_file_with_agent_profiles, wait_child,
 };
 
 use super::create::{
@@ -201,6 +201,7 @@ pub(super) struct Repair<'a> {
 
 /// The root a nested parent belongs to and the nested run's path from it, whose controls are
 /// the nested run's.
+#[derive(Clone)]
 struct NestedRoot {
     directory: PathBuf,
     prefix: Vec<serde_json::Value>,
@@ -1178,15 +1179,8 @@ pub(super) async fn prepare_wait(
         Err(error) => return Err(Unprepared::Diagnosed(error)),
     };
     match wait {
-        Some(wait)
-            if wait.is_carried()
-                && repair.replaying_workspace
-                && !replays_wait(wait.kind, reason) =>
-        {
-            Ok(None)
-        }
         Some(wait) if wait.is_carried() => {
-            prepare_nested(repair, wait, reason, cancellation, output).await
+            prepare_nested(repair, wait, reason, None, None, cancellation, output).await
         }
         Some(wait) if continues_in_place(wait.kind, reason) => {
             prepare(repair, reason, cancellation, output).await
@@ -1246,6 +1240,8 @@ async fn prepare_nested(
     repair: Repair<'_>,
     wait: WaitRecord,
     reason: ContinuationReasonV1,
+    root: Option<NestedRoot>,
+    control: Option<ControlEvent>,
     cancellation: &CancellationSource,
     output: (&useful_execution::PresentationConfig, ExecutionLeaf),
 ) -> Result<Option<ChildRecovery>, Unprepared> {
@@ -1269,8 +1265,14 @@ async fn prepare_nested(
                 ),
         )
     };
+    // A carried position starts at the run holding it. Older root-relative positions
+    // cannot identify a child of this parent.
+    if wait.step.first().and_then(serde_json::Value::as_str) != Some(wait.then.as_str()) {
+        return Err(refuse(NESTED_UNOWNED));
+    }
     if parent.imported_prior().is_some()
-        || wait.step.first().and_then(serde_json::Value::as_str) != Some(target)
+        || wait.then != target
+        || (replaying_workspace && !replays_wait(wait.kind, reason))
     {
         return Ok(None);
     }
@@ -1298,10 +1300,10 @@ async fn prepare_nested(
         // nested run by the element it waits at.
         WaitChild::Absent => match parent.nested_run_at_element(&wait) {
             Ok(Some((directory, item))) => {
-                let Some(nested) = wait.step.last().and_then(serde_json::Value::as_str) else {
+                let Some(nested) = wait.nested_position() else {
                     return Err(refuse(NESTED_UNOWNED));
                 };
-                (directory, item, nested.to_owned(), None)
+                (directory, item, nested.to_vec(), None)
             }
             Ok(None) => return Err(refuse(NESTED_UNOWNED)),
             Err(error) => return Err(Unprepared::Diagnosed(error)),
@@ -1313,16 +1315,25 @@ async fn prepare_nested(
         Ok(None) => return Err(refuse(NESTED_UNOWNED)),
         Err(error) => return Err(Unprepared::Diagnosed(error)),
     };
-    let mut control = match parent.resolving_control(&wait) {
-        Ok(control) => control,
-        Err(error) => return Err(Unprepared::Diagnosed(error)),
+    let control = if root.is_none() {
+        parent
+            .resolving_control(&wait)
+            .map_err(Unprepared::Diagnosed)?
+    } else {
+        control
     };
-    let mut prefix = vec![serde_json::Value::String(target.to_owned())];
-    prefix.extend(item.map(|item| serde_json::json!({ "item": item })));
+    let mut nested_root = root.clone().unwrap_or_else(|| NestedRoot {
+        directory: parent.run_directory().to_owned(),
+        prefix: Vec::new(),
+    });
+    let prefix_len = wait.step.len() - nested_step.len();
+    nested_root
+        .prefix
+        .extend_from_slice(&wait.step[..prefix_len]);
     let expected = Expected {
         directory,
         parent_directory: parent.run_directory().to_owned(),
-        root: None,
+        root,
         next_attempt: parent.prior_attempt_number().saturating_add(1),
         replay_control_source: parent.replay_control_source(),
         reason,
@@ -1335,14 +1346,14 @@ async fn prepare_nested(
         definition: record.definition,
         revision: record.revision,
     };
-    let carried = (wait.clone(), nested_step, child);
+    let carried = (wait, nested_step, child);
     let opened = blocking_operation(move || {
         let verified = open_waiting_nested(&expected, &carried)?;
         let controls = parent_controls(&expected).map_err(Refusal::Directory)?;
-        Ok::<_, Box<Refusal>>((verified, controls, expected))
+        Ok::<_, Box<Refusal>>((verified, controls))
     })
     .await;
-    let (verified, controls, expected) = match opened {
+    let (verified, controls) = match opened {
         Ok(opened) => opened,
         Err(BlockingOperationError::Operation(refusal)) => {
             return Err(rendered_refusal(*refusal, &refuse, output));
@@ -1433,11 +1444,30 @@ async fn prepare_nested(
             .await
             .map_err(Unprepared::Diagnosed)?;
     }
-    // A repair retry, or a host wait's resolution, treats the nested step's stage as the
-    // run's own would, with the nested run as the parent and the control, if any, recorded
-    // on the root.
+    // A nested wait can itself carry another run's wait. A repair retry or host
+    // resolution at the last level recovers the failed stage as the run's own would.
     let recoveries = loop {
-        let stage = if continues_in_place(nested_wait.kind, reason) {
+        let stage = Repair {
+            parent: &pending,
+            admitted: &nested_admitted,
+            target: &nested_wait.then,
+            explicit_root,
+            replaying_workspace,
+            starting_workspace_rebuilt: pending.starting_workspace_rebuilt(),
+            deferred_inputs: pending.effective_from_steps(&from) != from,
+        };
+        let primary = if nested_wait.is_carried() {
+            Box::pin(prepare_nested(
+                stage,
+                nested_wait.clone(),
+                reason,
+                Some(nested_root.clone()),
+                control.clone(),
+                cancellation,
+                output,
+            ))
+            .await?
+        } else if continues_in_place(nested_wait.kind, reason) {
             let adopted = if replaying_workspace {
                 None
             } else {
@@ -1445,7 +1475,7 @@ async fn prepare_nested(
                     &pending,
                     &nested_wait.then,
                     &nested_wait,
-                    control.take(),
+                    control.clone(),
                 )?
             };
             match adopted {
@@ -1463,27 +1493,22 @@ async fn prepare_nested(
                     Some(adopted)
                 }
                 None => {
-                    let stage = Repair {
-                        parent: &pending,
-                        admitted: &nested_admitted,
-                        target: &nested_wait.then,
-                        explicit_root,
-                        replaying_workspace,
-                        starting_workspace_rebuilt: pending.starting_workspace_rebuilt(),
-                        deferred_inputs: pending.effective_from_steps(&from) != from,
-                    };
-                    let root = NestedRoot {
-                        directory: expected.parent_directory.clone(),
-                        prefix: prefix.clone(),
-                    };
-                    prepare_stage(stage, reason, Some(root), cancellation, output).await?
+                    prepare_stage(
+                        stage,
+                        reason,
+                        Some(nested_root.clone()),
+                        cancellation,
+                        output,
+                    )
+                    .await?
                 }
             }
         } else {
             None
         };
-        let repair_target = (replaying_workspace && continues_in_place(nested_wait.kind, reason))
-            .then_some(nested_wait.then.as_str());
+        let repair_target = (replaying_workspace
+            && (nested_wait.is_carried() || continues_in_place(nested_wait.kind, reason)))
+        .then_some(nested_wait.then.as_str());
         let replayed = if replaying_workspace {
             prepare_replay_visits(
                 &pending,
@@ -1497,11 +1522,7 @@ async fn prepare_nested(
         } else {
             ChildReplayVisits::new()
         };
-        let recoveries = ChildRecoveries {
-            primary: stage,
-            replayed,
-        }
-        .queue_waiting_child(repair_target);
+        let recoveries = ChildRecoveries { primary, replayed }.queue_waiting_child(repair_target);
         if let Some(creator) = stage_creator.take() {
             match rebuild_stage_workspace(
                 &mut pending,
@@ -1831,7 +1852,7 @@ fn open_abandoned_child(directory: &std::path::Path) -> Result<AbandonedChild, B
 /// it waits on `wait`'s kind and `since` at `nested` with the child the root's wait named.
 fn open_waiting_nested(
     expected: &Expected,
-    (wait, nested, child): &(WaitRecord, String, Option<PathBuf>),
+    (wait, nested, child): &(WaitRecord, Vec<serde_json::Value>, Option<PathBuf>),
 ) -> Result<Box<VerifiedNested>, Box<Refusal>> {
     let pending = match acquire_local_continuation(&expected.directory) {
         Ok(LocalContinuationOpen::Acquired(pending)) => *pending,
@@ -1848,13 +1869,13 @@ fn open_waiting_nested(
             record.state == RunState::Waiting
                 && nested_wait.kind == wait.kind
                 && nested_wait.since == wait.since
-                && nested_wait.step == [serde_json::Value::String(nested.clone())]
+                && nested_wait.step == *nested
                 && child.as_ref().is_none_or(|child| {
-                    wait_child(nested_wait)
-                        == WaitChild::Owned {
-                            locator: child.clone(),
-                            item: None,
-                        }
+                    nested_wait
+                        .payload
+                        .get("child")
+                        .and_then(serde_json::Value::as_str)
+                        == child.to_str()
                 })
         })
         .ok_or(Refusal::Unowned(NESTED_UNOWNED))?;

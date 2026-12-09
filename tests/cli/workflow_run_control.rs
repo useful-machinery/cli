@@ -932,6 +932,32 @@ steps:
         wait: repair
         then: stage
 ";
+const CREDENTIAL_WAIT_FAN_OUT: &str = "schemaVersion: 1
+name: credentialWait
+environmentPassthrough: [CLAUDE_CONFIG_DIR]
+inputs:
+  parts: {kind: json}
+outcomes: [landed, failed]
+steps:
+  parts:
+    kind: workflow
+    workflow: middle.yaml
+    forEach: inputs.parts
+    on:
+      landed: finish
+  finish:
+    kind: workflow
+    workflow: finish.yaml
+    on:
+      succeeded: exit.landed
+      failed: exit.failed
+";
+const CREDENTIAL_WAIT_FINISH: &str = "schemaVersion: 1
+steps:
+  finish:
+    kind: cmd
+    command: {argv: ['true']}
+";
 const CREDENTIAL_WAIT_CLAUDE: &str = r#"set -eu
 model=
 session=
@@ -944,8 +970,8 @@ done
 IFS= read -r _ || :
 printf '{"type":"system","subtype":"init","cwd":"%s","session_id":"%s","model":"%s","permissionMode":"auto","claude_code_version":"2.1.300"}\n' "$PWD" "$session" "$model"
 sessions="$CLAUDE_CONFIG_DIR/sessions"
-if [ -s "$sessions" ]; then
-  printf '%s\n' "$session" >> "$sessions"
+if rm "$CLAUDE_CONFIG_DIR/usable-once" 2>/dev/null || [ -s "$sessions" ]; then
+  if [ -s "$sessions" ]; then printf '%s\n' "$session" >> "$sessions"; fi
   printf '{"type":"assistant","message":{"id":"msg-fixture","type":"message","role":"assistant","content":[{"type":"text","text":"continued"}],"model":"%s"},"parent_tool_use_id":null,"session_id":"%s"}\n' "$model" "$session"
   printf '{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","result":"continued","session_id":"%s"}\n' "$session"
 else
@@ -974,14 +1000,21 @@ struct CredentialWaitFixture {
 }
 
 impl CredentialWaitFixture {
-    fn enter(staged: bool, reset: &str) -> Self {
-        let bundle = if staged {
-            let bundle = TreeBundle::new(CREDENTIAL_WAIT_ROOT);
-            bundle.write_source("child.yaml", CREDENTIAL_WAIT_AGENT);
-            bundle
-        } else {
-            TreeBundle::new(CREDENTIAL_WAIT_AGENT)
+    fn enter(depth: usize, reset: &str) -> Self {
+        let bundle = match depth {
+            0 => TreeBundle::new(CREDENTIAL_WAIT_AGENT),
+            1 => TreeBundle::new(CREDENTIAL_WAIT_ROOT),
+            2 => {
+                let bundle = TreeBundle::new(CREDENTIAL_WAIT_FAN_OUT);
+                bundle.write_source("middle.yaml", CREDENTIAL_WAIT_ROOT);
+                bundle.write_source("finish.yaml", CREDENTIAL_WAIT_FINISH);
+                bundle
+            }
+            _ => panic!("unsupported credential wait fixture depth {depth}"),
         };
+        if depth > 0 {
+            bundle.write_source("child.yaml", CREDENTIAL_WAIT_AGENT);
+        }
         bundle.write_source("system.md", "system");
         bundle.write_source("message.md", "prompt");
         let claude = ClaudeCodeFixture::with_execution(
@@ -993,9 +1026,17 @@ impl CredentialWaitFixture {
         let config = bundle.execution_root().join("claude");
         fs::create_dir(&config).unwrap();
         fs::write(config.join("reset"), format!("{reset}\n")).unwrap();
+        if depth == 2 {
+            // The first element's call succeeds, so the wait is entered at the second.
+            fs::write(config.join("usable-once"), "").unwrap();
+        }
         let path = fixture_path_with_host_tools(&[claude.path_directory()]);
         let run = bundle.result("credential-wait");
-        let output = isolated_command(&bundle.args(&run))
+        let mut command = isolated_command(&bundle.args(&run));
+        if depth == 2 {
+            command.args(["--input-json", "parts", "[1, 2]"]);
+        }
+        let output = command
             .env("PATH", &path)
             .env("CLAUDE_CONFIG_DIR", &config)
             .output()
@@ -1067,11 +1108,11 @@ fn a_credential_wait_is_recorded_locally_and_carried_through_a_stage() {
             "resetsAt": "2030-01-01T00:00:00Z",
         }],
     });
-    for (staged, step, then) in [
-        (false, serde_json::json!(["answer"]), "answer"),
-        (true, serde_json::json!(["stage", "answer"]), "stage"),
+    for (depth, step, then) in [
+        (0, serde_json::json!(["answer"]), "answer"),
+        (1, serde_json::json!(["stage", "answer"]), "stage"),
     ] {
-        let fixture = CredentialWaitFixture::enter(staged, CREDENTIAL_FUTURE_RESET);
+        let fixture = CredentialWaitFixture::enter(depth, CREDENTIAL_FUTURE_RESET);
         let wait = &fixture.wait;
         assert_eq!(wait["step"], step, "{wait}");
         assert_eq!(wait["then"], then, "{wait}");
@@ -1081,7 +1122,7 @@ fn a_credential_wait_is_recorded_locally_and_carried_through_a_stage() {
         for value in ["claude_code", "exhausted", "2030-01-01T00:00:00Z", "host"] {
             assert!(summary.contains(value), "{summary}");
         }
-        if !staged {
+        if depth == 0 {
             let viewed = fixture.control("view");
             assert!(viewed.status.success(), "{viewed:?}");
             let view = json(&viewed);
@@ -1117,7 +1158,7 @@ fn a_credential_wait_is_recorded_locally_and_carried_through_a_stage() {
 
 #[test]
 fn a_credential_wait_is_retried_without_waiting_for_its_reset() {
-    let fixture = CredentialWaitFixture::enter(false, CREDENTIAL_FUTURE_RESET);
+    let fixture = CredentialWaitFixture::enter(0, CREDENTIAL_FUTURE_RESET);
     let terminal = last_document(&fixture.control("retry"));
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
     assert_eq!(
@@ -1137,7 +1178,7 @@ fn resume_retries_a_credential_wait_after_its_reported_reset() {
         (CREDENTIAL_FUTURE_RESET, "exhausted"),
         ("refused", "refused"),
     ] {
-        let fixture = CredentialWaitFixture::enter(false, reset);
+        let fixture = CredentialWaitFixture::enter(0, reset);
         assert_eq!(
             fixture.wait["payload"]["credential"]["requirements"][0]["reason"],
             reason
@@ -1149,7 +1190,7 @@ fn resume_retries_a_credential_wait_after_its_reported_reset() {
         assert_eq!(control_count(&fixture.run), 0);
     }
 
-    let fixture = CredentialWaitFixture::enter(false, CREDENTIAL_PAST_RESET);
+    let fixture = CredentialWaitFixture::enter(0, CREDENTIAL_PAST_RESET);
     assert_eq!(
         fixture.wait["payload"]["credential"]["requirements"][0]["resetsAt"],
         "2000-01-01T14:00:00Z"
@@ -1166,7 +1207,7 @@ fn resume_retries_a_credential_wait_after_its_reported_reset() {
 
 #[test]
 fn a_credential_wait_can_be_withdrawn() {
-    let fixture = CredentialWaitFixture::enter(false, CREDENTIAL_FUTURE_RESET);
+    let fixture = CredentialWaitFixture::enter(0, CREDENTIAL_FUTURE_RESET);
     let document = recorded_as(
         &fixture.control("cancel"),
         "cancel",
@@ -1186,7 +1227,7 @@ fn a_credential_wait_can_be_withdrawn() {
 
 #[test]
 fn retry_continues_the_child_that_entered_a_credential_wait() {
-    let fixture = CredentialWaitFixture::enter(true, CREDENTIAL_FUTURE_RESET);
+    let fixture = CredentialWaitFixture::enter(1, CREDENTIAL_FUTURE_RESET);
     let children = fixture.run.join("children/stage");
     assert_eq!(ordinals_of(&children), ["000001"]);
     let child = children.join("000001");
@@ -1200,6 +1241,117 @@ fn retry_continues_the_child_that_entered_a_credential_wait() {
     assert_eq!(ordinals_of(&children), ["000001"]);
     assert_eq!(run_record(&child)["id"], id);
     fixture.assert_step_reran(&child, "retry");
+}
+
+fn credential_wait_descendants(root: &Path) -> (PathBuf, PathBuf) {
+    let middle_children = root.join("children/parts/000002");
+    assert_eq!(ordinals_of(&middle_children), ["000001"]);
+    let middle = middle_children.join("000001");
+    let leaf_children = middle.join("children/stage");
+    assert_eq!(ordinals_of(&leaf_children), ["000001"]);
+    let leaf = leaf_children.join("000001");
+    (middle, leaf)
+}
+
+#[test]
+fn retry_continues_a_credential_wait_through_two_nested_workflows() {
+    let fixture = CredentialWaitFixture::enter(2, "refused");
+    let (middle, leaf) = credential_wait_descendants(&fixture.run);
+    let middle_id = run_record(&middle)["id"].clone();
+    let leaf_id = run_record(&leaf)["id"].clone();
+    let since = |wait: &serde_json::Value| {
+        time::OffsetDateTime::parse(
+            wait["since"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        fixture.wait["payload"]["credential"]["requirements"][0]["reason"],
+        "refused"
+    );
+    assert_eq!(
+        fixture.wait["step"],
+        serde_json::json!(["parts", {"item": 2}, "stage", "answer"]),
+        "{}",
+        fixture.wait
+    );
+    let middle_wait = read_json(&middle.join("wait.json"));
+    assert_eq!(middle_wait["step"], serde_json::json!(["stage", "answer"]));
+
+    fs::write(fixture.config.join("sessions"), "").unwrap();
+    fs::write(
+        fixture.config.join("reset"),
+        format!("{CREDENTIAL_FUTURE_RESET}\n"),
+    )
+    .unwrap();
+    let terminal = last_document(&fixture.control("retry"));
+    assert_eq!(terminal["outcome"], "waiting", "{terminal}");
+    let wait = read_json(&fixture.run.join("wait.json"));
+    assert_eq!(wait["kind"], "credential", "{wait}");
+    assert!(since(&wait) > since(&fixture.wait), "{wait}");
+    assert_eq!(
+        wait["payload"]["credential"]["requirements"][0]["reason"],
+        "exhausted"
+    );
+    assert_eq!(wait["step"], fixture.wait["step"], "{wait}");
+
+    let terminal = last_document(&fixture.control("retry"));
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_eq!(
+        credential_wait_descendants(&fixture.run),
+        (middle.clone(), leaf.clone())
+    );
+    assert_eq!(run_record(&middle)["id"], middle_id);
+    assert_eq!(run_record(&leaf)["id"], leaf_id);
+    // The element that finished before the wait is inherited, not run again.
+    let finished = fixture.run.join("children/parts/000001");
+    assert_eq!(ordinals_of(&finished), ["000001"]);
+    assert_eq!(attempt_count(&finished.join("000001")), 1);
+    assert_eq!(attempt_count(&leaf), 3);
+    let result = attempt_result(&leaf, 3);
+    assert_eq!(result["outcome"], "succeeded", "{result}");
+    assert_eq!(result["continuation"]["reason"], "retry", "{result}");
+    assert_eq!(
+        step(&result["steps"], "prepare")["state"],
+        "inherited",
+        "{result}"
+    );
+    assert_eq!(
+        step(&result["steps"], "answer")["state"],
+        "succeeded",
+        "{result}"
+    );
+}
+
+#[test]
+fn resume_continues_a_credential_wait_through_two_nested_workflows() {
+    let fixture = CredentialWaitFixture::enter(2, CREDENTIAL_PAST_RESET);
+    let (middle, leaf) = credential_wait_descendants(&fixture.run);
+    let terminal = last_document(&fixture.control("resume"));
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_eq!(
+        credential_wait_descendants(&fixture.run),
+        (middle, leaf.clone())
+    );
+    fixture.assert_step_reran(&leaf, "resume");
+}
+
+#[test]
+fn cancel_withdraws_a_credential_wait_through_two_nested_workflows() {
+    let fixture = CredentialWaitFixture::enter(2, CREDENTIAL_FUTURE_RESET);
+    let (middle, leaf) = credential_wait_descendants(&fixture.run);
+    recorded_as(
+        &fixture.control("cancel"),
+        "cancel",
+        "withdrawn",
+        &fixture.run,
+    );
+    for directory in [&fixture.run, &middle, &leaf] {
+        let run = run_record(directory);
+        assert_eq!(run["state"], "exited", "{run}");
+        assert_eq!(run["outcome"], "withdrawn", "{run}");
+    }
 }
 
 // An upgraded run keeps its credential wait, and the successor's retry reruns the failed step

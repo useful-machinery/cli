@@ -3024,8 +3024,7 @@ impl RunRoot {
     /// `{item: n}`.
     fn descend(&self, step: &str, item: Option<u64>) -> Self {
         let mut path = self.path.clone();
-        path.push(serde_json::Value::String(step.to_owned()));
-        path.extend(item.map(|item| serde_json::json!({ "item": item })));
+        path.extend(child_position(step, item));
         Self {
             run: self.run.clone(),
             run_directory: self.run_directory.clone(),
@@ -3033,6 +3032,11 @@ impl RunRoot {
             mirror: self.mirror.clone(),
         }
     }
+}
+
+fn child_position(step: &str, item: Option<u64>) -> impl Iterator<Item = serde_json::Value> {
+    std::iter::once(serde_json::Value::String(step.to_owned()))
+        .chain(item.map(|item| serde_json::json!({ "item": item })))
 }
 
 /// Runs a parent's `workflow` steps as child runs of files in the parent's pinned tree
@@ -3405,12 +3409,11 @@ async fn run_local_child(
         {
             return failure;
         }
-        let root = parent.root.descend(&request.step, request.item);
         let waiting = ChildRunOutcome::Waiting {
             wait,
             interruption: None,
         };
-        return carried_outcome(&parent, &request.step, &directory, &root, waiting);
+        return carried_outcome(&parent, &request, &directory, waiting);
     }
     // A child whose preparation an interruption precedes is not created and gets no attempt;
     // the driver settles the step as an unstarted child, and the dropped recovery releases what
@@ -3651,7 +3654,7 @@ async fn run_local_child(
             }
         }
     };
-    let outcome = carried_outcome(&parent, &request.step, &directory, &root, outcome);
+    let outcome = carried_outcome(&parent, &request, &directory, outcome);
     // The stage transition's `onStage`, before the parent routes it, through the root's mirror
     // and named by the child's path from the root, so a nested run's stage is
     // `<step>[n].<stage>`.
@@ -3676,23 +3679,23 @@ async fn run_local_child(
     outcome
 }
 
-/// A nested run at `directory` that waits leaves the root its record of the wait, which the
-/// root writes once `step`'s walk ends on it; a wait it cannot carry is a child that ended
-/// without a result. Any other outcome is the step's as it is.
+/// A nested run at `directory` that waits leaves its parent a record of the wait, which
+/// the parent writes once the step's walk ends on it. A wait the parent cannot carry is
+/// a child that ended without a result. Any other outcome is the step's as it is.
 fn carried_outcome(
     parent: &LocalChildRunParent,
-    step: &str,
+    request: &ChildRunRequest,
     directory: &Path,
-    root: &RunRoot,
     outcome: ChildRunOutcome,
 ) -> ChildRunOutcome {
     match outcome {
         ChildRunOutcome::Waiting { wait, interruption } => {
-            // The root judges its own handover independently of the nested continuation.
+            // The parent judges its own handover independently of the nested continuation.
             let carried =
-                carried_wait_record(&wait, directory, root, step).is_some_and(|carried| {
-                    parent.record_carried(step, carried, wait.release.is_some())
-                });
+                carried_wait_record(&wait, directory, parent.run.run_directory(), request)
+                    .is_some_and(|carried| {
+                        parent.record_carried(&request.step, carried, wait.release.is_some())
+                    });
             if carried {
                 ChildRunOutcome::Waiting { wait, interruption }
             } else {
@@ -3703,27 +3706,28 @@ fn carried_outcome(
     }
 }
 
-/// The root's record of the wait `nested` the nested run at `directory` entered, which the
-/// root's `step` carries at the nested run's path `root.path`: its `child` made relative
-/// to the root's run directory.
+/// The parent's record of the wait `nested` the nested run at `directory` entered, at the
+/// step and item the parent dispatched and with its `child` relative to the parent's run
+/// directory.
 fn carried_wait_record(
     nested: &WaitRecord,
     directory: &Path,
-    root: &RunRoot,
-    step: &str,
+    parent_directory: &Path,
+    request: &ChildRunRequest,
 ) -> Option<WaitRecord> {
     let child = match nested.payload.get("child") {
         Some(child) => Some(
             directory
                 .join(child.as_str()?)
-                .strip_prefix(&root.run_directory)
+                .strip_prefix(parent_directory)
                 .ok()?
                 .to_str()?
                 .to_owned(),
         ),
         None => None,
     };
-    WaitRecord::carried(nested, &root.path, step, child).ok()
+    let prefix = child_position(&request.step, request.item).collect::<Vec<_>>();
+    WaitRecord::carried(nested, &prefix, &request.step, child).ok()
 }
 
 enum NestedContinuation {
