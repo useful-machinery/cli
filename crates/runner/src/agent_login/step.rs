@@ -31,7 +31,7 @@ use super::grant_token::{
 };
 use super::hold::LoginHold;
 use super::readiness::{HostDeclarationReadiness, UseOutcome};
-use super::recorded_readiness;
+use super::{ServiceEnvironment, claude_code, codex, login_file_present, recorded_readiness};
 use crate::control_protocol::AgentLoginProvider;
 
 const MAXIMUM_PICK_CHANGES: usize = 16;
@@ -44,6 +44,12 @@ struct StepCredentialPick {
 }
 
 impl StepCredentialPick {
+    const HOST: Self = Self {
+        source: CredentialPickSource::Host,
+        side: None,
+        replaced_integration: None,
+    };
+
     fn same_choice(&self, other: &Self) -> bool {
         // Grant and authorization IDs identify the claim, but it is the
         // source and side that identify a choice for these providers.
@@ -326,11 +332,7 @@ impl StepResolver {
         if self.mode != AdmittedMode::Unnamed {
             return None;
         }
-        let host = StepCredentialPick {
-            source: CredentialPickSource::Host,
-            side: None,
-            replaced_integration: None,
-        };
+        let host = StepCredentialPick::HOST;
         let mut used_host = false;
         let names = if requirement.provider == IntegrationProvider::ClaudeCode {
             let config = OsStr::new(CLAUDE_CODE_LOGIN_VARIABLE);
@@ -544,7 +546,7 @@ impl StepResolver {
     }
 
     fn waits_if_unfulfilled(&self, requirement: &StepCredentialRequirement) -> bool {
-        // An undeclared coding agent can only receive a Cloud sign-in.
+        // In Cloud mode a forwarded coding-agent login can wait for a Cloud sign-in.
         requirement.declared
             || (matches!(self.mode, AdmittedMode::Cloud(_))
                 && match requirement.provider {
@@ -554,6 +556,22 @@ impl StepResolver {
                     }
                     _ => true,
                 })
+    }
+
+    fn host_login_file_present(&self, requirement: &StepCredentialRequirement) -> bool {
+        if self.mode != AdmittedMode::Unnamed || requirement.declared {
+            return false;
+        }
+        let (home, file) = match requirement.provider {
+            IntegrationProvider::Codex => (codex::DEFAULT_HOME, codex::AUTH_FILE),
+            IntegrationProvider::ClaudeCode => {
+                (claude_code::DEFAULT_HOME, claude_code::CREDENTIALS_FILE)
+            }
+            _ => return false,
+        };
+        ServiceEnvironment::of(&self.process)
+            .under_home(home)
+            .is_some_and(|home| login_file_present(&home.join(file)))
     }
 
     fn probe_candidate(
@@ -596,7 +614,7 @@ impl StepResolver {
         )?;
         tokens.ensure_active()?;
         Ok(match failed {
-            None => pick.is_some(),
+            None => pick.is_some() || self.host_login_file_present(requirement),
             Some(failed) => identity
                 .is_some_and(|identity| credential_is_repaired(&identity, failed, &declarations)),
         })
@@ -844,6 +862,7 @@ impl StepCredentialResolver for StepResolver {
             }
             for requirement in &request.requirements {
                 let provider = requirement.provider;
+                let own_agent = request.agent == Some(provider);
                 let mut no_member = false;
                 let step = (request.workflow_path.as_str(), request.step.as_str());
                 let retrying = request.retrying_credential_wait;
@@ -879,6 +898,10 @@ impl StepCredentialResolver for StepResolver {
                     Some((&request.workflow_path, &request.step)),
                     &mut answer,
                 )?;
+                let picked = picked.or_else(|| {
+                    (own_agent && self.host_login_file_present(requirement))
+                        .then_some(StepCredentialPick::HOST)
+                });
                 // Taken after the resolution, which may wait for Cloud.
                 let history = tokens
                     .picks
@@ -910,7 +933,7 @@ impl StepCredentialResolver for StepResolver {
                 }
                 if picked.is_some() {
                     answer.outcomes.insert(provider, StepCredentialOutcome::Met);
-                } else if self.waits_if_unfulfilled(requirement) {
+                } else if own_agent || self.waits_if_unfulfilled(requirement) {
                     answer.outcomes.insert(
                         provider,
                         unfulfilled_credential(requirement, failure, no_member, native_unmet),
@@ -975,11 +998,7 @@ impl StepCredentialResolver for StepResolver {
                             }
                         }
                     }
-                    used_host.then_some(StepCredentialPick {
-                        source: CredentialPickSource::Host,
-                        side: None,
-                        replaced_integration: None,
-                    })
+                    used_host.then_some(StepCredentialPick::HOST)
                 };
                 // The step reads the key or its file partner, so either one fills it.
                 let filled = [key, &file_key]

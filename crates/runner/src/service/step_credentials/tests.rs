@@ -141,6 +141,7 @@ fn fixture_request() -> StepCredentialRequest {
             ("ROLLOUT_KEY".to_owned(), IntegrationAs::Org),
         ],
         retrying_credential_wait: true,
+        agent: None,
     }
 }
 

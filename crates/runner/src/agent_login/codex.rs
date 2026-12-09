@@ -9,7 +9,8 @@ use super::cloud::GrantAccessToken;
 use super::directory;
 use super::{ServiceEnvironment, login_file_present};
 
-const AUTH_FILE: &str = "auth.json";
+pub(super) const DEFAULT_HOME: &str = ".codex";
+pub(super) const AUTH_FILE: &str = "auth.json";
 pub(super) const CONFIG_FILE: &str = "config.toml";
 /// Uses file-based credentials in the assignment's Codex home.
 pub(super) const CONFIG: &[u8] = b"cli_auth_credentials_store = \"file\"\n";
@@ -23,7 +24,7 @@ const CONFIG_TEMPORARY_PREFIX: &str = ".useful-config.toml.tmp";
 pub(crate) fn foreign_login(environment: &ServiceEnvironment) -> bool {
     environment.codex_home
         || environment
-            .under_home(".codex")
+            .under_home(DEFAULT_HOME)
             .is_some_and(|home| login_file_present(&home.join(AUTH_FILE)))
 }
 

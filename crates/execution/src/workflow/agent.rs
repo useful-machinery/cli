@@ -86,6 +86,14 @@ impl AgentCompatibilityProfile {
             Self::CodexAppServerV1 => "CodexAppServerV1",
         }
     }
+
+    pub(super) const fn credential_provider(self) -> Option<IntegrationProvider> {
+        match self {
+            Self::PiJsonV1 => None,
+            Self::ClaudeCodeStreamJsonV1 => Some(IntegrationProvider::ClaudeCode),
+            Self::CodexAppServerV1 => Some(IntegrationProvider::Codex),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -817,11 +825,7 @@ impl AgentInvocation {
         &self,
     ) -> Option<(Arc<StepCredentialRequest>, IntegrationProvider)> {
         let request = self.process.environment().step_credential_request()?;
-        let provider = match self.adapter.profile() {
-            AgentCompatibilityProfile::PiJsonV1 => return None,
-            AgentCompatibilityProfile::ClaudeCodeStreamJsonV1 => IntegrationProvider::ClaudeCode,
-            AgentCompatibilityProfile::CodexAppServerV1 => IntegrationProvider::Codex,
-        };
+        let provider = self.adapter.profile().credential_provider()?;
         request
             .requirements
             .iter()

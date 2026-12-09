@@ -7946,11 +7946,12 @@ async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
     };
 
     with_watchdog(async {
-        for (provider, reason, source, resets_at, expected_reset) in [
+        for (provider, reason, source, expected_agent, resets_at, expected_reset) in [
             (
                 IntegrationProvider::Github,
                 CredentialWaitReason::ScopeMissing,
                 CREDENTIAL_COMMAND_WORKFLOW,
+                None,
                 None,
                 None,
             ),
@@ -7958,6 +7959,7 @@ async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
                 IntegrationProvider::ClaudeCode,
                 CredentialWaitReason::Exhausted,
                 CREDENTIAL_AGENT_WORKFLOW,
+                Some(IntegrationProvider::ClaudeCode),
                 Some(4_102_444_800),
                 Some("2100-01-01T00:00:00Z"),
             ),
@@ -8035,7 +8037,9 @@ async fn an_unmet_requirement_keeps_a_command_or_claude_step_unlaunched() {
             assert!(not_reached_step(&result, "task"));
             assert!(!marker.exists());
             assert!(dispatcher.0.lock().unwrap().is_empty());
-            assert_eq!(requests.try_recv().unwrap().step, "task");
+            let request = requests.try_recv().unwrap();
+            assert_eq!(request.step, "task");
+            assert_eq!(request.agent, expected_agent);
             assert!(requests.try_recv().is_err());
         }
     })

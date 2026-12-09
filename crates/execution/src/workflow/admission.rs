@@ -1312,6 +1312,10 @@ pub struct StepCredentialRequest {
     pub secrets: Vec<(String, IntegrationAs)>,
     /// This start continues a credential wait resolved by a retry control.
     pub retrying_credential_wait: bool,
+    /// The coding agent the step runs, when it has a credential provider.
+    /// The socket requires this field even when it is null.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub agent: Option<IntegrationProvider>,
 }
 
 /// Nonsecret identity of a coding-agent credential the runner offered to a step.
@@ -2168,6 +2172,9 @@ impl AdmittedWorkflow {
             node,
             self.workflow.definition.node_passthrough(node),
             retrying_credential_wait,
+            self.agent_steps
+                .get(node)
+                .and_then(|harness| harness.profile().credential_provider()),
         )
     }
 
@@ -2186,6 +2193,7 @@ impl AdmittedWorkflow {
             step,
             self.workflow.definition.recovery_handler_passthrough(step),
             false,
+            None,
         )
         .0
     }
@@ -2201,6 +2209,7 @@ impl AdmittedWorkflow {
             step,
             self.workflow.definition.workspace_rebuild_passthrough(step),
             false,
+            None,
         );
         (environment, outcomes.providers)
     }
@@ -2218,6 +2227,7 @@ impl AdmittedWorkflow {
                 .definition
                 .workspace_checkpoint_passthrough(creator),
             false,
+            None,
         );
         (environment, outcomes.providers)
     }
@@ -2256,6 +2266,7 @@ impl AdmittedWorkflow {
         step: &str,
         passthrough: &BTreeSet<String>,
         retrying_credential_wait: bool,
+        agent: Option<IntegrationProvider>,
     ) -> (ResolvedStepEnvironment, ResolvedCredentialOutcomes) {
         let root = self.workflow.definition.environment_passthrough();
         let mut environment = if passthrough == root {
@@ -2301,6 +2312,7 @@ impl AdmittedWorkflow {
                 .map(|(key, side)| (key.clone(), *side))
                 .collect(),
             retrying_credential_wait,
+            agent,
         };
         let names: BTreeSet<_> = request
             .requirements

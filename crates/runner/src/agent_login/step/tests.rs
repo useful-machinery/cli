@@ -50,6 +50,7 @@ fn request(
         withheld: Vec::new(),
         secrets: Vec::new(),
         retrying_credential_wait: false,
+        agent: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn secret_request(step: &str, keys: &[&str]) -> StepCredentialRequest {
             .map(|key| ((*key).to_owned(), IntegrationAs::Any))
             .collect(),
         retrying_credential_wait: false,
+        agent: None,
     }
 }
 
@@ -802,6 +804,169 @@ fn a_missing_passthrough_credential_is_only_unmet_in_cloud_mode() {
     }
 }
 
+fn forwarded_agent_request(
+    provider: IntegrationProvider,
+    login_variable: &str,
+) -> StepCredentialRequest {
+    let mut request = request("agent", provider, IntegrationAs::Any);
+    request.agent = Some(provider);
+    request.requirements[0].declared = false;
+    request.requirements[0].names = vec![login_variable.to_owned()];
+    request
+}
+
+#[test]
+fn a_steps_own_coding_agent_with_nothing_to_use_is_missing() {
+    for (provider, variable) in [
+        (IntegrationProvider::Codex, CODEX_LOGIN_VARIABLE),
+        (CLAUDE_CODE, CLAUDE_CODE_LOGIN_VARIABLE),
+    ] {
+        let fixture = Fixture::new();
+        fixture.list(&[]);
+        let home = tempfile::tempdir().unwrap();
+        let process = EnvironmentSnapshot::new([("HOME", home.path().as_os_str())]);
+        let request = forwarded_agent_request(provider, variable);
+
+        for mode in [None, Some(CredentialMode::Cloud)] {
+            let admission = fixture.admit_in(mode, ASSIGNMENT);
+            let offer = offer_with_grant_tokens(
+                &process,
+                Some(&LoginDirectory::beside(&fixture.state_path())),
+                Some(&admission.tokens),
+                Vec::new(),
+                mode,
+            );
+            let resolver = offer.commands.step_resolver().unwrap();
+            let answer = resolver.resolve(request.clone()).unwrap();
+            assert_eq!(
+                answer.outcomes,
+                [(
+                    provider,
+                    StepCredentialOutcome::unmet(CredentialWaitReason::Missing),
+                )]
+                .into(),
+                "{provider:?} in {mode:?}"
+            );
+            assert!(answer.environment.is_empty());
+
+            if mode.is_none() {
+                let command = StepCredentialRequest {
+                    agent: None,
+                    ..request.clone()
+                };
+                let answer = resolver.resolve(command).unwrap();
+                assert!(answer.outcomes.is_empty());
+                assert!(answer.environment.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_host_login_file_answers_a_steps_own_coding_agent_only_with_no_mode() {
+    for (provider, variable, directory, file) in [
+        (
+            IntegrationProvider::Codex,
+            CODEX_LOGIN_VARIABLE,
+            ".codex",
+            "auth.json",
+        ),
+        (
+            CLAUDE_CODE,
+            CLAUDE_CODE_LOGIN_VARIABLE,
+            ".claude",
+            ".credentials.json",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.list(&[]);
+        let home = tempfile::tempdir().unwrap();
+        let process = EnvironmentSnapshot::new([("HOME", home.path().as_os_str())]);
+        let request = forwarded_agent_request(provider, variable);
+
+        for (mode, expected) in [
+            (None, StepCredentialOutcome::Met),
+            (
+                Some(CredentialMode::Cloud),
+                StepCredentialOutcome::unmet(CredentialWaitReason::Missing),
+            ),
+        ] {
+            let admission = fixture.admit_in(mode, ASSIGNMENT);
+            let offer = offer_with_grant_tokens(
+                &process,
+                Some(&LoginDirectory::beside(&fixture.state_path())),
+                Some(&admission.tokens),
+                Vec::new(),
+                mode,
+            );
+            let resolver = offer.commands.step_resolver().unwrap();
+            if mode.is_none() {
+                let requirement = &request.requirements[0];
+                assert!(!resolver.probe(requirement).unwrap());
+                let directory = home.path().join(directory);
+                fs::create_dir(&directory).unwrap();
+                fs::write(directory.join(file), []).unwrap();
+                assert!(resolver.probe(requirement).unwrap());
+            }
+
+            let answer = resolver.resolve(request.clone()).unwrap();
+            assert_eq!(
+                answer.outcomes,
+                [(provider, expected)].into(),
+                "{provider:?} in {mode:?}"
+            );
+            assert!(answer.environment.is_empty());
+            if mode.is_none() {
+                let picks = resolver.tokens.upgrade().unwrap().picks.snapshot();
+                let [pick] = picks.as_slice() else {
+                    panic!("expected one host pick, got {picks:?}");
+                };
+                assert_eq!(pick.source, CredentialPickSource::Host);
+                assert_eq!(
+                    answer.identities[&provider],
+                    StepCredentialIdentity::Unidentified
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_host_login_file_does_not_answer_a_declared_coding_agent() {
+    let fixture = Fixture::new();
+    fixture.list(&[]);
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join(".claude");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join(".credentials.json"), []).unwrap();
+    let process = EnvironmentSnapshot::new([("HOME", home.path().as_os_str())]);
+    let admission = fixture.admit_in(None, ASSIGNMENT);
+    let offer = offer_with_grant_tokens(
+        &process,
+        Some(&LoginDirectory::beside(&fixture.state_path())),
+        Some(&admission.tokens),
+        Vec::new(),
+        None,
+    );
+    let resolver = offer.commands.step_resolver().unwrap();
+    let mut request = forwarded_agent_request(CLAUDE_CODE, CLAUDE_CODE_LOGIN_VARIABLE);
+    request.requirements[0].declared = true;
+
+    assert!(!resolver.probe(&request.requirements[0]).unwrap());
+    let answer = resolver.resolve(request).unwrap();
+    assert_eq!(
+        answer.outcomes[&CLAUDE_CODE],
+        StepCredentialOutcome::unmet(CredentialWaitReason::Missing)
+    );
+    let picks = resolver.tokens.upgrade().unwrap().picks.snapshot();
+    assert!(
+        picks
+            .iter()
+            .all(|pick| pick.source != CredentialPickSource::Host),
+        "{picks:?}"
+    );
+}
+
 fn admit_sign_in_fixture(
     fixture: &Fixture,
     mode: Option<CredentialMode>,
@@ -1531,6 +1696,7 @@ fn forwarding_only_the_claude_code_key_does_not_offer_the_runners_sign_in() {
             }],
             withheld: Vec::new(),
             retrying_credential_wait: false,
+            agent: None,
         })
         .unwrap()
         .environment;

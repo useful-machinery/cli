@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use super::{ServiceEnvironment, login_file_present};
 
+pub(super) const DEFAULT_HOME: &str = ".claude";
 /// The file a `/login` keeps in Claude Code's configuration directory.
-const CREDENTIALS_FILE: &str = ".credentials.json";
+pub(super) const CREDENTIALS_FILE: &str = ".credentials.json";
 
 /// Whether the service already has a Claude Code login of its own: it carries
 /// `CLAUDE_CODE_OAUTH_TOKEN`, or a credentials file is present in Claude
@@ -24,7 +25,7 @@ pub(crate) fn foreign_login(environment: &ServiceEnvironment) -> bool {
 fn configuration_directory(environment: &ServiceEnvironment) -> Option<PathBuf> {
     match &environment.claude_config_dir {
         Some(directory) => Some(PathBuf::from(directory)).filter(|path| path.is_absolute()),
-        None => environment.under_home(".claude"),
+        None => environment.under_home(DEFAULT_HOME),
     }
 }
 

@@ -14,6 +14,7 @@ use super::assignment::{
     wait_for_step_pid, wire_time,
 };
 use super::claude_code_harness::{ClaudeCodeScript, ClaudeCodeStandIn};
+use super::codex_harness::{CodexScript, CodexStandIn};
 use super::gateway::{RunnerHttpReply, RunnerWelcome};
 use super::harness::{RecordedLaunch, only_recorded_launch};
 use super::pi_installation::quote;
@@ -1673,6 +1674,86 @@ async fn a_kept_credential_wait_continues_when_its_actor_signs_in() {
         environment(&observation)["CLAUDE_CONFIG_DIR"],
         actor_home.to_str().unwrap()
     );
+}
+
+// SC-RUNNERCRED-22
+#[tokio::test]
+async fn a_codex_step_with_nothing_to_use_waits_as_missing_until_its_actor_signs_in() {
+    let sign_ins = SignInCloud::session("codex", "device_code");
+    let cloud = Cloud::default();
+    cloud.0.lock().unwrap().sign_ins = Some(sign_ins.clone());
+    let witnesses = Witnesses::new();
+    let host_home = witnesses.path("host-home");
+    fs::create_dir(&host_home).unwrap();
+    let codex = CodexStandIn::new(&CodexScript::response());
+    let device = CodexDeviceProgram::new(DeviceOutcome::SignedIn);
+    fs::write(
+        witnesses.path("codex"),
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+    login) exec {device} "$@" ;;
+    *) exec {app_server} "$@" ;;
+esac
+"#,
+            app_server = quote(codex.path_directory().join("codex").to_str().unwrap()),
+            device = quote(device.path_directory().join("codex").to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+
+    let mut workflow = sign_in_agent_workflow();
+    workflow.as_object_mut().unwrap().remove("requires");
+    workflow["agentProfiles"] = json!({"codex": {"harness": {
+        "kind": "codex", "config": {"model": "fixture/codex", "effort": "high"}
+    }}});
+    workflow["steps"]["invoke"]["agent"]["profile"] = "codex".into();
+    workflow["environmentPassthrough"] = json!(["CODEX_HOME"]);
+    let records = agent_records(&workflow.to_string()).await;
+    let offer = records.offer_without_source(ROOT);
+    cloud.run_actor(&offer, true);
+    let mut session = connect(
+        &records,
+        &cloud,
+        &witnesses,
+        None,
+        &[("HOME", host_home.to_str().unwrap())],
+    )
+    .await;
+    session.start(&offer).await;
+    let wait = wait_for_wait(&mut session, &offer, "credential").await;
+    assert_eq!(
+        wait["credential"]["requirements"],
+        json!([{"provider": "codex", "met": false, "reason": "missing", "repairers": ["member", "org", "host"]}])
+    );
+    assert!(codex.launches().is_empty());
+
+    complete_codex_sign_in(&session, &sign_ins, &device).await;
+    cloud.step_sign_in(&offer, StepSignIn::Ada(GENERATION));
+    let finish = session
+        .until_before_ack_within("execution_finished", Duration::from_secs(60), |frame| {
+            frame["type"] == "execution_finished"
+                && frame["payload"]["assignmentId"] == offer["payload"]["assignmentId"]
+        })
+        .await;
+    assert_eq!(
+        finish["payload"]["outcome"]["outcome"], "succeeded",
+        "{finish}"
+    );
+    session.socket.acknowledge(&finish).await.unwrap();
+    let launch = only_recorded_launch(codex.launches());
+    let offered_home = launch
+        .process
+        .environment
+        .iter()
+        .find_map(|(name, value)| (name == "CODEX_HOME").then_some(Path::new(value)));
+    assert_eq!(
+        offered_home,
+        Some(codex_sign_in_directory(&session).as_path())
+    );
+    session.wait_for_idle().await;
+    session.signal_stop();
+    assert!(session.wait_for_exit().await.success());
 }
 
 fn sign_in_agent_workflow() -> Value {

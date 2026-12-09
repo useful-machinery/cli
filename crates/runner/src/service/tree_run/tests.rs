@@ -4025,6 +4025,7 @@ fn codex_home_for_step(log: &Path) -> Option<PathBuf> {
             withheld: Vec::new(),
             secrets: Vec::new(),
             retrying_credential_wait: false,
+            agent: None,
         },
     );
     environment
