@@ -4473,6 +4473,36 @@ fn connect_claude_code_cancels_the_session_if_the_code_is_missing_or_malformed()
 }
 
 #[test]
+fn connect_claude_code_reports_a_sign_in_completed_while_waiting_for_the_code() {
+    let mut awaiting = sign_in_session("claude_code", "awaiting_code", "claudeai", false);
+    awaiting["authorizationUrl"] = json!(sign_in::AUTHORIZATION_URL);
+    awaiting["runnerPublicKey"] = json!(encoded(&[9; 32]));
+    let mut completed = sign_in_session("claude_code", "completed", "claudeai", false);
+    completed["signInId"] = json!(sign_in::SIGN_IN_ID);
+    let (server, _directory, credential) = prepared(vec![
+        sign_in_page(&[]),
+        sign_in_mutation("201 Created", awaiting),
+        sign_in_mutation("200 OK", completed),
+        polled(sign_in_record("claude_code")),
+    ]);
+    let output = run_runner_sign_in(
+        &server,
+        &credential,
+        &AmbientHome::new(),
+        Place::Headless,
+        &["claude_code", "--runner", RUNNER_ID, "--json"],
+        Input::Piped(b""),
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(events(&output).last().unwrap()["outcome"], "signed_in");
+    assert_eq!(
+        request_lines(&server.finish())[1..],
+        [START_SIGN_IN, CANCEL_SIGN_IN, READ_SIGN_IN]
+    );
+}
+
+#[test]
 fn connect_claude_code_restores_terminal_echo_and_cancels_on_interrupt() {
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::termios::{LocalModes, tcgetattr};

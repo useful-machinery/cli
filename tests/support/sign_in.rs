@@ -26,6 +26,12 @@ pub(super) const LOGIN_EXPIRES_AT: &str = "2099-11-01T05:20:00Z";
 pub(super) const DEVICE_ADDRESS: &str = "https://auth.openai.com/codex/device";
 pub(super) const DEVICE_CODE: &str = "ABCD-E5FG";
 
+pub(super) enum ClaudeLoginExit {
+    SignedIn,
+    SignedOut,
+    Failed,
+}
+
 pub(super) struct SignInProgram {
     fixture: ClaudeCodeFixture,
     observations: tempfile::TempDir,
@@ -37,6 +43,19 @@ impl SignInProgram {
     }
 
     pub(super) fn with_step(fail_to_start: bool, step: &str) -> Self {
+        Self::with_login_script(fail_to_start, ":", step)
+    }
+
+    pub(super) fn exit_after_prompt(outcome: ClaudeLoginExit) -> Self {
+        let after_prompt = match outcome {
+            ClaudeLoginExit::SignedIn => "record_sign_in; exit $?",
+            ClaudeLoginExit::SignedOut => "exit 0",
+            ClaudeLoginExit::Failed => "exit 1",
+        };
+        Self::with_login_script(false, after_prompt, "exit 97")
+    }
+
+    fn with_login_script(fail_to_start: bool, after_prompt: &str, step: &str) -> Self {
         let observations = tempfile::tempdir().unwrap();
         let environment = observations.path().join("environment");
         let logouts = observations.path().join("logouts");
@@ -47,10 +66,25 @@ config_directory() {{
     CDPATH= cd -P -- "$CLAUDE_CONFIG_DIR" && pwd -P
 }}
 
+keychain_entry() {{
+    checksum=$(printf '%s' "$CLAUDE_CONFIG_DIR" | PATH={path} sha256sum) || return 1
+    printf '%s/keychain-%s\n' {observations} "${{checksum%% *}}"
+}}
+
+has_sign_in() {{
+    [ -n "${{CLAUDE_CONFIG_DIR-}}" ] && [ -f "$CLAUDE_CONFIG_DIR/signed-in" ] &&
+        entry=$(keychain_entry) && [ -f "$entry" ]
+}}
+
+record_sign_in() {{
+    entry=$(keychain_entry) &&
+        : > "$entry" && : > "$CLAUDE_CONFIG_DIR/signed-in"
+}}
+
 case "$*" in
     'auth login --console --sso'|'auth login')
         directory=$(config_directory) || exit 1
-        printf '%s\n' "$directory" "$$" "${{CLAUDE_CODE_OAUTH_TOKEN+set}}" \
+        printf '%s\n' "$directory" "$CLAUDE_CONFIG_DIR" "$$" "${{CLAUDE_CODE_OAUTH_TOKEN+set}}" \
             "${{ANTHROPIC_API_KEY+set}}" "${{CLAUDE_CODE_CLOUD_SELECTORS+set}}" \
             "${{CLAUDE_CODE_USE_BEDROCK+set}}" > {environment}
         printf '%s\n' "${{PPID-}}" > {login_parent}
@@ -58,9 +92,10 @@ case "$*" in
         printf '%s\n' 'Login starting' >&2
         printf 'If the browser did not open, visit:\n%s\n' {address}
         printf 'Paste code here if prompted > '
+        {after_prompt}
         IFS= read -r code
         if [ "$code" = {code} ]; then
-            : > "$CLAUDE_CONFIG_DIR/signed-in"
+            record_sign_in || exit 1
             printf '%s\n' 'Login warning' >&2
             exit 0
         fi
@@ -73,7 +108,7 @@ case "$*" in
         exit 1
         ;;
     'auth status --json')
-        if [ -f "$CLAUDE_CONFIG_DIR/signed-in" ]; then
+        if has_sign_in; then
             printf '{{"loggedIn":true,"authMethod":"claude.ai","loginExpiresAt":"{LOGIN_EXPIRES_AT}"}}\n'
             exit 0
         fi
@@ -82,12 +117,14 @@ case "$*" in
         ;;
     'auth logout')
         directory=$(config_directory) || exit 1
-        printf '%s\n' "$directory" >> {logouts}
-        exit 0
+        entry=$(keychain_entry) || exit 1
+        printf '%s\t%s\n' "$directory" "$CLAUDE_CONFIG_DIR" >> {logouts}
+        PATH={path} rm -f -- "$entry"
         ;;
     *) {step} ;;
 esac
 "#,
+            observations = quote(observations.path().to_str().unwrap()),
             environment = quote(environment.to_str().unwrap()),
             login_parent = quote(login_parent.to_str().unwrap()),
             logouts = quote(logouts.to_str().unwrap()),
@@ -113,19 +150,23 @@ esac
         self.fixture.path_directory()
     }
 
-    pub(super) fn environment(&self) -> (PathBuf, i32, Vec<String>) {
+    pub(super) fn environment(&self) -> (PathBuf, PathBuf, i32, Vec<String>) {
         let environment = fs::read_to_string(self.observations.path().join("environment")).unwrap();
         let mut lines = environment.lines();
         let path = lines.next().unwrap().into();
+        let config_dir = lines.next().unwrap().into();
         let pid = lines.next().unwrap().parse().unwrap();
-        (path, pid, lines.map(str::to_owned).collect())
+        (path, config_dir, pid, lines.map(str::to_owned).collect())
     }
 
-    pub(super) fn logouts(&self) -> Vec<PathBuf> {
+    pub(super) fn logouts(&self) -> Vec<(PathBuf, PathBuf)> {
         fs::read_to_string(self.observations.path().join("logouts"))
             .unwrap_or_default()
             .lines()
-            .map(PathBuf::from)
+            .map(|line| {
+                let (directory, config_dir) = line.split_once('\t').unwrap();
+                (directory.into(), config_dir.into())
+            })
             .collect()
     }
 
@@ -425,9 +466,8 @@ impl SignInCloud {
                     assert!(
                         matches!(
                             session["state"].as_str(),
-                            Some("code_submitted" | "awaiting_approval")
-                        ) || (session["method"] == "browser"
-                            && session["state"] == "awaiting_code"),
+                            Some("code_submitted" | "awaiting_approval" | "awaiting_code")
+                        ),
                         "completion reached Cloud before the prompt: {id}"
                     );
                     let sign_in_id = &session["signInId"];

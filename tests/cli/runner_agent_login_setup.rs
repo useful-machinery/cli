@@ -634,7 +634,11 @@ impl CodexCustody {
 
     fn generation(installed: &Path) -> String {
         let metadata = fs::metadata(installed).unwrap();
-        format!("1 {} {} codex\n", metadata.dev(), metadata.ino())
+        format!(
+            "1 {} {} codex {CODEX_SIGN_IN}\n",
+            metadata.dev(),
+            metadata.ino()
+        )
     }
 
     fn assert_preserved(&self, state: &Path) {

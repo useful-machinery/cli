@@ -5,9 +5,9 @@ use std::path::Path;
 
 use super::runner_agent_login::ServedRunner;
 use super::sign_in::{
-    CODE, CodexBrowserProgram, CodexDeviceProgram, DEVICE_ADDRESS, DEVICE_CODE, DeviceOutcome,
-    GENERATION, LOGIN_EXPIRES_AT, MALFORMED_CODE, Outage, RENEWAL_ID, SESSION_ID, SIGN_IN_ID,
-    SignInCloud, SignInProgram,
+    CODE, ClaudeLoginExit, CodexBrowserProgram, CodexDeviceProgram, DEVICE_ADDRESS, DEVICE_CODE,
+    DeviceOutcome, GENERATION, LOGIN_EXPIRES_AT, MALFORMED_CODE, Outage, RENEWAL_ID, SESSION_ID,
+    SIGN_IN_ID, SignInCloud, SignInProgram,
 };
 use super::{http_response, poll_until, run};
 
@@ -71,18 +71,17 @@ fn codex_device_sign_in_waits_for_approval_and_installs_the_login() {
     assert_eq!(awaiting["authorizationUrl"], DEVICE_ADDRESS);
     assert_eq!(awaiting["userCode"], DEVICE_CODE);
     assert!(awaiting.get("runnerPublicKey").is_none());
-    let (staging, api_key, codex_home) = program.environment();
-    assert_eq!(
-        staging.file_name().unwrap().to_str().unwrap(),
-        format!(".staging-{SESSION_ID}")
-    );
+    let (directory, api_key, codex_home) = program.environment();
+    assert_eq!(directory.file_name().unwrap(), SESSION_ID);
     assert_eq!(api_key, "");
-    assert_eq!(codex_home, ".");
+    let codex_home = Path::new(&codex_home);
+    assert!(codex_home.is_absolute(), "{codex_home:?}");
+    assert_eq!(codex_home.canonicalize().unwrap(), directory);
     assert_eq!(
-        fs::read_to_string(staging.join("config.toml")).unwrap(),
+        fs::read_to_string(directory.join("config.toml")).unwrap(),
         "cli_auth_credentials_store = \"file\"\n"
     );
-    assert!(!staging.join("auth.json").exists());
+    assert!(!directory.join("auth.json").exists());
 
     program.approve();
     let completed = cloud.wait_for_report("sessions", "completed");
@@ -96,13 +95,11 @@ fn codex_device_sign_in_waits_for_approval_and_installs_the_login() {
     assert_eq!(sign_ins[0]["generation"], GENERATION);
     assert_eq!(sign_ins[0]["provider"], "codex");
     assert_eq!(sign_ins[0]["state"], "signed_in");
-    let destination = staging.with_file_name(SIGN_IN_ID);
-    assert!(destination.join("auth.json").is_file());
+    assert!(directory.join("auth.json").is_file());
     assert_eq!(
-        fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+        fs::metadata(directory).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    assert!(!staging.exists());
     assert!(!runner.stderr().contains(DEVICE_CODE));
 }
 
@@ -335,6 +332,54 @@ fn codex_browser_sign_in_reports_the_prompt_even_if_the_host_finishes_immediatel
     assert_eq!(program.request(SESSION_ID), None);
 }
 
+// SC-SIGNIN-24
+#[test]
+fn claude_sign_in_reports_the_prompt_and_installs_the_login_without_a_code() {
+    let cloud = SignInCloud::starting();
+    let program = SignInProgram::exit_after_prompt(ClaudeLoginExit::SignedIn);
+    let _runner = start(&cloud, Some(&program));
+
+    let terminal = cloud.wait_for_matching("sessions", |report| {
+        matches!(report["state"].as_str(), Some("completed" | "failed"))
+    });
+    assert_eq!(terminal["id"], SESSION_ID);
+    assert_eq!(terminal["state"], "completed", "{terminal}");
+    let first = cloud.wait_for_matching("sessions", |report| report["id"] == SESSION_ID);
+    assert_eq!(first["state"], "awaiting_code", "{first}");
+    let held = cloud.wait_for_report("signIns", "signed_in");
+    assert_eq!(held["id"], SIGN_IN_ID);
+    assert_eq!(held["generation"], GENERATION);
+    assert!(cloud.requests().iter().all(|request| {
+        request["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|report| report["state"] != "failed")
+    }));
+}
+
+#[test]
+fn claude_sign_in_reports_incomplete_when_a_successful_exit_leaves_no_login() {
+    let cloud = SignInCloud::starting();
+    let program = SignInProgram::exit_after_prompt(ClaudeLoginExit::SignedOut);
+    let _runner = start(&cloud, Some(&program));
+
+    let failure = cloud.wait_for_report("sessions", "failed");
+    assert_eq!(failure["id"], SESSION_ID);
+    assert_eq!(failure["failureReason"], "sign_in_incomplete");
+}
+
+#[test]
+fn claude_sign_in_reports_start_failed_when_the_login_exits_unsuccessfully_without_a_code() {
+    let cloud = SignInCloud::starting();
+    let program = SignInProgram::exit_after_prompt(ClaudeLoginExit::Failed);
+    let _runner = start(&cloud, Some(&program));
+
+    let failure = cloud.wait_for_report("sessions", "failed");
+    assert_eq!(failure["id"], SESSION_ID);
+    assert_eq!(failure["failureReason"], "start_failed");
+}
+
 #[test]
 fn signs_in_with_a_sealed_code_and_reports_the_cloud_generation() {
     let cloud = SignInCloud::starting();
@@ -342,11 +387,8 @@ fn signs_in_with_a_sealed_code_and_reports_the_cloud_generation() {
     let runner = start(&cloud, Some(&program));
     cloud.submit(CODE);
 
-    let (staging, _, credentials) = program.environment();
-    assert_eq!(
-        staging.file_name().unwrap().to_str().unwrap(),
-        format!(".staging-{SESSION_ID}")
-    );
+    let (directory, _, _, credentials) = program.environment();
+    assert_eq!(directory.file_name().unwrap(), SESSION_ID);
     assert_eq!(credentials, ["", "", "", ""]);
 
     let completed = cloud.wait_for_report("sessions", "completed");
@@ -355,12 +397,10 @@ fn signs_in_with_a_sealed_code_and_reports_the_cloud_generation() {
     assert_eq!(held["id"], SIGN_IN_ID);
     assert_eq!(held["generation"], GENERATION);
     assert_eq!(held["loginExpiresAt"], LOGIN_EXPIRES_AT);
-    let destination = staging.parent().unwrap().join(SIGN_IN_ID);
     assert_eq!(
-        fs::metadata(destination).unwrap().permissions().mode() & 0o777,
+        fs::metadata(directory).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    assert!(!staging.exists());
     assert!(!runner.stderr().contains(CODE));
     assert!(
         !serde_json::to_string(&cloud.requests())
@@ -376,8 +416,7 @@ fn signed_out_sign_ins_fail_sync_and_are_visible_without_paths() {
     let runner = start(&cloud, Some(&program));
     cloud.submit(CODE);
     cloud.wait_for_report("signIns", "signed_in");
-    let (staging, _, _) = program.environment();
-    let directory = staging.with_file_name(SIGN_IN_ID);
+    let (directory, _, _, _) = program.environment();
     fs::remove_file(directory.join("signed-in")).unwrap();
 
     let synced = super::runner_agent_login_setup::sync(&runner, 1);
@@ -427,8 +466,7 @@ fn a_removed_sign_in_is_logged_out_only_after_cloud_answers() {
     let runner = start(&cloud, Some(&program));
     cloud.submit(CODE);
     cloud.wait_for_report("signIns", "signed_in");
-    let (staging, _, _) = program.environment();
-    let directory = staging.with_file_name(SIGN_IN_ID);
+    let (directory, login_config_dir, _, _) = program.environment();
 
     for outage in [Outage::Disconnected, Outage::NotFound] {
         cloud.set_outage(Some(outage));
@@ -440,7 +478,8 @@ fn a_removed_sign_in_is_logged_out_only_after_cloud_answers() {
     cloud.set_outage(None);
     let _ = runner.sync();
     assert!(!directory.exists());
-    assert_eq!(program.logouts(), [directory]);
+    assert!(login_config_dir.is_absolute(), "{login_config_dir:?}");
+    assert_eq!(program.logouts(), [(directory, login_config_dir)]);
     let _ = runner.sync();
     assert_eq!(
         cloud.requests().last().unwrap()["signIns"],
@@ -455,9 +494,9 @@ fn a_renewal_replaces_the_directory_at_clouds_new_generation() {
     let runner = start(&cloud, Some(&program));
     cloud.submit(CODE);
     cloud.wait_for_report("signIns", "signed_in");
-    let (first_staging, _, _) = program.environment();
-    let directory = first_staging.with_file_name(SIGN_IN_ID);
-    let previous_inode = fs::metadata(&directory).unwrap().ino();
+    let (original, _, _, _) = program.environment();
+    assert_eq!(original.file_name().unwrap(), SESSION_ID);
+    let previous_inode = fs::metadata(&original).unwrap().ino();
 
     cloud.renew();
     let _ = runner.sync();
@@ -466,9 +505,12 @@ fn a_renewal_replaces_the_directory_at_clouds_new_generation() {
         cloud.wait_for_matching("signIns", |report| report["generation"] == GENERATION + 1);
     assert_eq!(renewed["id"], SIGN_IN_ID);
     assert_eq!(renewed["state"], "signed_in");
+    let (directory, _, _, _) = program.environment();
+    assert_eq!(directory, original.with_file_name(RENEWAL_ID));
     assert_ne!(fs::metadata(&directory).unwrap().ino(), previous_inode);
+    assert!(!original.exists());
     assert!(
-        !first_staging
+        !directory
             .with_file_name(format!(".previous-{RENEWAL_ID}"))
             .exists()
     );
@@ -556,7 +598,7 @@ fn reports_a_malformed_code_as_rejected_while_claude_keeps_running() {
 
     let failure = cloud.wait_for_report("sessions", "failed");
     assert_eq!(failure["failureReason"], "code_rejected");
-    let (_, pid, _) = program.environment();
+    let (_, _, pid, _) = program.environment();
     let pid = rustix::process::Pid::from_raw(pid).unwrap();
     poll_until(
         "the sign-in process to go away",
@@ -591,7 +633,7 @@ fn a_dropped_session_stops_claude_and_removes_its_staging_directory() {
     let program = SignInProgram::new(false);
     let _runner = start(&cloud, Some(&program));
     cloud.wait_for_report("sessions", "awaiting_code");
-    let (staging, pid, _) = program.environment();
+    let (staging, _, pid, _) = program.environment();
     assert!(staging.is_dir());
     assert!(
         rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()).is_ok()

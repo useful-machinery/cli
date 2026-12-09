@@ -5,7 +5,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::future::pending;
 use std::io::Write as _;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,6 +21,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use super::directories::ProgramDirectory;
 use super::wire::{FailureReason, Method, Provider, SessionProgress};
 use crate::agent_login::codex::{CONFIG, CONFIG_FILE};
 use crate::control_protocol::SignInState;
@@ -59,7 +59,7 @@ impl LoginFailure {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LoginStage {
-    /// Creating the session's staging directory.
+    /// Creating or checking the session's staging directory.
     Staging,
     /// Writing the login program's private configuration.
     Config,
@@ -198,7 +198,11 @@ impl SignInProgram {
         }
     }
 
-    fn command(&self, directory: &Arc<OwnedFd>) -> Command {
+    fn command(&self, directory: &ProgramDirectory) -> Result<Command, LoginFailure> {
+        // A login can wait for the member before its status program starts.
+        let path = directory
+            .checked_path()
+            .map_err(|error| start_failed(LoginStage::Staging, LoginCause::Io(error.kind())))?;
         let home_variable = match self.provider {
             Provider::ClaudeCode => "CLAUDE_CONFIG_DIR",
             Provider::Codex => "CODEX_HOME",
@@ -214,21 +218,24 @@ impl SignInProgram {
                 .into_iter()
                 .filter_map(|(key, value)| value.map(|value| (key, value))),
             )
-            .env(home_variable, ".")
+            .env(home_variable, path)
             .stderr(Stdio::null())
             .kill_on_drop(true);
         // The descriptor closes at exec, and the program starts inside the directory.
-        useful_execution::start_in_directory(command.as_std_mut(), Arc::clone(directory));
-        command
+        useful_execution::start_in_directory(
+            command.as_std_mut(),
+            Arc::clone(directory.descriptor()),
+        );
+        Ok(command)
     }
 
     /// Prepare the program's home off the runner's executor and relative to
     /// the same opened directory the login will run inside.
-    pub(super) fn prepare_home(&self, directory: &OwnedFd) -> Result<(), LoginFailure> {
+    pub(super) fn prepare_home(&self, directory: &ProgramDirectory) -> Result<(), LoginFailure> {
         if self.provider == Provider::Codex {
             let write_config = || -> io::Result<()> {
                 let file = openat(
-                    directory,
+                    &**directory.descriptor(),
                     CONFIG_FILE,
                     OFlags::WRONLY
                         | OFlags::CREATE
@@ -252,10 +259,10 @@ impl SignInProgram {
 
     pub(super) async fn device_login(
         &self,
-        directory: &Arc<OwnedFd>,
+        directory: &ProgramDirectory,
         awaiting: impl FnOnce(SessionProgress),
     ) -> Result<LoginStatus, LoginFailure> {
-        let mut command = self.command(directory);
+        let mut command = self.command(directory)?;
         command
             .args(["login", "--device-auth"])
             .stdin(Stdio::null())
@@ -305,9 +312,12 @@ impl SignInProgram {
         self.completed_status(directory).await
     }
 
-    pub(super) fn spawn_browser(&self, directory: &Arc<OwnedFd>) -> Result<Child, LoginFailure> {
+    pub(super) fn spawn_browser(
+        &self,
+        directory: &ProgramDirectory,
+    ) -> Result<Child, LoginFailure> {
         spawn_login(
-            self.command(directory)
+            self.command(directory)?
                 .arg("login")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -317,7 +327,7 @@ impl SignInProgram {
 
     pub(super) async fn browser_login(
         &self,
-        directory: &Arc<OwnedFd>,
+        directory: &ProgramDirectory,
         child: &mut Child,
         session_id: &str,
         sealed_code: oneshot::Receiver<Vec<u8>>,
@@ -378,7 +388,7 @@ impl SignInProgram {
 
     pub(super) async fn claude_login(
         &self,
-        directory: &Arc<OwnedFd>,
+        directory: &ProgramDirectory,
         method: Method,
         sso: bool,
         session_id: &str,
@@ -388,7 +398,7 @@ impl SignInProgram {
         // The key's failure carries nothing beyond its kind.
         let (key, public_key) = RunnerKey::generate()
             .map_err(|_| start_failed(LoginStage::Key, LoginCause::KeyGeneration))?;
-        let mut command = self.command(directory);
+        let mut command = self.command(directory)?;
         command
             .args(["auth", "login"])
             .stdin(Stdio::piped())
@@ -422,7 +432,7 @@ impl SignInProgram {
 
     async fn completed_status(
         &self,
-        directory: &Arc<OwnedFd>,
+        directory: &ProgramDirectory,
     ) -> Result<LoginStatus, LoginFailure> {
         let status = self.status(directory).await;
         if status.state != SignInState::SignedIn {
@@ -435,11 +445,14 @@ impl SignInProgram {
         Ok(status)
     }
 
-    pub(super) async fn status(&self, directory: &Arc<OwnedFd>) -> LoginStatus {
+    pub(super) async fn status(&self, directory: &ProgramDirectory) -> LoginStatus {
+        let Ok(mut command) = self.command(directory) else {
+            return LoginStatus::SIGNED_OUT;
+        };
         if self.provider == Provider::Codex {
             let exit = control_timeout(
                 STATUS_TIMEOUT,
-                self.command(directory)
+                command
                     .args(["login", "status"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -454,7 +467,7 @@ impl SignInProgram {
                 _ => LoginStatus::SIGNED_OUT,
             };
         }
-        match control_timeout(STATUS_TIMEOUT, self.read_status(directory)).await {
+        match control_timeout(STATUS_TIMEOUT, Self::read_status(command)).await {
             Ok(Some(status)) if status.logged_in => LoginStatus {
                 state: SignInState::SignedIn,
                 login_expires_at: status
@@ -468,14 +481,17 @@ impl SignInProgram {
 
     /// Give the provider program a chance to clear its sign-in before the
     /// runner removes its copy. A provider failure cannot keep that copy.
-    pub(super) async fn logout(&self, directory: &Arc<OwnedFd>) {
+    pub(super) async fn logout(&self, directory: &ProgramDirectory) {
+        let Ok(mut command) = self.command(directory) else {
+            return;
+        };
         let args: &[&str] = match self.provider {
             Provider::ClaudeCode => &["auth", "logout"],
             Provider::Codex => &["logout"],
         };
         let _ = control_timeout(
             STATUS_TIMEOUT,
-            self.command(directory)
+            command
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -484,9 +500,8 @@ impl SignInProgram {
         .await;
     }
 
-    async fn read_status(&self, directory: &Arc<OwnedFd>) -> Option<AuthStatus> {
-        let mut child = self
-            .command(directory)
+    async fn read_status(mut command: Command) -> Option<AuthStatus> {
+        let mut child = command
             .args(["auth", "status", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -549,11 +564,10 @@ async fn submit_code(
     let sealed = tokio::select! {
         biased;
         never = drain(&mut stderr) => match never {},
-        _ = child.wait() => return Err(LoginFailure::new(
-            FailureReason::StartFailed,
-            LoginStage::Code,
-            LoginCause::Exited,
-        )),
+        exit = child.wait() => return match exit {
+            Ok(status) if status.success() => Ok(()),
+            _ => Err(start_failed(LoginStage::Code, LoginCause::Exited)),
+        },
         sealed = sealed_code => {
             sealed.map_err(|_| rejected(LoginStage::Code, LoginCause::SessionEnded))?
         }

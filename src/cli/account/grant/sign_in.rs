@@ -265,31 +265,35 @@ impl Ceremony {
             let _ = self.cancel(&session);
             return Ok(self.events.stopped(Some(&session.id), stop.exit_code())?);
         }
+        if matches!(
+            exchanged,
+            Ok(Err(
+                ExchangeFailure::CodeMissing | ExchangeFailure::AddressInvalid
+            ))
+        ) && let Some(ended) = self.cancel(&session)
+            && ended.state == State::Completed
+        {
+            return self.completed(&ended);
+        }
         match exchanged {
             Ok(Ok(())) if session.state == State::Completed => self.completed(&session),
             Ok(Ok(())) => Ok(self.events.ended(&session)?),
-            Ok(Err(ExchangeFailure::CodeMissing)) => {
-                let _ = self.cancel(&session);
-                Ok(self.events.result(
-                    Some(&session.id),
-                    "code_missing",
-                    None,
-                    None,
-                    if method == RunnerSignInMethod::Browser {
-                        "Enter one line containing the browser redirect address."
-                    } else {
-                        "Enter one line containing the authorization code."
-                    },
-                    ExitCode::GeneralFailure,
-                )?)
-            }
-            Ok(Err(ExchangeFailure::AddressInvalid)) => {
-                let _ = self.cancel(&session);
-                Ok(self
-                    .events
-                    .address_invalid(&session.id)
-                    .context("write redirect address refusal")?)
-            }
+            Ok(Err(ExchangeFailure::CodeMissing)) => Ok(self.events.result(
+                Some(&session.id),
+                "code_missing",
+                None,
+                None,
+                if method == RunnerSignInMethod::Browser {
+                    "Enter one line containing the browser redirect address."
+                } else {
+                    "Enter one line containing the authorization code."
+                },
+                ExitCode::GeneralFailure,
+            )?),
+            Ok(Err(ExchangeFailure::AddressInvalid)) => Ok(self
+                .events
+                .address_invalid(&session.id)
+                .context("write redirect address refusal")?),
             Ok(Err(ExchangeFailure::Api(failure))) => {
                 let _ = self.cancel(&session);
                 Ok(self.events.failure(Some(&session.id), &failure)?)
@@ -423,14 +427,15 @@ impl Ceremony {
         Ok(checked(session, submitted))
     }
 
-    fn cancel(&self, session: &RunnerSignInSession) -> anyhow::Result<()> {
-        if open(session.state) {
-            let key = format!("{}.cancel", self.key);
-            let _ = self.with_api(|api| {
-                replayed(|| api.cancel_runner_sign_in_session(&session.id, &key))
-            })?;
+    fn cancel(&self, session: &RunnerSignInSession) -> Option<RunnerSignInSession> {
+        if !open(session.state) {
+            return None;
         }
-        Ok(())
+        let key = format!("{}.cancel", self.key);
+        let cancelled = self
+            .with_api(|api| replayed(|| api.cancel_runner_sign_in_session(&session.id, &key)))
+            .ok()?;
+        checked(session, cancelled).ok().flatten()
     }
 
     fn completed(&self, session: &RunnerSignInSession) -> CommandResult {

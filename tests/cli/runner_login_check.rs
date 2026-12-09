@@ -11,7 +11,9 @@ use super::harness::{assert_exit, only_recorded_launch};
 use super::pi_installation::quote;
 use super::runner_agent_login::private_json_answer;
 use super::runner_harness::assert_frames_omit;
-use super::sign_in::{CodexDeviceProgram, DeviceOutcome, GENERATION, SIGN_IN_ID, SignInCloud};
+use super::sign_in::{
+    CodexDeviceProgram, DeviceOutcome, GENERATION, SESSION_ID, SIGN_IN_ID, SignInCloud,
+};
 use super::workflow_run::fixture_path_with_host_tools;
 
 fn isolated_service(home: &Path, command: &mut Command, bin: &Path) {
@@ -131,7 +133,7 @@ esac
         let home = session
             .state_directory()
             .join(".runner-agent-login/sign-ins")
-            .join(SIGN_IN_ID);
+            .join(SESSION_ID);
 
         session.start(&fixture.offer).await;
         if let Some(diagnostic) = diagnostic {

@@ -78,7 +78,6 @@ struct SignInState {
 }
 
 struct PendingInstall {
-    session_id: String,
     generation: u64,
     provider: Provider,
     completed: CompletedSession,
@@ -248,10 +247,10 @@ impl SignIns {
             return Err(CloudFailure::InvalidResponse.into());
         }
         // The first successful answer is the point at which an interrupted
-        // runner can dispose of its old stages. A failed request changes no
+        // runner can dispose of its unrecorded directories. A failed request changes no
         // directory and cannot cancel a running session.
         if !state.first_answer {
-            self.directories.clear_interrupted_staging()?;
+            self.directories.clear_unrecorded_directories()?;
             state.first_answer = true;
         }
         let completions: Vec<_> = reports
@@ -274,7 +273,6 @@ impl SignIns {
                 state.pending.insert(
                     driver.sign_in_id.clone(),
                     PendingInstall {
-                        session_id,
                         generation: entry.generation,
                         provider: entry.provider,
                         completed,
@@ -359,8 +357,7 @@ impl SignIns {
                 return true;
             }
             if let Err(error) = self.directories.install(
-                &pending.completed.stage,
-                &pending.session_id,
+                &mut pending.completed.stage,
                 id,
                 pending.generation,
                 pending.provider,
@@ -402,6 +399,7 @@ impl SignIns {
             // registry can serve unrelated steps while the agent logs out here.
             drop(change);
             if let Some(program) = self.program(held.provider) {
+                // Logout needs a usable pathname, even when removal can use the store descriptor.
                 match self.directories.open_installed(&held.id) {
                     Ok(Some(directory)) => self.runtime.block_on(program.logout(&directory)),
                     Ok(None) => {}
@@ -541,23 +539,19 @@ impl SignIns {
         provider: AgentLoginProvider,
     ) -> PathBuf {
         let provider = Provider::named(provider.as_str()).expect("coding agent provider");
-        const SESSION: &str = "rss_00000000000000000000000001";
+        let session = format!(
+            "rss_{}",
+            ulid::Ulid::generate().to_string().to_ascii_lowercase()
+        );
         let mut state = self.state.lock().unwrap();
-        let stage = self.directories.stage(SESSION).unwrap();
-        std::fs::write(
-            self.directories.staging_path(SESSION).join("generation"),
-            generation.to_string(),
-        )
-        .unwrap();
+        let mut stage = self.directories.stage(&session).unwrap();
+        let directory = self.directories.staging_path(&session);
+        std::fs::write(directory.join("generation"), generation.to_string()).unwrap();
         if provider == Provider::Codex {
-            std::fs::write(
-                self.directories.staging_path(SESSION).join("auth.json"),
-                "{}",
-            )
-            .unwrap();
+            std::fs::write(directory.join("auth.json"), "{}").unwrap();
         }
         self.directories
-            .install(&stage, SESSION, id, generation, provider)
+            .install(&mut stage, id, generation, provider)
             .unwrap();
         self.directories.clear_previous().unwrap();
         let status = LoginStatus {
@@ -572,7 +566,7 @@ impl SignIns {
             &status,
             None,
         ));
-        self.directories.path(id)
+        directory
     }
 }
 

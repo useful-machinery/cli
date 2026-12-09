@@ -26,7 +26,8 @@ use super::runner_grant_tokens::{issued, wait_for_token};
 use super::runner_tree_handover::{continuation_offer, released_run};
 use super::runner_tree_wait::{control_wait, send_control, wait_for_wait};
 use super::sign_in::{
-    CODE, CodexDeviceProgram, DeviceOutcome, GENERATION, SIGN_IN_ID, SignInCloud, SignInProgram,
+    CODE, CodexDeviceProgram, DeviceOutcome, GENERATION, RENEWAL_ID, SESSION_ID, SignInCloud,
+    SignInProgram,
 };
 use super::workflow_run::fixture_path_with_host_tools;
 
@@ -1339,7 +1340,7 @@ fn codex_sign_in_directory(session: &AssignmentSession) -> PathBuf {
     session
         .state_directory()
         .join(".runner-agent-login/sign-ins")
-        .join(SIGN_IN_ID)
+        .join(SESSION_ID)
 }
 
 #[cfg(target_os = "linux")]
@@ -1357,7 +1358,7 @@ async fn runner_step_view_hides_another_actors_claude_sign_in() {
         false,
         &format!(
             "env > {observation};\n\
-             if [ -n \"${{CLAUDE_CONFIG_DIR-}}\" ] && [ -f \"$CLAUDE_CONFIG_DIR/signed-in\" ]; then\n\
+             if has_sign_in; then\n\
                  printf 'LOGIN_MARKER=present\\n' >> {observation};\n\
              fi;\n\
              exec {stand_in} \"$@\"",
@@ -1450,7 +1451,7 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
             "case \" $* \" in\n\
              *' --model fixture/claude '*)\n\
                  env > {observation};\n\
-                 if [ -n \"${{CLAUDE_CONFIG_DIR-}}\" ] && [ -f \"$CLAUDE_CONFIG_DIR/signed-in\" ]; then\n\
+                 if has_sign_in; then\n\
                      printf 'LOGIN_MARKER=present\\n' >> {observation};\n\
                  fi;\n\
                  if [ -f {refuse} ]; then rm {refuse}; exec {refused} \"$@\"; fi;\n\
@@ -1572,6 +1573,8 @@ async fn claude_sign_in_is_selected_for_each_runs_actor_on_a_shared_runner() {
 
     sign_ins.renew();
     complete_sign_in(&session, &sign_ins, GENERATION + 1).await;
+    let renewed_directory = directory.with_file_name(RENEWAL_ID);
+    let actor_path = renewed_directory.to_str().unwrap();
     for (number, records) in [
         (800, &records),
         (900, &forwards_token),
@@ -1981,15 +1984,12 @@ async fn complete_sign_in(session: &AssignmentSession, cloud: &SignInCloud, gene
 }
 
 fn actor_sign_in_directory(session: &AssignmentSession, program: &SignInProgram) -> PathBuf {
-    let (staging, _, _) = program.environment();
+    let (directory, _, _, _) = program.environment();
     let configured = session
         .state_directory()
         .join(".runner-agent-login/sign-ins")
-        .join(SIGN_IN_ID);
-    assert_eq!(
-        configured.canonicalize().unwrap(),
-        staging.with_file_name(SIGN_IN_ID)
-    );
+        .join(SESSION_ID);
+    assert_eq!(configured.canonicalize().unwrap(), directory);
     configured
 }
 

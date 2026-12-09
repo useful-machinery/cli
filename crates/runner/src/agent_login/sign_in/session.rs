@@ -23,7 +23,7 @@ enum Progress {
     #[default]
     Starting,
     Awaiting(SessionProgress),
-    AwaitingBrowserPrompt {
+    UnacknowledgedPrompt {
         report: SessionProgress,
         completed: Option<LoginStatus>,
     },
@@ -80,7 +80,11 @@ impl SessionDriver {
             None => return driver.failed(FailureReason::ProgramUnavailable),
             Some(program) => program.clone(),
         };
-        let stage = match directories.stage(&session.id) {
+        let stage = directories.stage(&session.id).and_then(|stage| {
+            let directory = directories.open_staging(&stage)?;
+            Ok((stage, directory))
+        });
+        let (stage, directory) = match stage {
             Ok(stage) => stage,
             Err(error) => {
                 let failure = LoginFailure::new(
@@ -92,7 +96,6 @@ impl SessionDriver {
                 return driver.failed(failure.reason);
             }
         };
-        let directory = stage.directory();
         if let Err(failure) = program.prepare_home(&directory) {
             record_failure(recorder, failure);
             return driver.failed(failure.reason);
@@ -111,13 +114,13 @@ impl SessionDriver {
         runtime.spawn(async move {
             let awaiting = |report| {
                 *progress.lock().unwrap_or_else(PoisonError::into_inner) =
-                    if matches!(method, Method::Browser) {
-                        Progress::AwaitingBrowserPrompt {
+                    if matches!(method, Method::DeviceCode) {
+                        Progress::Awaiting(report)
+                    } else {
+                        Progress::UnacknowledgedPrompt {
                             report,
                             completed: None,
                         }
-                    } else {
-                        Progress::Awaiting(report)
                     };
             };
             let mut browser = None;
@@ -150,7 +153,7 @@ impl SessionDriver {
                 let mut progress = progress.lock().unwrap_or_else(PoisonError::into_inner);
                 match result {
                     Ok(status) => match &mut *progress {
-                        Progress::AwaitingBrowserPrompt { completed, .. } => {
+                        Progress::UnacknowledgedPrompt { completed, .. } => {
                             *completed = Some(status)
                         }
                         _ => *progress = Progress::Completed(status),
@@ -190,9 +193,9 @@ impl SessionDriver {
             SessionState::AwaitingCode | SessionState::CodeSubmitted
         ) {
             let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-            // Cloud accepts completion only after acknowledging the browser prompt.
-            if matches!(*progress, Progress::AwaitingBrowserPrompt { .. })
-                && let Progress::AwaitingBrowserPrompt { report, completed } =
+            // Cloud accepts completion only after acknowledging the prompt.
+            if matches!(*progress, Progress::UnacknowledgedPrompt { .. })
+                && let Progress::UnacknowledgedPrompt { report, completed } =
                     mem::take(&mut *progress)
             {
                 *progress = completed.map_or(Progress::Awaiting(report), Progress::Completed);
@@ -203,7 +206,7 @@ impl SessionDriver {
     pub(super) fn report(&self, id: &str) -> Option<SessionReport> {
         let progress = match &*self.progress.lock().unwrap_or_else(PoisonError::into_inner) {
             Progress::Starting => return None,
-            Progress::Awaiting(report) | Progress::AwaitingBrowserPrompt { report, .. } => {
+            Progress::Awaiting(report) | Progress::UnacknowledgedPrompt { report, .. } => {
                 report.clone()
             }
             Progress::Completed(_) => SessionProgress::Completed,
@@ -300,10 +303,7 @@ mod tests {
         let directories =
             SignInDirectories::open(&LoginDirectory::beside(&root.path().join("state"))).unwrap();
         let session = open_session("starting");
-        let stage = root
-            .path()
-            .join(".runner-agent-login/sign-ins")
-            .join(format!(".staging-{}", session.id));
+        let stage = directories.staging_path(&session.id);
         let silent = root.path().join("silent-claude");
         std::fs::write(&silent, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o700)).unwrap();
