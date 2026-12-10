@@ -84,11 +84,13 @@ impl RunnerLossDto {
 enum InputDeclarationDto {
     #[serde(rename = "text")]
     Text {
+        description: Option<String>,
         optional: Option<bool>,
         default: Option<String>,
     },
     #[serde(rename = "json")]
     Json {
+        description: Option<String>,
         schema: Option<String>,
         optional: Option<bool>,
         // A present `null` is a literal default, distinct from an absent one.
@@ -97,11 +99,15 @@ enum InputDeclarationDto {
     },
     #[serde(rename = "file")]
     File {
+        description: Option<String>,
         #[serde(rename = "mediaType")]
         media_type: Option<String>,
     },
     #[serde(rename = "attachments")]
-    Attachments { optional: Option<bool> },
+    Attachments {
+        description: Option<String>,
+        optional: Option<bool>,
+    },
 }
 
 fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
@@ -505,12 +511,18 @@ impl TriggerDto {
 
 impl InputDeclarationDto {
     fn into_declaration(self) -> InputDeclaration {
+        // Descriptions are authoring metadata and do not participate in execution.
         match self {
-            Self::Text { optional, default } => InputDeclaration::Text {
+            Self::Text {
+                description: _description,
+                optional,
+                default,
+            } => InputDeclaration::Text {
                 optional: optional == Some(true),
                 default,
             },
             Self::Json {
+                description: _description,
                 schema,
                 optional,
                 default,
@@ -522,8 +534,14 @@ impl InputDeclarationDto {
                     literal => JsonDefault::Literal(literal),
                 }),
             },
-            Self::File { media_type } => InputDeclaration::File { media_type },
-            Self::Attachments { optional } => InputDeclaration::Attachments {
+            Self::File {
+                description: _description,
+                media_type,
+            } => InputDeclaration::File { media_type },
+            Self::Attachments {
+                description: _description,
+                optional,
+            } => InputDeclaration::Attachments {
                 optional: optional == Some(true),
             },
         }

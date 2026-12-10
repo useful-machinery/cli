@@ -47,7 +47,7 @@ The `useful` CLI embeds this reference for authoring and validation.
 | `name` | no | Identifier naming a tree's definition; not a run identity. |
 | `version` | no | Label for people, 1 to 64 characters. |
 | `subject` | no | Root only: the declared `text` input naming the run's subject. |
-| `inputs` | no | Named Text, JSON, File, or attachments; optional JSON schema or exact File media type; may be `optional` or carry a `default`. |
+| `inputs` | no | Named Text, JSON, File, or attachments. Optional JSON schema, exact File media type, `optional`, `default`, and `description` (1 to 1,024 characters of metadata). |
 | `environmentPassthrough` | no | Host variable names forwarded to nodes; a node may narrow them. |
 | `agentProfiles` | no | Workflow-local harness configurations. |
 | `steps` | yes | At least one ordinary `cmd`, `agent`, or `workflow` node. |

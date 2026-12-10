@@ -499,6 +499,18 @@ fn assert_structurally_invalid_fixtures(directory: &Path) {
             Some(json!([true])),
         ),
         (
+            "input-description-empty.yaml",
+            "inputs.branch.description",
+            "length",
+            None,
+        ),
+        (
+            "input-description-too-long.yaml",
+            "inputs.branch.description",
+            "length",
+            None,
+        ),
+        (
             "output-unlisted-pair.yaml",
             "steps.produce.outputs.summary",
             "form",

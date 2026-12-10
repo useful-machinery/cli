@@ -45,6 +45,12 @@
       "maxLength": 128,
       "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+/[!#$%&'*+.^_`|~0-9A-Za-z-]+([ \\t]*;[ \\t]*[!#$%&'*+.^_`|~0-9A-Za-z-]+=[^\\x00-\\x1f\\x7f;]+)*$"
     },
+    "InputDescription": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "Authoring metadata with no execution effect."
+    },
     "InputDeclaration": {
       "oneOf": [
         {
@@ -52,6 +58,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "text" },
+            "description": { "$ref": "#/$defs/InputDescription" },
             "optional": { "const": true },
             "default": { "type": "string" }
           },
@@ -63,6 +70,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "json" },
+            "description": { "$ref": "#/$defs/InputDescription" },
             "schema": { "$ref": "#/$defs/SourceRelativePath" },
             "optional": { "const": true },
             "default": {}
@@ -75,6 +83,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "file" },
+            "description": { "$ref": "#/$defs/InputDescription" },
             "mediaType": { "$ref": "#/$defs/MediaType" }
           },
           "required": ["kind"]
@@ -84,6 +93,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "attachments" },
+            "description": { "$ref": "#/$defs/InputDescription" },
             "optional": { "const": true }
           },
           "required": ["kind"]

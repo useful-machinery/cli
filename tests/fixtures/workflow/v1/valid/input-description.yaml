@@ -1,0 +1,19 @@
+schemaVersion: 1
+inputs:
+  branch:
+    kind: text
+    description: Branch to inspect.
+  request:
+    kind: json
+    description: Request parameters.
+  report:
+    kind: file
+    description: Report to read.
+  evidence:
+    kind: attachments
+    description: Supporting evidence.
+steps:
+  consume:
+    kind: cmd
+    command:
+      argv: ["true"]

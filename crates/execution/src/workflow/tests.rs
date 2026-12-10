@@ -763,6 +763,40 @@ fn root_workflow_decodes_name_version_root_blocks_and_input_completion() {
 }
 
 #[test]
+fn input_descriptions_leave_execution_declarations_unchanged() {
+    let source = fs::read(fixture_root().join("valid/input-description.yaml")).unwrap();
+    let workflow = decode(&source).unwrap();
+    assert_eq!(
+        workflow.inputs,
+        BTreeMap::from([
+            (
+                "branch".to_owned(),
+                InputDeclaration::Text {
+                    optional: false,
+                    default: None,
+                },
+            ),
+            (
+                "request".to_owned(),
+                InputDeclaration::Json {
+                    schema: None,
+                    optional: false,
+                    default: None,
+                },
+            ),
+            (
+                "report".to_owned(),
+                InputDeclaration::File { media_type: None },
+            ),
+            (
+                "evidence".to_owned(),
+                InputDeclaration::Attachments { optional: false },
+            ),
+        ])
+    );
+}
+
+#[test]
 fn root_requires_decodes_as_and_integrations_as_declared() {
     let workflow =
         decode(&fs::read(fixture_root().join("valid/root-integrations.yaml")).unwrap()).unwrap();
@@ -1499,6 +1533,18 @@ fn a_structural_failure_names_the_field_and_the_rule() {
             "inputs.branch.optional",
             "enum",
             Some(serde_json::json!([true])),
+        ),
+        (
+            "input-description-empty.yaml",
+            "inputs.branch.description",
+            "length",
+            None,
+        ),
+        (
+            "input-description-too-long.yaml",
+            "inputs.branch.description",
+            "length",
+            None,
         ),
         (
             "output-unlisted-pair.yaml",
