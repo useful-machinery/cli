@@ -1,0 +1,3 @@
+schemaVersion: 1
+steps:
+  1: {kind: cmd, command: {argv: ["true"]}}

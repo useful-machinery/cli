@@ -406,7 +406,8 @@ fn the_fixture_corpus_is_accepted_and_refused_by_directory() {
         [
             "capacity-contract.json",
             "recovery-capacity-vectors.json",
-            "trigger-rule-grammar.json"
+            "trigger-rule-grammar.json",
+            "yaml-scalar-vectors.json"
         ]
     );
 

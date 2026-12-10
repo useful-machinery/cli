@@ -1695,6 +1695,46 @@ fn a_structural_failure_names_the_field_and_the_rule() {
 }
 
 #[test]
+fn shared_scalar_vectors_are_read_as_stated() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ScalarVectors {
+        schema_version: u8,
+        read: Vec<ScalarReading>,
+        forbidden: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ScalarReading {
+        yaml: String,
+        value: serde_json::Value,
+    }
+
+    let bytes = fs::read(fixture_root().join("yaml-scalar-vectors.json")).unwrap();
+    let vectors: ScalarVectors = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(vectors.schema_version, 1);
+
+    for ScalarReading { yaml, value } in vectors.read {
+        let source = format!("value: {yaml}\n");
+        let parsed = super::strict_yaml::parse(source.as_bytes())
+            .unwrap_or_else(|error| panic!("scalar {yaml:?}: {error:?}"));
+        assert_eq!(parsed.value.get("value"), Some(&value), "scalar {yaml:?}");
+    }
+
+    for yaml in vectors.forbidden {
+        let source = format!("value: {yaml}\n");
+        let result = super::strict_yaml::parse(source.as_bytes())
+            .map(|_| ())
+            .map_err(|error| error.kind());
+        assert_eq!(
+            result,
+            Err(DecodeFailureKind::ForbiddenYaml),
+            "scalar {yaml:?}"
+        );
+    }
+}
+
+#[test]
 fn every_canonical_forbidden_yaml_fixture_is_refused() {
     let forbidden_root = fixture_root().join("yaml-forbidden");
     let fixtures = fs::read_dir(&forbidden_root)

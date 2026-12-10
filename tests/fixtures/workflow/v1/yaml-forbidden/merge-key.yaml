@@ -1,0 +1,6 @@
+schemaVersion: 1
+steps:
+  prepare:
+    <<: {cwd: work}
+    kind: cmd
+    command: {argv: ["true"]}

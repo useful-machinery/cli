@@ -1,0 +1,12 @@
+# YAML 1.1 types these scalars as timestamps and YAML 1.2 reads them as text.
+schemaVersion: 1
+version: 2024-12-10
+description: 2024-12-10T09:30:00Z
+inputs:
+  since:
+    kind: text
+    default: 2024-12-10 09:30:00
+steps:
+  prepare:
+    kind: cmd
+    command: {argv: ["true"]}
