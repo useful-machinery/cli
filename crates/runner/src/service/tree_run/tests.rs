@@ -4314,6 +4314,68 @@ async fn release_wait_stores_the_waiting_record_and_takes_another_offer() {
 
 #[tokio::test]
 async fn a_member_credential_wait_releases_then_holds_when_adopted() {
+    use crate::control_protocol::AgentLoginProvider;
+    use crate::service::test_support::FakeGrantToken;
+    use useful_execution::IntegrationAs;
+
+    let gateway = RecordGateway::new(RecordFault::None);
+    let (mut fixture, issued, next, _) = adopted_member_credential_wait(&gateway).await;
+    issued.cloud.answer_grant_token_at(
+        AgentLoginProvider::Linear,
+        IntegrationAs::Member,
+        FakeGrantToken::Issue(3),
+    );
+    let reports = finished_assignment_reports(&mut fixture.manager, &next.assignment_id).await;
+    assert!(
+        matches!(reports.last(), Some(ExecutionReport::TreeFinished { outcome, .. })
+            if outcome["outcome"] == "succeeded"),
+        "{reports:#?}"
+    );
+}
+
+#[tokio::test]
+async fn retrying_an_adopted_credential_wait_reports_a_new_wait_and_releases() {
+    let gateway = RecordGateway::new(RecordFault::None);
+    let (mut fixture, _issued, next, wait_since) = adopted_member_credential_wait(&gateway).await;
+    let control = run_control_for(
+        &next,
+        CONTROL_ID,
+        json!({"kind": "retry", "wait": {"kind": "credential", "since": wait_since}}),
+    );
+    let reports_before_retry =
+        queued_assignment_reports(&mut fixture.manager, &next.assignment_id).len();
+    fixture.manager.handle_run_control(control).unwrap();
+
+    let reports = finished_assignment_reports(&mut fixture.manager, &next.assignment_id).await;
+    assert_eq!(
+        control_applications(&reports),
+        [applied(CONTROL_ID, "waiting")]
+    );
+    let waits = reported_waits(&reports[reports_before_retry..], &next);
+    assert!(
+        waits.iter().any(|(wait, _)| {
+            wait["kind"] == "credential"
+                && wait["since"]
+                    .as_str()
+                    .is_some_and(|since| since != wait_since)
+        }),
+        "{reports:#?}"
+    );
+    assert_eq!(
+        encoded_frame(reports.last().unwrap(), &next)["type"],
+        "execution_released",
+        "{reports:#?}"
+    );
+}
+
+async fn adopted_member_credential_wait(
+    gateway: &RecordGateway,
+) -> (
+    Fixture,
+    crate::service::test_support::tree_fixture::IssuedGithubToken,
+    AssignmentOffer,
+    String,
+) {
     use crate::agent_login::cloud::{GrantTokenFailure, GrantTokenRefusal};
     use crate::control_protocol::{AgentLoginProvider, CredentialMode};
     use crate::service::test_support::FakeGrantToken;
@@ -4329,8 +4391,7 @@ steps:
 "#,
         executable: false,
     }];
-    let gateway = RecordGateway::new(RecordFault::None);
-    let (mut fixture, _) = record_fixture_with_files(&gateway, TREE);
+    let (mut fixture, _) = record_fixture_with_files(gateway, TREE);
     no_source_offer(&mut fixture);
     fixture.offer.credential_mode = Some(CredentialMode::Cloud);
     let issued = issue_github_token(&mut fixture, &[]);
@@ -4345,12 +4406,10 @@ steps:
 
     let workspace = start_record_tree(&mut fixture).await;
     wait_for_missing_credential(&mut fixture, "linear", &["member"]).await;
-    let reports = queued_assignment_reports(&mut fixture.manager, &fixture.offer.assignment_id);
-    assert_eq!(
-        reported_waits(&reports, &fixture.offer).pop().unwrap().0["release"],
-        json!({"resumesFrom": "build"})
-    );
     let reports = finished_reports(&mut fixture.manager).await;
+    let wait = reported_waits(&reports, &fixture.offer).pop().unwrap().0;
+    assert_eq!(wait["release"], json!({"resumesFrom": "build"}));
+    let wait_since = wait["since"].as_str().unwrap().to_owned();
     assert_eq!(
         encoded_frame(reports.last().unwrap(), &fixture.offer)["type"],
         "execution_released"
@@ -4377,17 +4436,7 @@ steps:
     .await;
     let reports = queued_assignment_reports(&mut fixture.manager, &next.assignment_id);
     assert_eq!(terminal_count(&reports), 0);
-    issued.cloud.answer_grant_token_at(
-        AgentLoginProvider::Linear,
-        IntegrationAs::Member,
-        FakeGrantToken::Issue(3),
-    );
-    let reports = finished_assignment_reports(&mut fixture.manager, &next.assignment_id).await;
-    assert!(
-        matches!(reports.last(), Some(ExecutionReport::TreeFinished { outcome, .. })
-            if outcome["outcome"] == "succeeded"),
-        "{reports:#?}"
-    );
+    (fixture, issued, next, wait_since)
 }
 
 const NEEDS_ROOT: &[TreeFile] = &[
