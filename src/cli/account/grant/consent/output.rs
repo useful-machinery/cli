@@ -332,7 +332,7 @@ impl<'a> SessionView<'a> {
         if let Some(url) = self.authorization_url {
             writeln!(
                 stdout,
-                "\nOpen this URL to approve access as your {} user:\n  {url}",
+                "\nOpen this URL to approve access as your {} user:\n  {url}\nThen choose Confirm on the Useful Machinery page that opens.",
                 self.provider.title
             )?;
         }
@@ -423,27 +423,25 @@ impl<'a> SessionView<'a> {
         writeln!(output, "deployment: {deployment}")
     }
 
-    /// The next step that can succeed after a consent that did not complete. The consent names no
-    /// identity, so it creates the link, and it fails `subject_mismatch` when the provider's user
-    /// is linked to another account: consenting again as that user cannot succeed, so for `github`
-    /// the other choice that follows is the step, and for another provider it is a consent as
-    /// another user.
+    /// The next step after a consent that did not complete. A GitHub subject mismatch can only
+    /// come from a reconnect tied to a specific credential. The CLI starts consent by provider.
     fn remedy(&self) -> String {
+        if self.provider.name == ConsentProvider::GITHUB.name
+            && self.reason
+                == Some(GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch)
+        {
+            return "This CLI starts GitHub consent by provider.".to_owned();
+        }
         if let Some(organization) = self.organization {
             return organization_remedy(self.provider, organization);
         }
-        let ConsentProvider { name, title, .. } = self.provider;
+        let title = self.provider.title;
         match self.reason {
             Some(GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch) => {
-                let cannot = format!("Consenting again as that {title} user cannot succeed.");
-                if github_app_alternative(name).is_some() {
-                    cannot
-                } else {
-                    format!(
-                        "{cannot} Sign in to {title} as a user no other account has linked, then run:\n  {}",
-                        self.provider.command()
-                    )
-                }
+                format!(
+                    "Consenting again as that {title} user cannot succeed. Sign in to {title} as a user no other account has linked, then run:\n  {}",
+                    self.provider.command()
+                )
             }
             _ => self.provider.remedy(),
         }
@@ -453,13 +451,19 @@ impl<'a> SessionView<'a> {
         let provider = self.provider.title;
         match reason {
             GrantSessionReason::ProviderCredentialSessionReasonCodeConsentDenied => {
-                format!("access was denied at {provider}")
+                "the connection was denied".to_owned()
             }
             GrantSessionReason::ProviderCredentialSessionReasonCodeSessionExpired => {
-                "the consent expired before it was approved".to_owned()
+                "the consent expired before the connection was confirmed".to_owned()
             }
             GrantSessionReason::ProviderCredentialSessionReasonCodeOwnerAuthorityLost => {
                 "your account can no longer complete it".to_owned()
+            }
+            GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch
+                if self.provider.name == ConsentProvider::GITHUB.name =>
+            {
+                "GitHub returned a different account from the one on the credential being reconnected"
+                    .to_owned()
             }
             GrantSessionReason::ProviderCredentialSessionReasonCodeSubjectMismatch => {
                 format!(

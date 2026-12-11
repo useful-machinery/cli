@@ -1956,8 +1956,7 @@ fn a_github_consent_that_did_not_complete_names_acting_as_the_github_app() {
     assert_eq!(lines[1]["reason"], "subject_mismatch");
     assert_eq!(lines[1]["alternative"], ACTING_AS_THE_APP);
     assert!(lines[1]["credential"].is_null());
-    // Consenting again as a GitHub user linked to another account cannot succeed, so the report
-    // names acting as the GitHub App, and not the consent, as the step.
+    // A GitHub subject mismatch is an account-bound reconnect failure. Keep the App alternative.
     assert_eq!(human.status.code(), Some(1));
     let text = stdout(&human);
     assert!(
@@ -1965,7 +1964,7 @@ fn a_github_consent_that_did_not_complete_names_acting_as_the_github_app() {
         "{text}"
     );
     assert!(
-        text.contains("linked to another Useful Machinery account"),
+        text.contains("GitHub returned a different account"),
         "{text}"
     );
     assert!(

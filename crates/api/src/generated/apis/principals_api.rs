@@ -628,7 +628,7 @@ pub fn cancel_runner_sign_in_session(
     }
 }
 
-/// The provider redirects the member's browser here after an OAuth credential consent. The page never echoes the callback's query; the member reads the outcome through the consent session. A state that names a GitHub setup session's verification answers that verification's page instead: a confirmation whose form posts to this path, or the outcome of a verification that settled.
+/// The provider redirects the member's browser here after an OAuth credential consent. The redirect carrying the authorization code can answer a confirmation page whose form posts to this path. The page never echoes the callback's query; the member reads the outcome through the consent session. A state that names a GitHub setup session's verification answers that verification's page instead: a confirmation whose form posts to this path, or the outcome of a verification that settled.
 pub fn complete_credential_o_auth_callback(
     configuration: &configuration::Configuration,
     state: &str,

@@ -103,10 +103,10 @@ pub enum CompleteSlackOAuthCallbackError {
     UnknownValue(serde_json::Value),
 }
 
-/// struct for typed errors of method [`confirm_git_hub_setup_verification`]
+/// struct for typed errors of method [`confirm_credential_o_auth_callback`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ConfirmGitHubSetupVerificationError {
+pub enum ConfirmCredentialOAuthCallbackError {
     Status400(String),
     Status503(String),
     UnknownValue(serde_json::Value),
@@ -986,13 +986,15 @@ pub fn complete_slack_o_auth_callback(
     }
 }
 
-/// The form of the confirmation page the credential callback answers for a GitHub setup session's verification posts here. The confirmation makes the verification `verified` only while it awaits that confirmation and its session is pending and unexpired; any other confirmation is `400`. The page carries nothing from the request.
-pub fn confirm_git_hub_setup_verification(
+/// The credential callback's confirmation form posts here. A credential consent's confirmation installs the held credential or declines the consent according to the decision. A GitHub setup session's verification accepts only confirmation, which makes it `verified`. The session must be pending and unexpired and await the confirmation. The page carries nothing from the request.
+pub fn confirm_credential_o_auth_callback(
     configuration: &configuration::Configuration,
     confirmation: &str,
-) -> Result<String, Error<ConfirmGitHubSetupVerificationError>> {
+    decision: Option<&str>,
+) -> Result<String, Error<ConfirmCredentialOAuthCallbackError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_form_confirmation = confirmation;
+    let p_form_decision = decision;
 
     let uri_str = format!(
         "{}/v1/integrations/grants/oauth/callback",
@@ -1007,6 +1009,9 @@ pub fn confirm_git_hub_setup_verification(
     }
     let mut multipart_form_params = std::collections::HashMap::new();
     multipart_form_params.insert("confirmation", p_form_confirmation.to_string());
+    if let Some(param_value) = p_form_decision {
+        multipart_form_params.insert("decision", param_value.to_string());
+    }
     req_builder = req_builder.form(&multipart_form_params);
 
     let req = req_builder.build()?;
@@ -1037,7 +1042,7 @@ pub fn confirm_git_hub_setup_verification(
         }
     } else {
         let content = resp.text()?;
-        let entity: Option<ConfirmGitHubSetupVerificationError> =
+        let entity: Option<ConfirmCredentialOAuthCallbackError> =
             serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,

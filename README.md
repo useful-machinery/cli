@@ -478,8 +478,9 @@ requirements.
 ```sh
 # Connect a credential through the provider's own sign-in. For an OAuth provider this starts the provider's
 # consent, prints its URL, opens it in your browser when this machine has one (not over SSH, and on
-# Linux only with a display), and waits until the credential is active; approving the URL in any browser
-# completes it. --no-wait returns once the consent has started. The built-in OAuth providers are
+# Linux only with a display), and waits until the credential is active. Approve access in your
+# browser, then choose Confirm on the Useful Machinery page that opens. --no-wait returns once
+# the consent has started. The built-in OAuth providers are
 # github, gitlab.com and linear; any other OAuth provider your deployment serves is given by its id,
 # as useful account credential list shows it, and the command checks that the deployment serves it before
 # starting anything. When you already hold a credential of the provider, connect never replaces it: it
@@ -562,8 +563,9 @@ useful account credential reconnect anthropic --from-file ~/secrets/anthropic-ke
 # runner as connect does, with --paste for Codex or --console and --sso for Claude Code, and
 # the sign-in keeps its ID at its next generation.
 # To move from a stored Claude Code token or an imported Codex login, sign in on a runner as shown above.
-# For an OAuth credential it runs the provider's consent: approve it as the account the credential is linked to. Approved as
-# another account, the consent makes or renews that account's own
+# For an OAuth credential it runs the provider's consent. Approve as the account the credential
+# is linked to, then choose Confirm on the Useful Machinery page that opens. If you use another
+# account, the consent makes or renews that account's own
 # credential and leaves the named one as it was; the command then names the credential the consent made
 # and exits 1. An option that does not suit the credential's provider exits 2 before any sign-in.
 useful account credential reconnect codex --runner build-1
