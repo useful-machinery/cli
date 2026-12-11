@@ -1671,6 +1671,87 @@ fn cloud_source_revision_replaces_inherited_reserved_values_while_local_has_none
     );
 }
 
+#[test]
+fn run_actor_variables_replace_inherited_values_and_read_none_by_default() {
+    const ID: &str = "prn_01arz3ndektsv4rrffq69g5fav";
+    const NAME: &str = "Ada Lovelace";
+    let fixture = WorkflowFixture::new(COMMAND_WORKFLOW);
+    let context = ExecutionContext::new(
+        fixture.execution_root.clone(),
+        default_execution_policy_limits(1),
+        EnvironmentSnapshot::new([
+            ("PATH", "/bin"),
+            ("USEFUL_RUN_ACTOR", "inherited-actor"),
+            ("USEFUL_RUN_ACTOR_ID", "inherited-id"),
+            ("USEFUL_RUN_ACTOR_NAME", "inherited-name"),
+        ]),
+        CancellationPolicy::new(CancellationSource::new(), Duration::from_secs(1)),
+    );
+    let assert_actor_variables = |admitted: &AdmittedWorkflow, expected: [Option<&str>; 3]| {
+        for (name, value) in [
+            "USEFUL_RUN_ACTOR",
+            "USEFUL_RUN_ACTOR_ID",
+            "USEFUL_RUN_ACTOR_NAME",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                environment_variable(admitted, name),
+                value.map(OsStr::new),
+                "{name}"
+            );
+        }
+    };
+    let local = admit_workflow(
+        fixture.resolve(),
+        text_and_attachments_inputs("request", Vec::new()),
+        context.clone(),
+    )
+    .unwrap();
+    assert_eq!(local.execution().run_actor(), &RunActor::None);
+    assert_actor_variables(&local, [Some("none"), None, None]);
+
+    for (actor, expected) in [
+        (RunActor::App, [Some("app"), None, None]),
+        (
+            RunActor::member(ID, Some(NAME)).unwrap(),
+            [Some("member"), Some(ID), Some(NAME)],
+        ),
+        (
+            RunActor::member(ID, None).unwrap(),
+            [Some("member"), Some(ID), None],
+        ),
+    ] {
+        let cloud = admit_runner_workflow(
+            fixture.resolve(),
+            text_and_attachments_inputs("request", Vec::new()),
+            context.clone().with_run_actor(actor.clone()),
+        )
+        .unwrap();
+        assert_eq!(cloud.execution().run_actor(), &actor);
+        assert_actor_variables(&cloud, expected);
+    }
+
+    for invalid_id in [
+        "01arz3ndektsv4rrffq69g5fav",
+        "prn_81arz3ndektsv4rrffq69g5fav",
+        "prn_01irz3ndektsv4rrffq69g5fav",
+    ] {
+        assert_eq!(
+            RunActor::member(invalid_id, None),
+            Err(RunActorError::InvalidPrincipalId),
+        );
+    }
+    for invalid_name in ["", &"é".repeat(256), "Ada\nLovelace"] {
+        assert_eq!(
+            RunActor::member(ID, Some(invalid_name)),
+            Err(RunActorError::InvalidName),
+        );
+    }
+    assert!(RunActor::member(ID, Some(&"é".repeat(255))).is_ok());
+}
+
 const REQUIRED_TOOL: &str = "no-such-tool-for-useful-tests";
 
 fn tree_root_workflow(programs: &str) -> String {
@@ -2073,11 +2154,13 @@ fn named_values(environment: &EnvironmentSnapshot) -> Vec<(&str, &str)> {
         .collect()
 }
 
+const DEFAULT_ACTOR_VARIABLE: (&str, &str) = ("USEFUL_RUN_ACTOR", "none");
+
 fn launching_values(names: &[&'static str]) -> Vec<(&'static str, &'static str)> {
     let mut values = INTEGRATION_ENVIRONMENT
         .into_iter()
         .filter(|(name, _)| names.contains(name))
-        .chain([("PATH", "/bin")])
+        .chain([("PATH", "/bin"), DEFAULT_ACTOR_VARIABLE])
         .collect::<Vec<_>>();
     values.sort_unstable();
     values
@@ -2172,7 +2255,7 @@ fn admission_keeps_the_environment_names_of_each_declared_integration() {
     .unwrap();
     assert_eq!(
         named_values(admitted.execution().environment()),
-        [("PATH", "/bin")]
+        [("PATH", "/bin"), DEFAULT_ACTOR_VARIABLE]
     );
 
     let github = WorkflowFixture::new(&declaring_workflow(
@@ -2189,7 +2272,11 @@ fn admission_keeps_the_environment_names_of_each_declared_integration() {
     .unwrap();
     assert_eq!(
         named_values(admitted.execution().environment()),
-        [("GH_TOKEN", "launching-gh-token"), ("PATH", "/bin")],
+        [
+            ("GH_TOKEN", "launching-gh-token"),
+            ("PATH", "/bin"),
+            DEFAULT_ACTOR_VARIABLE
+        ],
         "a declared name the launching environment lacks stays unset"
     );
 }
@@ -2252,7 +2339,7 @@ steps:
         assert!(outcomes.is_empty());
         assert_eq!(
             named_values(&rebuild.environment),
-            [("PATH", "/bin"), expected]
+            [("PATH", "/bin"), expected, DEFAULT_ACTOR_VARIABLE]
         );
     }
 }
@@ -2309,6 +2396,7 @@ steps:
             ("GH_TOKEN_FILE", "/launching/gh-token"),
             ("OTHER", "other"),
             ("PATH", "/bin"),
+            DEFAULT_ACTOR_VARIABLE,
         ],
         "a node without its own list keeps every root name"
     );
@@ -2420,7 +2508,7 @@ finalizers:
         integration_context(&fixture, EnvironmentSnapshot::new(SECRET_ENVIRONMENT)),
     )
     .unwrap();
-    let expected = &SECRET_ENVIRONMENT[..4];
+    let expected = [&SECRET_ENVIRONMENT[..4], &[DEFAULT_ACTOR_VARIABLE]].concat();
     for node in ["check", "narrowed", "release"] {
         assert_eq!(named_values(&admitted.node_environment(node)), expected);
     }
@@ -2438,7 +2526,7 @@ finalizers:
     .unwrap();
     assert_eq!(
         named_values(&admitted.node_environment("check")),
-        [("PATH", "/bin")],
+        [("PATH", "/bin"), DEFAULT_ACTOR_VARIABLE],
     );
 }
 
@@ -2480,7 +2568,11 @@ fn a_nested_stage_cannot_restore_a_secret_its_requirement_drops() {
         .unwrap();
         assert_eq!(
             named_values(&admitted.node_environment("check")),
-            [("NOTIFY_TOKEN", "launching-notify-token"), ("PATH", "/bin")],
+            [
+                ("NOTIFY_TOKEN", "launching-notify-token"),
+                ("PATH", "/bin"),
+                DEFAULT_ACTOR_VARIABLE
+            ],
         );
     }
 }
@@ -2551,7 +2643,7 @@ fn a_stage_keeps_a_name_it_still_requires_as_a_secret_or_an_integration() {
         .unwrap();
         assert_eq!(
             named_values(&admitted.node_environment("check")),
-            expected,
+            [expected, &[DEFAULT_ACTOR_VARIABLE]].concat(),
             "{requires}"
         );
     }
@@ -2813,7 +2905,8 @@ fn a_declared_listed_integration_receives_the_resolvers_names_without_passthroug
         named_values(&resolved.environment),
         [
             ("JIRA_TOKEN", "issued"),
-            ("JIRA_TOKEN_FILE", "/issued/jira")
+            ("JIRA_TOKEN_FILE", "/issued/jira"),
+            DEFAULT_ACTOR_VARIABLE,
         ],
     );
     assert_eq!(
@@ -2852,7 +2945,10 @@ fn a_listed_integration_uses_only_resolved_values_for_passthrough_names() {
         .unwrap();
 
         let (resolved, outcomes) = admitted.resolve_node_environment("check", false);
-        assert_eq!(named_values(&resolved.environment), writes);
+        assert_eq!(
+            named_values(&resolved.environment),
+            [writes, &[DEFAULT_ACTOR_VARIABLE]].concat(),
+        );
         assert_eq!(outcomes.providers[&resolver.provider], outcome);
     }
 }
@@ -2901,7 +2997,10 @@ fn a_stage_cannot_forward_names_of_a_listed_integration_it_drops() {
     )
     .unwrap();
 
-    assert!(named_values(&child.node_environment("check")).is_empty());
+    assert_eq!(
+        named_values(&child.node_environment("check")),
+        [DEFAULT_ACTOR_VARIABLE],
+    );
     let request = resolver.take_request();
     assert_eq!(
         request
@@ -2934,7 +3033,7 @@ fn a_listed_integration_cannot_resolve_base_or_named_provider_variables() {
 
     assert_eq!(
         named_values(&admitted.node_environment("check")),
-        [("PATH", "/bin")]
+        [("PATH", "/bin"), DEFAULT_ACTOR_VARIABLE]
     );
 }
 
@@ -2961,7 +3060,7 @@ fn a_root_can_forward_a_variable_for_a_listed_integration_it_does_not_require() 
 
     assert_eq!(
         named_values(&admitted.node_environment("check")),
-        [("JIRA_TOKEN", "launching")]
+        [("JIRA_TOKEN", "launching"), DEFAULT_ACTOR_VARIABLE]
     );
     assert!(resolver.requests.lock().unwrap().is_empty());
 }
@@ -2996,6 +3095,7 @@ fn each_step_start_resolves_its_requirements_and_passthrough_providers() {
                     "USEFUL_LINEAR_ACCESS_TOKEN_FILE",
                     format!("/linear-{call}").as_str()
                 ),
+                DEFAULT_ACTOR_VARIABLE,
             ]
         );
     }
@@ -3009,6 +3109,7 @@ fn each_step_start_resolves_its_requirements_and_passthrough_providers() {
             ("PATH", "/bin"),
             ("USEFUL_LINEAR_ACCESS_TOKEN", "linear-3"),
             ("USEFUL_LINEAR_ACCESS_TOKEN_FILE", "/linear-3"),
+            DEFAULT_ACTOR_VARIABLE,
         ]
     );
 
@@ -3072,7 +3173,11 @@ fn a_declared_claude_code_step_replaces_the_launching_key_with_the_resolved_sign
     );
     assert_eq!(
         named_values(&admitted.node_environment("check")),
-        [("CLAUDE_CONFIG_DIR", "claude-1"), ("PATH", "/bin")]
+        [
+            ("CLAUDE_CONFIG_DIR", "claude-1"),
+            ("PATH", "/bin"),
+            DEFAULT_ACTOR_VARIABLE
+        ]
     );
     let requests = resolver.requests.lock().unwrap();
     let [request] = requests.as_slice() else {
@@ -3117,6 +3222,7 @@ fn a_resolved_claude_code_key_withholds_a_forwarded_provider_selector_but_keeps_
             ("ANTHROPIC_API_KEY", "resolved-key"),
             ("AWS_REGION", "us-west-2"),
             ("PATH", "/bin"),
+            DEFAULT_ACTOR_VARIABLE,
         ]
     );
 }
@@ -3136,7 +3242,7 @@ fn forwarding_only_the_claude_code_key_cannot_receive_a_resolved_sign_in() {
 
     assert_eq!(
         named_values(&admitted.node_environment("check")),
-        [("PATH", "/bin")]
+        [("PATH", "/bin"), DEFAULT_ACTOR_VARIABLE]
     );
     let requests = resolver.requests.lock().unwrap();
     let [request] = requests.as_slice() else {
@@ -3205,11 +3311,19 @@ fn forwarding_the_openai_key_keeps_it_only_without_a_resolved_codex_home() {
         )
         .with_tree(validated_tree(&fixture.source_root))
     };
-    let host_values = [("OPENAI_API_KEY", "launching-key"), ("PATH", "/bin")];
+    let host_values = [
+        ("OPENAI_API_KEY", "launching-key"),
+        ("PATH", "/bin"),
+        DEFAULT_ACTOR_VARIABLE,
+    ];
     for (codex_home, expected) in [
         (
             Some("/resolved/codex"),
-            [("CODEX_HOME", "/resolved/codex"), ("PATH", "/bin")],
+            [
+                ("CODEX_HOME", "/resolved/codex"),
+                ("PATH", "/bin"),
+                DEFAULT_ACTOR_VARIABLE,
+            ],
         ),
         (None, host_values),
     ] {
@@ -3288,7 +3402,8 @@ fn a_nested_stage_resolves_at_its_side_and_cannot_restore_a_dropped_provider() {
             ("GH_TOKEN", "github-1"),
             ("GH_TOKEN_FILE", "/github-1"),
             ("GITLAB_TOKEN", "gitlab-1"),
-            ("PATH", "/bin")
+            ("PATH", "/bin"),
+            DEFAULT_ACTOR_VARIABLE,
         ],
     );
     let requests = resolver.requests.lock().unwrap();
@@ -3332,7 +3447,7 @@ fn a_failed_step_credential_request_leaves_requested_provider_names_unset() {
 
     assert_eq!(
         named_values(&admitted.node_environment("check")),
-        [("OTHER", "other"), ("PATH", "/bin")],
+        [("OTHER", "other"), ("PATH", "/bin"), DEFAULT_ACTOR_VARIABLE],
     );
     assert_eq!(resolver.requests.lock().unwrap().len(), 1);
 }

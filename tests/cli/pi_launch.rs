@@ -348,7 +348,7 @@ fn launch_narrows_the_environment_disconnects_stdin_and_uses_a_fresh_process_gro
     let stdin_path = bundle.initial_cwd().join("stdin");
     fs::write(&stdin_path, b"caller stdin must stay with useful").unwrap();
 
-    let expected = BTreeMap::from([
+    let mut expected = BTreeMap::from([
         ("PATH", pi.path_directory().to_str().unwrap()),
         ("HOME", bundle.initial_cwd().to_str().unwrap()),
         ("USER", "fixture-user"),
@@ -370,6 +370,7 @@ fn launch_narrows_the_environment_disconnects_stdin_and_uses_a_fresh_process_gro
         .candidate_output()
         .unwrap();
     assert_exit(&output, 0);
+    expected.insert("USEFUL_RUN_ACTOR", "none");
     let process = only_launch(&pi).process;
     assert_eq!(
         process.environment,

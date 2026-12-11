@@ -6,6 +6,11 @@
   "type": "assignment_offer",
   "payloadVersion": 1,
   "payload": {
+    "actor": {
+      "kind": "member",
+      "principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abc",
+      "displayName": "Avery"
+    },
     "effectId": "eff_01k0z6r1w8f4jy2m7q9v3x5abg",
     "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abn",
     "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abp",

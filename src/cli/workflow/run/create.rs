@@ -34,17 +34,17 @@ use useful_execution::{
     PresentationFailureOperation, PresentationMode, PublicationFailurePhaseV1,
     PublicationPresentation, RecoveryDiagnosticKindV1, RecoveryInvocationDiagnosticV1,
     RecoveryInvocationStateV1, RecoveryInvocationV1, RequestedPresentationMode, ResolvedAttachment,
-    ResolvedFile, ResolvedInput, ResolvedInputs, ResolvedJsonInput, ResolvedWorkflow, RunOutcome,
-    RunState, RunTimingObservation, RunTimingSnapshot, SourceRevisionProvenance, StepDiagnosticLog,
-    StepView, SystemObservationClock, TerminalCapabilities, TerminalHostExit, TransitionSequence,
-    TreeDiagnostic, UntestedHarnessAdvisory, ValidatedHarness, ValidatedRecoveryHandler,
-    ValidatedStep, ValidatedTree, WorkflowExecutionResult, WorkflowExecutionStart,
-    WorkflowNodeRole, WorkflowRunCancellation, WorkflowRunCleanupResult, WorkflowRunFinalization,
-    WorkflowRunFinalizationCancellation, WorkflowRunId, WorkflowRunOutput, WorkflowRunPresentation,
-    WorkflowRunPresentationResult, WorkflowRunPublicationResult, WorkflowRunRecord,
-    WorkflowRunResult, WorkflowRunStep, WorkflowRunStepKind, WorkflowRunTerminalResultV1,
-    WorkflowRunTiming, WorkflowRunViewModel, WorkflowStepTiming, WorkflowTerminalHost,
-    admit_local_workflow, command_output_v1, default_execution_policy_limits,
+    ResolvedFile, ResolvedInput, ResolvedInputs, ResolvedJsonInput, ResolvedWorkflow, RunActor,
+    RunOutcome, RunState, RunTimingObservation, RunTimingSnapshot, SourceRevisionProvenance,
+    StepDiagnosticLog, StepView, SystemObservationClock, TerminalCapabilities, TerminalHostExit,
+    TransitionSequence, TreeDiagnostic, UntestedHarnessAdvisory, ValidatedHarness,
+    ValidatedRecoveryHandler, ValidatedStep, ValidatedTree, WorkflowExecutionResult,
+    WorkflowExecutionStart, WorkflowNodeRole, WorkflowRunCancellation, WorkflowRunCleanupResult,
+    WorkflowRunFinalization, WorkflowRunFinalizationCancellation, WorkflowRunId, WorkflowRunOutput,
+    WorkflowRunPresentation, WorkflowRunPresentationResult, WorkflowRunPublicationResult,
+    WorkflowRunRecord, WorkflowRunResult, WorkflowRunStep, WorkflowRunStepKind,
+    WorkflowRunTerminalResultV1, WorkflowRunTiming, WorkflowRunViewModel, WorkflowStepTiming,
+    WorkflowTerminalHost, admit_local_workflow, command_output_v1, default_execution_policy_limits,
     discover_and_validate_claude_code_installation, discover_and_validate_codex_installation,
     discover_and_validate_pi_installation, execute_workflow_with_children, is_lowercase_hex,
     is_workflow_tree, normalize_terminal_path, prepare_attempt_result_destination,
@@ -230,6 +230,14 @@ pub(super) struct Command {
     )]
     source_revision: Vec<(String, String)>,
 
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        value_parser = parse_actor,
+        help = "Set the local run's actor (kind=app or kind=member with id and optional name; repeatable)"
+    )]
+    actor: Vec<(String, String)>,
+
     #[command(flatten)]
     presentation: super::PresentationOptions,
 
@@ -290,6 +298,7 @@ impl Command {
             (self.owner.is_some(), "--owner"),
             (!self.external.is_empty(), "--external"),
             (!self.source_revision.is_empty(), "--source-revision"),
+            (!self.actor.is_empty(), "--actor"),
         ]
         .into_iter()
         .find_map(|(given, flag)| given.then_some(flag))
@@ -323,6 +332,9 @@ impl Command {
             super::super::super::CommandFailure::with_exit_code(error, ExitCode::UsageError)
         })?;
         let source_revision = source_revision(&self.source_revision).map_err(|error| {
+            super::super::super::CommandFailure::with_exit_code(error, ExitCode::UsageError)
+        })?;
+        let run_actor = run_actor(&self.actor).map_err(|error| {
             super::super::super::CommandFailure::with_exit_code(error, ExitCode::UsageError)
         })?;
         let relative_workflow = tree_workflow_file(self.workflow.as_deref()).map_err(|error| {
@@ -528,8 +540,8 @@ impl Command {
             Some(tree) => context.with_tree(tree),
             None => context,
         };
-        // The revision's variables; the manifest records it for every later admission of the
-        // run and its child runs.
+        // The manifest records the source revision and actor for later attempts.
+        let context = context.with_run_actor(run_actor);
         let context = match source_revision {
             Some(source_revision) => context.with_source_revision(source_revision),
             None => context,
@@ -2503,19 +2515,56 @@ const SOURCE_REVISION_NAMES: [&str; 4] = ["commit", "branch", "workflowBranch", 
 /// `NAME=VALUE`, split at the first `=`, with `NAME` one of the source names and a
 /// non-empty `VALUE`.
 fn parse_source_revision(value: &str) -> Result<(String, String), String> {
+    parse_named_value(value, &SOURCE_REVISION_NAMES)
+}
+
+fn parse_actor(value: &str) -> Result<(String, String), String> {
+    parse_named_value(value, &["kind", "id", "name"])
+}
+
+fn parse_named_value(value: &str, allowed_names: &[&str]) -> Result<(String, String), String> {
     let (name, value) = value
         .split_once('=')
         .ok_or_else(|| "expected NAME=VALUE".to_owned())?;
-    if !SOURCE_REVISION_NAMES.contains(&name) {
-        return Err(format!(
-            "NAME must be one of {}",
-            SOURCE_REVISION_NAMES.join(", ")
-        ));
+    if !allowed_names.contains(&name) {
+        return Err(format!("NAME must be one of {}", allowed_names.join(", ")));
     }
     if value.is_empty() {
         return Err("VALUE must not be empty".to_owned());
     }
     Ok((name.to_owned(), value.to_owned()))
+}
+
+fn unique_named_values<'a>(
+    flag: &str,
+    entries: &'a [(String, String)],
+) -> anyhow::Result<BTreeMap<&'a str, &'a str>> {
+    let mut values = BTreeMap::new();
+    for (name, value) in entries {
+        if values.insert(name.as_str(), value.as_str()).is_some() {
+            return Err(anyhow!("{flag} names `{name}` more than once"));
+        }
+    }
+    Ok(values)
+}
+
+fn run_actor(entries: &[(String, String)]) -> anyhow::Result<RunActor> {
+    if entries.is_empty() {
+        return Ok(RunActor::None);
+    }
+    let values = unique_named_values("--actor", entries)?;
+    match (
+        values.get("kind").copied(),
+        values.get("id").copied(),
+        values.get("name").copied(),
+    ) {
+        (Some("app"), None, None) => Ok(RunActor::App),
+        (Some("app"), _, _) => Err(anyhow!("--actor kind=app takes neither id nor name")),
+        (Some("member"), Some(id), name) => RunActor::member(id, name).context("invalid --actor"),
+        (Some("member"), None, _) => Err(anyhow!("--actor kind=member needs id")),
+        (None, _, _) => Err(anyhow!("--actor needs kind")),
+        (Some(_), _, _) => Err(anyhow!("--actor kind must be member or app")),
+    }
 }
 
 /// The `--source-revision` values, each name at most once, `commit` required and the
@@ -2527,12 +2576,7 @@ fn source_revision(
     if entries.is_empty() {
         return Ok(None);
     }
-    let mut values = BTreeMap::new();
-    for (name, value) in entries {
-        if values.insert(name.as_str(), value.as_str()).is_some() {
-            return Err(anyhow!("--source-revision names `{name}` more than once"));
-        }
-    }
+    let values = unique_named_values("--source-revision", entries)?;
     for name in ["commit", "workflowCommit"] {
         if values
             .get(name)
@@ -3084,6 +3128,7 @@ struct LocalChildRunParent {
     /// The parent's source revision, which each child's admission sets again since it
     /// drops the parent's `USEFUL_` names.
     source_revision: Option<SourceRevisionProvenance>,
+    run_actor: RunActor,
     /// The step a `control.retry` continues at and the agent-profile replacement its child
     /// resolves with.
     replacement: Option<(String, AgentProfileReplacementDocument)>,
@@ -3137,6 +3182,7 @@ impl LocalChildRunDispatcher {
                     .get(),
                 environment: ChildLaunchEnvironment::from_parent(admitted),
                 source_revision: admitted.execution().source_revision().cloned(),
+                run_actor: admitted.execution().run_actor().clone(),
                 replacement,
                 recovery: std::sync::Mutex::new(AttemptChildRecoveries {
                     pending: recovery,
@@ -3816,7 +3862,7 @@ fn begin_nested_continuation(
 }
 
 /// The admission context of a child: the parent's execution root, limits, environment,
-/// integration requirement, source revision and tree copy. A missing harness is the child's
+/// integration requirement, source revision, actor and tree copy. A missing harness is the child's
 /// rejection code.
 fn child_execution_context(
     parent: &LocalChildRunParent,
@@ -3840,7 +3886,10 @@ fn child_execution_context(
                 .to_owned(),
         );
     }
-    let context = context.with_child_workspace(workspace).with_tree(tree);
+    let context = context
+        .with_child_workspace(workspace)
+        .with_tree(tree)
+        .with_run_actor(parent.run_actor.clone());
     Ok(match &parent.source_revision {
         Some(source_revision) => context.with_source_revision(source_revision.clone()),
         None => context,
@@ -3892,6 +3941,7 @@ fn admit_workspace_checkpoint(
         context
             .with_child_workspace(starting_workspace.clone())
             .with_tree(retained.tree)
+            .with_run_actor(retained.run_actor)
             .with_continuation_reexecuted_steps(&[]),
     )
     .map_err(|failures| {

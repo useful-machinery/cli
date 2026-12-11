@@ -996,6 +996,7 @@ pub(crate) fn assignment_offer_with_credential_mode(mode: Option<CredentialMode>
             "projectId": "prj_01k0z6r1w8f4jy2m7q9v3x5abc",
             "attemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
             "attemptNumber": 1,
+            "actor": {"kind": "app"},
             "executionSpec": {
                 "executionSpecId": "xsp_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "schemaVersion": 1,
@@ -3006,6 +3007,17 @@ esac
         payload["projectId"] = json!(offer.project_id);
         payload["attemptId"] = json!(offer.attempt_id);
         payload["attemptNumber"] = json!(offer.attempt_number);
+        payload["actor"] = match &offer.actor {
+            useful_execution::RunActor::App => json!({"kind": "app"}),
+            useful_execution::RunActor::Member { id, name, .. } => {
+                let mut actor = json!({"kind": "member", "principalId": id.as_ref()});
+                if let Some(name) = name {
+                    actor["displayName"] = json!(name.as_ref());
+                }
+                actor
+            }
+            useful_execution::RunActor::None => panic!("a Cloud offer must name a run actor"),
+        };
         let spec = &offer.execution_spec;
         let wire = &mut payload["executionSpec"];
         wire["workflowDefinitionSource"]["commitOid"] = json!(
@@ -3188,6 +3200,7 @@ esac
             project_id,
             attempt_id,
             attempt_number,
+            actor,
             execution_spec,
             ..
         } = tree_offer()
@@ -3232,6 +3245,7 @@ esac
                 project_id,
                 attempt_id,
                 attempt_number,
+                actor: AssignmentOffer::decode_actor(actor).unwrap(),
                 execution_spec,
                 continuation: None,
                 handover: None,

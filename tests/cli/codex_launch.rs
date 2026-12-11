@@ -124,7 +124,7 @@ fn launches_with_only_base_and_declared_environment_in_a_fresh_process_group() {
     let bundle = bundle(&source, SYSTEM);
     let codex_home = create_codex_home(&bundle);
     let destination = bundle.result("environment");
-    let expected = BTreeMap::from([
+    let mut expected = BTreeMap::from([
         ("PATH", codex.path_directory().to_str().unwrap()),
         ("HOME", bundle.initial_cwd().to_str().unwrap()),
         ("USER", "fixture-user"),
@@ -146,6 +146,7 @@ fn launches_with_only_base_and_declared_environment_in_a_fresh_process_group() {
         .candidate_output()
         .unwrap();
     succeeded(&output);
+    expected.insert("USEFUL_RUN_ACTOR", "none");
     let process = only_recorded_launch(codex.launches()).process;
     assert_eq!(
         process.environment,

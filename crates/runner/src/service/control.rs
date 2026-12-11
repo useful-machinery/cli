@@ -2443,6 +2443,7 @@ mod tests {
             project_id,
             attempt_id,
             attempt_number,
+            actor,
             execution_spec,
             ..
         } = tree_offer()
@@ -2456,6 +2457,7 @@ mod tests {
             project_id,
             attempt_id,
             attempt_number,
+            actor: AssignmentOffer::decode_actor(actor).unwrap(),
             execution_spec: *execution_spec,
             continuation: None,
             handover: None,

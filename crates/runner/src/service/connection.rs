@@ -1503,6 +1503,7 @@ impl BufferedEffect {
                 project_id,
                 attempt_id,
                 attempt_number,
+                actor,
                 execution_spec,
                 continuation,
                 handover,
@@ -1516,6 +1517,12 @@ impl BufferedEffect {
                     project_id,
                     attempt_id,
                     attempt_number,
+                    actor: AssignmentOffer::decode_actor(actor).map_err(|_| {
+                        ConnectionError::terminal(
+                            *progress,
+                            ConnectionCause::UndecodableGatewayFrame,
+                        )
+                    })?,
                     execution_spec: *execution_spec,
                     continuation,
                     handover,
@@ -2623,14 +2630,26 @@ where
                 {
                     cell.learn(credential_mode.map(Into::into));
                 }
-                let received = BufferedEffect::received(
+                let received = match BufferedEffect::received(
                     recorder,
                     config,
                     opening.boot_id,
                     effect,
                     &mut progress,
                     connection_event,
-                )?;
+                ) {
+                    Err(error) if error.cause == ConnectionCause::UndecodableGatewayFrame => {
+                        return Err(protocol_violation(
+                            &mut writer,
+                            sleeper,
+                            &mut protocol,
+                            progress,
+                            error.cause,
+                        )
+                        .await);
+                    }
+                    result => result?,
+                };
                 if let Some(previous) = buffered_effect.take() {
                     active_effect_event.finish(
                         Outcome::Disconnected,
@@ -4438,6 +4457,7 @@ mod tests {
             project_id,
             attempt_id,
             attempt_number,
+            actor,
             execution_spec,
             continuation,
             handover,
@@ -4454,6 +4474,7 @@ mod tests {
             project_id,
             attempt_id,
             attempt_number,
+            actor: AssignmentOffer::decode_actor(actor).unwrap(),
             execution_spec: *execution_spec,
             continuation,
             handover,

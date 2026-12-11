@@ -28,7 +28,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant as TokioInstant;
 use useful_execution::{
     CancellationPolicy, CancellationSource, CaptureCancellation, EnvironmentSnapshot,
-    ResolvedInput, ResolvedInputs, RunnerDiskGate, StepFence, StepViewRoot,
+    ResolvedInput, ResolvedInputs, RunActor, RunnerDiskGate, StepFence, StepViewRoot,
 };
 use useful_runner_protocol::{
     AssignmentDecline, ExecutionSpecInvalidReason, ExecutionSpecV1RunnerProjection, RunControl,
@@ -680,6 +680,7 @@ impl TreeRun {
 pub(super) struct TreePreparation<'a> {
     pub(super) attempt_id: &'a str,
     pub(super) assignment_id: &'a str,
+    pub(super) actor: &'a RunActor,
     pub(super) execution_spec: &'a ExecutionSpecV1RunnerProjection,
     pub(super) tree: &'a WorkflowTreeV1RunnerProjection,
     pub(super) private: &'a Path,
@@ -871,6 +872,7 @@ fn prepare_create(
         &published.definition,
         preparation.execution_spec,
         preparation.tree,
+        preparation.actor,
         preparation.workspace,
         staged,
         stop_before,
@@ -1051,8 +1053,8 @@ fn resolved_entry(resolved: &serde_json::Value) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "id": id, "name": name }))
 }
 
-/// `useful workflow run create` for the run: the run inputs, the start's owner, the stop step,
-/// the Cloud run page as `external.url`, and the pinned source as the engine path derives it.
+/// `useful workflow run create` for the run: the run inputs, actor, start's owner, stop step,
+/// Cloud run page as `external.url`, and pinned source as the engine path derives it.
 /// The stop step is the start's own as named, which the runtime refuses when it cannot hold
 /// before it, or, on an edge-scheduled root with pending deliveries, the runner's own before
 /// the first step.
@@ -1060,6 +1062,7 @@ fn create_arguments(
     definition: &str,
     execution_spec: &ExecutionSpecV1RunnerProjection,
     tree: &WorkflowTreeV1RunnerProjection,
+    actor: &RunActor,
     workspace: &Path,
     inputs: Vec<OsString>,
     stop_before: Option<&String>,
@@ -1085,6 +1088,21 @@ fn create_arguments(
     // One argument, so an owner whose name begins with `-` is not read as a flag.
     if let Some(owner) = &tree.owner {
         arguments.push(format!("--owner={owner}").into());
+    }
+    match actor {
+        RunActor::None => {}
+        RunActor::App => arguments.extend(["--actor".into(), "kind=app".into()]),
+        RunActor::Member { id, name, .. } => {
+            arguments.extend([
+                "--actor".into(),
+                "kind=member".into(),
+                "--actor".into(),
+                format!("id={id}").into(),
+            ]);
+            if let Some(name) = name {
+                arguments.extend(["--actor".into(), format!("name={name}").into()]);
+            }
+        }
     }
     if let Some(url) = &tree.run_url {
         arguments.extend(["--external".into(), format!("url={url}").into()]);

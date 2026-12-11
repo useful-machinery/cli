@@ -506,6 +506,7 @@ fn retained_manifest_rejects_source_files_out_of_canonical_order() {
         agent_profile_replacement: None,
         tree: None,
         source_revision: None,
+        run_actor: None,
     };
 
     assert_eq!(

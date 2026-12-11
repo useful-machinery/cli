@@ -88,6 +88,9 @@ pub(super) struct AssignmentOffer {
     pub(super) project_id: String,
     pub(super) attempt_id: String,
     pub(super) attempt_number: u64,
+    /// The run's actor as each delivery names it. Not compared by
+    /// `same_assignment`: a member's display name may change between deliveries.
+    pub(super) actor: useful_execution::RunActor,
     pub(super) execution_spec: ExecutionSpecV1RunnerProjection,
     pub(super) continuation: Option<Box<ContinuationOffer>>,
     pub(super) handover: Option<Box<useful_runner_protocol::HandoverOffer>>,
@@ -95,6 +98,20 @@ pub(super) struct AssignmentOffer {
     /// `same_assignment`: Cloud names the mode as it stands at each delivery, so a
     /// redelivery that names another is still the same assignment.
     pub(super) credential_mode: Option<CredentialMode>,
+}
+
+impl AssignmentOffer {
+    pub(super) fn decode_actor(
+        actor: useful_runner_protocol::RunActor,
+    ) -> Result<useful_execution::RunActor, useful_execution::RunActorError> {
+        match actor {
+            useful_runner_protocol::RunActor::App => Ok(useful_execution::RunActor::App),
+            useful_runner_protocol::RunActor::Member {
+                principal_id,
+                display_name,
+            } => useful_execution::RunActor::member(&principal_id, display_name.as_deref()),
+        }
+    }
 }
 
 pub(super) trait AssignmentRootPreparer: Send + Sync {
@@ -974,7 +991,7 @@ impl AdmissionRuntime {
             validate_carried_capacity(&offer.execution_spec, &workflow)?;
             let cloud_git_capture = git_capture.is_some();
             let context = build_execution_context(
-                &offer.execution_spec,
+                offer,
                 &root.execution,
                 git_capture,
                 &self.environment,
@@ -2330,7 +2347,7 @@ pub(super) fn source_revision(
 }
 
 fn build_execution_context(
-    execution_spec: &ExecutionSpecV1RunnerProjection,
+    offer: &AssignmentOffer,
     root: &Path,
     git_capture: Option<CloudGitCaptureProjection>,
     environment: &EnvironmentSnapshot,
@@ -2338,6 +2355,7 @@ fn build_execution_context(
     claude_code_installation: Option<&ValidatedClaudeCodeInstallation>,
     codex_installation: Option<&ValidatedCodexInstallation>,
 ) -> Result<ExecutionContext, AssignmentDecline> {
+    let execution_spec = &offer.execution_spec;
     let maximum_parallel_steps =
         usize::try_from(execution_spec.execution_limits.maximum_parallel_steps)
             .map_err(|_| invalid_execution_limits())?;
@@ -2356,7 +2374,8 @@ fn build_execution_context(
         native_session_retention_bytes: capacity.native_session_retention_bytes,
         aggregate_retention_bytes: capacity.aggregate_retention_bytes,
         encoded_outbox_bytes: capacity.encoded_outbox_bytes,
-    });
+    })
+    .with_run_actor(offer.actor.clone());
     let context = match source_revision(execution_spec) {
         Some(source) => context.with_source_revision(source),
         None => context,

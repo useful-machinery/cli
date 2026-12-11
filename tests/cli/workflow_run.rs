@@ -7983,6 +7983,114 @@ fn a_run_given_a_source_revision_sets_the_source_variables_and_one_given_none_se
 }
 
 #[test]
+fn a_run_given_an_actor_sets_the_actor_variables_and_one_given_none_reads_none() {
+    // SC-LOCALRUN-19
+    for (label, options, expected, recorded) in [
+        ("none", Vec::new(), "none\nunset\nunset\n".to_owned(), None),
+        (
+            "member",
+            member_actor_options(),
+            given_actor(),
+            Some(serde_json::json!({"kind": "member", "id": ACTOR_ID, "name": ACTOR_NAME})),
+        ),
+        (
+            "app",
+            ["--actor", "kind=app"].map(str::to_owned).to_vec(),
+            "app\nunset\nunset\n".to_owned(),
+            Some(serde_json::json!({"kind": "app"})),
+        ),
+    ] {
+        let bundle = actor_tree();
+        let destination = bundle.result(label);
+        let output = command_with_inherited_actor(&tree_args_with(&bundle, &destination, &options))
+            .candidate_output()
+            .unwrap();
+
+        assert_eq!(
+            super::workflow_continue::completed(&output)["outcome"],
+            "succeeded"
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.execution_root().join("actor")).unwrap(),
+            expected,
+            "{label}"
+        );
+        let manifest = super::workflow_continue::read_json(
+            &normalized_run_directory(&destination).join("workflow/manifest.json"),
+        );
+        assert_eq!(manifest.get("runActor"), recorded.as_ref(), "{label}");
+    }
+}
+
+const ACTOR_ID: &str = "prn_01arz3ndektsv4rrffq69g5fav";
+const ACTOR_NAME: &str = "Ada Lovelace";
+pub(super) const ACTOR_VARIABLES: &str = "\"${USEFUL_RUN_ACTOR-unset}\" \"${USEFUL_RUN_ACTOR_ID-unset}\" \"${USEFUL_RUN_ACTOR_NAME-unset}\"";
+
+pub(super) fn member_actor_options() -> Vec<String> {
+    vec![
+        "--actor".to_owned(),
+        "kind=member".to_owned(),
+        "--actor".to_owned(),
+        format!("id={ACTOR_ID}"),
+        "--actor".to_owned(),
+        format!("name={ACTOR_NAME}"),
+    ]
+}
+
+pub(super) fn given_actor() -> String {
+    format!("member\n{ACTOR_ID}\n{ACTOR_NAME}\n")
+}
+
+pub(super) fn command_with_inherited_actor(args: &[String]) -> Command {
+    let mut command = isolated_command(args);
+    command
+        .env("USEFUL_RUN_ACTOR", "member")
+        .env("USEFUL_RUN_ACTOR_ID", "prn_01arz3ndektsv4rrffq69g5faw")
+        .env("USEFUL_RUN_ACTOR_NAME", "Inherited");
+    command
+}
+
+fn actor_tree() -> TreeBundle {
+    let bundle = TreeBundle::new(
+        "schemaVersion: 1\nenvironmentPassthrough: [ACTOR_EXIT]\nprograms: [bin]\nsteps:\n  report:\n    kind: cmd\n    command:\n      argv: [actor-report]\n",
+    );
+    bundle.write_program(
+        "bin/actor-report",
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' {ACTOR_VARIABLES} >> actor\nexit \"${{ACTOR_EXIT-0}}\"\n",
+        ),
+    );
+    bundle
+}
+
+pub(super) fn failed_actor_run(label: &str) -> (TreeBundle, PathBuf) {
+    let bundle = actor_tree();
+    let destination = bundle.result(label);
+    let output = isolated_command(&tree_args_with(
+        &bundle,
+        &destination,
+        &member_actor_options(),
+    ))
+    .env("ACTOR_EXIT", "1")
+    .candidate_output()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let observed = bundle.execution_root().join("actor");
+    assert_eq!(fs::read_to_string(&observed).unwrap(), given_actor());
+    fs::remove_file(observed).unwrap();
+    (bundle, normalized_run_directory(&destination))
+}
+
+pub(super) fn assert_second_attempt_saw_the_actor(output: &Output, bundle: &TreeBundle) {
+    let terminal = super::workflow_continue::completed(output);
+    assert_eq!(terminal["attemptNumber"], 2);
+    assert_eq!(
+        fs::read_to_string(bundle.execution_root().join("actor")).unwrap(),
+        given_actor()
+    );
+}
+
+#[test]
 fn a_path_argv_under_a_tree_root_is_rejected_at_phase_tree() {
     let bundle = TreeBundle::new(
         "schemaVersion: 1\nsteps:\n  work:\n    kind: cmd\n    command:\n      argv: [\"/bin/sh\", \"-c\", \"true\"]\n",

@@ -1159,7 +1159,7 @@
                 "holdsWaitingRuns": {"const": 1},
                 "isolatesSteps": {"const": 1},
                 "credentialMode": {"const": 1},
-                "credentialRoutes": {"const": 8},
+                "credentialRoutes": {"const": 9},
                 "heldAssignments": {
                   "type": "array",
                   "maxItems": 1024,
@@ -2008,6 +2008,36 @@
       },
       "required": ["priorAttemptId", "effectiveCapacity", "priorManifestDigest", "request", "reexecutedSteps"]
     },
+    "RunActor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "app"}
+          },
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "member"},
+            "principalId": {
+              "type": "string",
+              "pattern": "^prn_[0-7][0-9a-hjkmnp-tv-z]{25}$"
+            },
+            "displayName": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$"
+            }
+          },
+          "required": ["kind", "principalId"]
+        }
+      ]
+    },
     "CloudAssignmentOffer": {
       "allOf": [
         {
@@ -2041,6 +2071,9 @@
                   "type": "integer",
                   "minimum": 1
                 },
+                "actor": {
+                  "$ref": "#/$defs/RunActor"
+                },
                 "executionSpec": {
                   "$ref": "#/$defs/ExecutionSpec"
                 },
@@ -2071,6 +2104,7 @@
                 "projectId",
                 "attemptId",
                 "attemptNumber",
+                "actor",
                 "executionSpec"
               ]
             }

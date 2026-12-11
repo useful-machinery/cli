@@ -681,6 +681,36 @@ fn a_malformed_source_revision_is_a_usage_error_that_creates_no_run() {
 }
 
 #[test]
+fn a_malformed_actor_is_a_usage_error_that_creates_no_run() {
+    const ID: &str = "id=prn_01arz3ndektsv4rrffq69g5fav";
+    let bundle = super::workflow_run::RunBundle::new(CLOSURE_WORKFLOW);
+    for options in [
+        &["kind=member", ID, "role=owner"][..],
+        &["kind=member", ID, "name=Ada", "name=Grace"],
+        &[ID],
+        &["name=Ada"],
+        &["kind=member"],
+        &["kind=app", ID],
+        &["kind=app", "name=Ada"],
+        &["kind=none"],
+        &["kind=member", "id=outside-the-grammar"],
+        &["kind=member", ID, "name="],
+        &["kind"],
+    ] {
+        let destination = bundle.result("refused");
+        let mut args = bundle.args(&destination);
+        args.extend(
+            options
+                .iter()
+                .flat_map(|option| ["--actor", option])
+                .map(str::to_owned),
+        );
+        assert_usage_error(&args);
+        assert!(!destination.exists(), "{options:?}");
+    }
+}
+
+#[test]
 fn a_path_run_rejected_at_its_source_directory_names_the_path_option() {
     let scratch = tempfile::tempdir().unwrap();
     let file = scratch.path().join("file");
@@ -1115,6 +1145,7 @@ mod cloud {
                 "--source-revision",
                 "commit=0123456789abcdef0123456789abcdef01234567",
             ],
+            &["--actor", "kind=app"],
             &["--max-parallel", "65"],
             &["--max-parallel", "0"],
             &["--priority", "101"],

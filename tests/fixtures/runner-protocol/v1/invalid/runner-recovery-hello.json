@@ -9,7 +9,7 @@
   "type": "hello",
   "payloadVersion": 1,
   "payload": {
-    "credentialRoutes": 8,
+    "credentialRoutes": 9,
     "runnerVersion": "development",
     "workspaceRecoveryVersion": 1,
     "workspaceRecoveryRoot": {

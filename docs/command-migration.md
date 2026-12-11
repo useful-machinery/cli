@@ -624,7 +624,7 @@ Retired, with no option in their place:
   and in the project alone for `personal` and `project`, where an ID is sent as given and a
   name several definitions hold exits 2 naming their IDs. An option of the other place is a
   usage error, exit 2, before anything is read: `--path`, `--execution-root`, `--run-dir`,
-  `--agent-profiles`, `--pause-before`, `--owner`, `--external` and `--source-revision` with
+  `--agent-profiles`, `--pause-before`, `--owner`, `--external`, `--source-revision` and `--actor` with
   `--on personal` or `--on project`, and the Cloud options, `--org`, `--project`,
   `--input-set`, `--no-owner` and `--wait` among them, with `--on local`.
 - `useful workflow run create --path DIR` without `--run-dir` records the run under the

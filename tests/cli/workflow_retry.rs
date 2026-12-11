@@ -12,9 +12,10 @@ use super::workflow_continue::{GIT_CONTINUATION_SOURCE, completed, status_docume
 use super::workflow_run::{
     CHILD_TREE_DECIDE, CHILD_TREE_DESIGN, INHERITED_SOURCE_COMMIT, RunBundle, TreeBundle,
     assert_attempt_resources_released, assert_executor_fault_before_execution,
-    assert_second_attempt_saw_the_source_revision, child_tree, child_tree_args,
-    failed_source_revision_run, git, initialize_git_repository, isolated_command, run, run_record,
-    run_with_unusable_tui, signal_bundle, spawn_held_child_tree, workflow_run_schema,
+    assert_second_attempt_saw_the_actor, assert_second_attempt_saw_the_source_revision, child_tree,
+    child_tree_args, command_with_inherited_actor, failed_actor_run, failed_source_revision_run,
+    git, initialize_git_repository, isolated_command, run, run_record, run_with_unusable_tui,
+    signal_bundle, spawn_held_child_tree, workflow_run_schema,
 };
 use super::workflow_run_control::{live_run_held_at_design, run_control};
 
@@ -1345,6 +1346,20 @@ fn a_retry_sees_the_source_revision_the_run_was_created_with() {
     .unwrap();
 
     assert_second_attempt_saw_the_source_revision(&output, &observed);
+}
+
+#[test]
+fn a_retry_sees_the_actor_the_run_was_created_with() {
+    // SC-LOCALRUN-19
+    let (bundle, run_directory) = failed_actor_run("actor-retry");
+    let output = command_with_inherited_actor(&retry_args(
+        &run_directory,
+        bundle.execution_root(),
+        &["--json"],
+    ))
+    .candidate_output()
+    .unwrap();
+    assert_second_attempt_saw_the_actor(&output, &bundle);
 }
 
 // A retry of a parent that runs a `workflow` step again creates the step's next child

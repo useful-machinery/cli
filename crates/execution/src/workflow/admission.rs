@@ -30,6 +30,7 @@ use super::git_capture::{
 use super::pi::PiConfig;
 use super::pi::PiJsonV1ProtocolLimits;
 use super::resolution::{ResolvedWorkflow, WorkflowContentDigest};
+use super::schema_common::is_prefixed_ulid;
 use super::step_view::{StepView, StepViewRoot};
 use super::step_workspace::{ChildWorkspace, ResolvedWorkspaceCheckpoint, StepWorkspaces};
 use super::tree::{TreeFile, ValidatedTree};
@@ -1254,6 +1255,56 @@ impl SourceRevisionProvenance {
     }
 }
 
+/// The actor named by the host for a run and made available to its steps.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum RunActor {
+    #[default]
+    None,
+    App,
+    #[non_exhaustive]
+    Member {
+        id: Arc<str>,
+        name: Option<Arc<str>>,
+    },
+}
+
+impl RunActor {
+    /// Names a member by principal id, with an optional display name.
+    pub fn member(id: &str, name: Option<&str>) -> Result<Self, RunActorError> {
+        if !is_prefixed_ulid(id, "prn_") {
+            return Err(RunActorError::InvalidPrincipalId);
+        }
+        if name.is_some_and(|name| {
+            name.is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control)
+        }) {
+            return Err(RunActorError::InvalidName);
+        }
+        Ok(Self::Member {
+            id: Arc::from(id),
+            name: name.map(Arc::from),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunActorError {
+    InvalidPrincipalId,
+    InvalidName,
+}
+
+impl fmt::Display for RunActorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidPrincipalId => "actor id must be a principal id",
+            Self::InvalidName => {
+                "actor name must be 1 to 255 characters without control characters"
+            }
+        })
+    }
+}
+
+impl std::error::Error for RunActorError {}
+
 /// The variable that carries a Codex login to its harness: the runner offers a member's
 /// login through it and the Codex adapter reads its home from it.
 pub const CODEX_LOGIN_VARIABLE: &str = "CODEX_HOME";
@@ -1559,6 +1610,7 @@ pub struct ExecutionContext {
     step_credentials: Option<SharedStepCredentialResolver>,
     cancellation: CancellationPolicy,
     source_revision: Option<SourceRevisionProvenance>,
+    run_actor: RunActor,
     parent_integration_requirement: Option<IntegrationRequirement>,
     parent_forwarded_integration_names: BTreeSet<&'static str>,
     parent_secret_requirement: Option<BTreeMap<String, IntegrationAs>>,
@@ -1586,6 +1638,7 @@ impl ExecutionContext {
             step_credentials: None,
             cancellation,
             source_revision: None,
+            run_actor: RunActor::default(),
             parent_integration_requirement: None,
             parent_forwarded_integration_names: BTreeSet::new(),
             parent_secret_requirement: None,
@@ -1634,6 +1687,11 @@ impl ExecutionContext {
 
     pub fn with_source_revision(mut self, source_revision: SourceRevisionProvenance) -> Self {
         self.source_revision = Some(source_revision);
+        self
+    }
+
+    pub fn with_run_actor(mut self, run_actor: RunActor) -> Self {
+        self.run_actor = run_actor;
         self
     }
 
@@ -1826,6 +1884,7 @@ pub struct AdmittedExecutionContext {
     step_credentials: Option<SharedStepCredentialResolver>,
     cancellation: CancellationPolicy,
     source_revision: Option<SourceRevisionProvenance>,
+    run_actor: RunActor,
 }
 
 impl AdmittedExecutionContext {
@@ -1888,6 +1947,11 @@ impl AdmittedExecutionContext {
     /// in its manifest and hands to its child runs.
     pub fn source_revision(&self) -> Option<&SourceRevisionProvenance> {
         self.source_revision.as_ref()
+    }
+
+    /// The actor whose variables the admission set for the run's steps.
+    pub fn run_actor(&self) -> &RunActor {
+        &self.run_actor
     }
 
     pub(super) async fn observe_step_credentials(
@@ -3309,6 +3373,20 @@ fn admit_workflow_for(
                 );
         }
     }
+    let actor_kind = match &context.run_actor {
+        RunActor::None => "none",
+        RunActor::App => "app",
+        RunActor::Member { id, name } => {
+            environment =
+                environment.with_variable("USEFUL_RUN_ACTOR_ID".into(), id.as_ref().into());
+            if let Some(name) = name {
+                environment =
+                    environment.with_variable("USEFUL_RUN_ACTOR_NAME".into(), name.as_ref().into());
+            }
+            "member"
+        }
+    };
+    environment = environment.with_variable("USEFUL_RUN_ACTOR".into(), actor_kind.into());
     let tree = context.tree.map(AdmittedTree::new).map(Arc::new);
     if let Some(tree) = &tree {
         tree.probe_required_tools(&environment, root.provenance_path())?;
@@ -3339,6 +3417,7 @@ fn admit_workflow_for(
         step_credentials: context.step_credentials,
         cancellation: context.cancellation,
         source_revision: context.source_revision,
+        run_actor: context.run_actor,
     };
     let needs_git_capture = context.continuation_reexecuted.as_ref().map_or_else(
         || workflow.requires_git_capture(),

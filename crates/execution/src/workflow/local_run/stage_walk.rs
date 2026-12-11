@@ -221,6 +221,7 @@ pub struct CheckpointRunAdmission {
     pub tree: ValidatedTree,
     pub tree_copy: PathBuf,
     pub source_revision: Option<SourceRevisionProvenance>,
+    pub run_actor: RunActor,
     pub git_baseline: Option<LocalGitBaseline>,
 }
 
@@ -651,8 +652,12 @@ fn checkpoint_run_admission(
         let execution = load_attempt_retained_execution_full(&root, &run, &state, prior, budget)?;
         Ok::<_, LocalRunDirectoryError>((root, run, state, execution))
     })();
-    let (root, run, state, (workflow, inputs, maximum_parallel_steps, tree, source_revision)) =
-        retained.map_err(|_| CHECKPOINT_RECORD_UNAVAILABLE)?;
+    let (
+        root,
+        run,
+        state,
+        (workflow, inputs, maximum_parallel_steps, tree, source_revision, run_actor),
+    ) = retained.map_err(|_| CHECKPOINT_RECORD_UNAVAILABLE)?;
     let tree = tree.ok_or("workflow_step_requires_tree")?;
     let tree_copy = tree_copy_directory(directory, &tree);
     let tree = verify_tree_copy(directory, &tree).map_err(|_| "tree_copy_modified")?;
@@ -665,6 +670,7 @@ fn checkpoint_run_admission(
             tree,
             tree_copy,
             source_revision,
+            run_actor,
             git_baseline,
         },
         root,

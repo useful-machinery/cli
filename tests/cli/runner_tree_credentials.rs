@@ -1037,6 +1037,51 @@ async fn cloud_uses_an_organization_github_token_and_reports_its_source() {
     finish_approval(&mut session, &offer).await;
 }
 
+#[tokio::test]
+async fn cloud_tree_steps_read_their_runs_actor_with_an_installation_token() {
+    // SC-RUN-10
+    let records = observed_tree(GITHUB_NAMES, |workflow| {
+        workflow["requires"] = json!({"integrations": {"github": {"as": "any"}}});
+    })
+    .await;
+    let cloud = Cloud::with_github(installation(1, 600));
+    let witnesses = Witnesses::new();
+    let mode = Some("cloud");
+    let mut session = connect(&records, &cloud, &witnesses, mode, &[]).await;
+    let observation = witnesses.path("before");
+
+    for (number, member) in [
+        (100, Some(("prn_00000000000000000000000001", "Ada"))),
+        (200, Some(("prn_00000000000000000000000002", "Ben"))),
+        (300, None),
+    ] {
+        let mut offer = offer_in_mode(records.numbered_offer_without_source(ROOT, number), mode);
+        let kind = if let Some((id, name)) = member {
+            offer["payload"]["actor"] =
+                json!({"kind": "member", "principalId": id, "displayName": name});
+            "member"
+        } else {
+            offer["payload"]["actor"] = json!({"kind": "app"});
+            "app"
+        };
+        session.start_numbered(&offer, number + 1).await;
+        session.finish_tree(&offer, "succeeded").await;
+
+        let env = environment(&observation);
+        fs::remove_file(&observation).unwrap();
+        assert_eq!(env["GH_TOKEN"], github_token(1));
+        assert_eq!(env["USEFUL_RUN_ACTOR"], kind);
+        assert_eq!(
+            env.get("USEFUL_RUN_ACTOR_ID").map(String::as_str),
+            member.map(|(id, _)| id)
+        );
+        assert_eq!(
+            env.get("USEFUL_RUN_ACTOR_NAME").map(String::as_str),
+            member.map(|(_, name)| name)
+        );
+    }
+}
+
 async fn step_github_tree() -> RunRecordStore {
     let root = json!({
         "schemaVersion": 1,

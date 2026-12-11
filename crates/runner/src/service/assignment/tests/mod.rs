@@ -711,6 +711,7 @@ fn offer(suffix: &str) -> AssignmentOffer {
         project_id: "prj_01k0z6r1w8f4jy2m7q9v3x5abc".to_owned(),
         attempt_id: format!("atm_01k0z6r1w8f4jy2m7q9v3x5a{suffix}"),
         attempt_number: 1,
+        actor: useful_execution::RunActor::App,
         execution_spec: ExecutionSpecV1RunnerProjection {
             execution_spec_id: format!("xsp_01k0z6r1w8f4jy2m7q9v3x5a{suffix}"),
             schema_version: 1,
@@ -1867,6 +1868,7 @@ fn decoded_offer_from_frame(bytes: &[u8]) -> AssignmentOffer {
         project_id,
         attempt_id,
         attempt_number,
+        actor,
         execution_spec,
         ..
     } = decode_cloud_frame(bytes).unwrap()
@@ -1880,6 +1882,7 @@ fn decoded_offer_from_frame(bytes: &[u8]) -> AssignmentOffer {
         project_id,
         attempt_id,
         attempt_number,
+        actor: AssignmentOffer::decode_actor(actor).unwrap(),
         execution_spec: *execution_spec,
         continuation: None,
         handover: None,
@@ -4511,6 +4514,40 @@ steps:
     }
 
     assert_succeeded(&execute_to_terminal(&mut manager, &offered).await);
+}
+
+#[tokio::test]
+async fn managed_workflow_environment_supplies_the_offered_actor() {
+    let workflow = r#"schemaVersion: 1
+steps:
+  check:
+    kind: cmd
+    command:
+      argv: ["true"]
+"#;
+    let (_temporary, mut manager) = manager_fixture(workflow);
+    let mut offered = offer("bg");
+    let id = "prn_00000000000000000000000001";
+    offered.actor = useful_execution::RunActor::member(id, Some("Ada")).unwrap();
+
+    offer_then_prepare(&mut manager, &offered).await;
+
+    let execution = match held_assignment(&manager) {
+        Some(HeldAssignment::Accepted(accepted)) => engine_admission(accepted).execution(),
+        _ => panic!("assignment should be accepted"),
+    };
+    let environment = execution.environment();
+    for (name, value) in [
+        ("USEFUL_RUN_ACTOR", "member"),
+        ("USEFUL_RUN_ACTOR_ID", id),
+        ("USEFUL_RUN_ACTOR_NAME", "Ada"),
+    ] {
+        assert_eq!(
+            environment.variable(OsStr::new(name)),
+            Some(OsStr::new(value)),
+            "{name}"
+        );
+    }
 }
 
 // A step that declares a grant token name the runner's service environment sets receives the

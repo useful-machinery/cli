@@ -2045,7 +2045,8 @@ pub(super) async fn admit_continuation_in(
         None => context,
     };
     // Every continuation, a successor's and a child's repair continuation included, sets
-    // the revision the run was created with.
+    // the source revision and actor the run was created with.
+    let context = context.with_run_actor(pending.run_actor().clone());
     let context = match pending.source_revision() {
         Some(source_revision) => context.with_source_revision(source_revision.clone()),
         None => context,

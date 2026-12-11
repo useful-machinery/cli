@@ -1103,6 +1103,7 @@ fn scripted_assignment_offer() -> Message {
     assert_eq!(decoded["sentAt"], "2026-07-23T00:00:02Z");
     assert_eq!(decoded["type"], "assignment_offer");
     assert_eq!(decoded["payloadVersion"], 1);
+    assert_eq!(decoded["payload"]["actor"], json!({"kind": "app"}));
     assert_eq!(decoded["payload"]["effectId"], EFFECT_ID);
     assert_eq!(
         decoded["payload"]["assignmentId"],

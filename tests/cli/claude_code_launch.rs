@@ -222,6 +222,7 @@ fn launch_narrows_environment_and_uses_canonical_cwd_and_own_process_group() {
         .unwrap();
     assert_exit(&output, 0);
     expected.extend([
+        ("USEFUL_RUN_ACTOR", "none"),
         ("DISABLE_UPDATES", "1"),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),

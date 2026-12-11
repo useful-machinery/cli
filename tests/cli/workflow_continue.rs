@@ -11,7 +11,8 @@ use rustix::process::Signal;
 use super::poll_until;
 use super::workflow_run::{
     FIRST_OF_EXPORT_WORKFLOW, FIRST_OF_WORKFLOW, INHERITED_SOURCE_COMMIT, RunBundle, TreeBundle,
-    assert_run_view_accepts, assert_second_attempt_saw_the_source_revision,
+    assert_run_view_accepts, assert_second_attempt_saw_the_actor,
+    assert_second_attempt_saw_the_source_revision, command_with_inherited_actor, failed_actor_run,
     failed_source_revision_run, fixture_path_with_host_tools, git, initialize_git_repository,
     input_sources, isolated_command, result_step, run_record, workflow_run_schema,
 };
@@ -3005,6 +3006,15 @@ fn a_continuation_sees_the_source_revision_the_run_was_created_with() {
         .unwrap();
 
     assert_second_attempt_saw_the_source_revision(&output, &observed);
+}
+
+#[test]
+fn a_continuation_sees_the_actor_the_run_was_created_with() {
+    let (bundle, run_directory) = failed_actor_run("actor-continuation");
+    let output = command_with_inherited_actor(&continue_args(&run_directory, &["report"]))
+        .candidate_output()
+        .unwrap();
+    assert_second_attempt_saw_the_actor(&output, &bundle);
 }
 
 /// A root whose `design` waits for answers when blocked and for a repair when it fails,

@@ -2337,6 +2337,8 @@ removed or quarantined by the existing release path. Cloud commands, agents, and
 finalizers receive the exact recorded source branch and pinned commit as
 `USEFUL_SOURCE_BRANCH` and `USEFUL_SOURCE_COMMIT_OID`; local execution receives them only
 from `--source-revision` on `useful workflow run create`.
+Steps read their run's actor in `USEFUL_RUN_ACTOR`, `USEFUL_RUN_ACTOR_ID` and
+`USEFUL_RUN_ACTOR_NAME`; use `--actor` on `useful workflow run create` to name one locally.
 After the later start effect, a token-free repository helper can obtain assignment-bound read
 access only for the credential-free primary `origin`. Runner Serve disables the helper,
 revokes every known issuance after process quiescence, destroys local helper and token
@@ -3300,7 +3302,7 @@ writes one `create` result. `--on personal` selects your personal runner pool, a
 `--on project` selects the project's runner pools. A human starter acts as themselves and
 owns the run by default. Use `--no-owner` with either Cloud place to start an unowned run
 that still acts as you. The local options (`--path`, `--execution-root`, `--run-dir`,
-`--agent-profiles`, `--pause-before`, `--owner`, `--external`, `--source-revision`) are
+`--agent-profiles`, `--pause-before`, `--owner`, `--external`, `--source-revision`, `--actor`) are
 usage errors beside a Cloud place. Cloud options, including `--no-owner` and `--priority`,
 are usage errors with `--on local`, the default. A run of a definition names no publication.
 

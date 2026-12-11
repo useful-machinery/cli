@@ -51,7 +51,7 @@ use crate::service::test_support::{
 };
 use useful_execution::{
     CancellationReason, CaptureCancellation, EnvironmentSnapshot, ResolvedAttachment, ResolvedFile,
-    ResolvedInput, ResolvedInputs, ResolvedJsonInput, RunnerDiskGate,
+    ResolvedInput, ResolvedInputs, ResolvedJsonInput, RunActor, RunnerDiskGate,
 };
 use useful_runner_protocol::{
     AssignmentAnswer, AssignmentAnswerAnswer, AssignmentDecline, CancellationMode, CloudFrame,
@@ -407,6 +407,32 @@ async fn published_tree_runs_once_and_reports_the_chosen_outcome() {
             exports: Vec::new(),
         }
     );
+}
+
+#[tokio::test]
+async fn tree_run_create_passes_the_offered_actor() {
+    let id = "prn_00000000000000000000000001";
+    let member_fields = ["kind=member".to_owned(), format!("id={id}")];
+    for (actor, expected) in [
+        (
+            RunActor::member(id, Some("-Ada")).unwrap(),
+            [member_fields.as_slice(), &["name=-Ada".to_owned()]].concat(),
+        ),
+        (RunActor::member(id, None).unwrap(), member_fields.to_vec()),
+        (RunActor::App, vec!["kind=app".to_owned()]),
+    ] {
+        let mut fixture = fixture(TREE_DIGEST, "exited", "\"planned\"");
+        fixture.offer.actor = actor;
+        execute(&mut fixture).await;
+
+        let create = logged_lines(&fixture.log, "create.args");
+        let actual: Vec<_> = create
+            .windows(2)
+            .filter(|pair| pair[0] == "--actor")
+            .map(|pair| &pair[1])
+            .collect();
+        assert_eq!(actual, expected.iter().collect::<Vec<_>>());
+    }
 }
 
 /// The fixture's assignment as the overview lists it once its terminal report is

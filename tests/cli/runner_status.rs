@@ -181,6 +181,7 @@ fn cloud_assignment_offer_with_mismatched_sources() -> Message {
                 "runId": "run_01k0z6r1w8f4jy2m7q9v3x5abp",
                 "projectId": "prj_01k0z6r1w8f4jy2m7q9v3x5abc",
                 "attemptNumber": 1,
+                "actor": {"kind": "app"},
                 "executionSpec": {
                     "executionSpecId": "xsp_01k0z6r1w8f4jy2m7q9v3x5abq",
                     "schemaVersion": 1,

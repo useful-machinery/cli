@@ -438,7 +438,8 @@ impl Command {
         if let Some(tree) = tree {
             context = context.with_tree(tree);
         }
-        // The revision the run was created with.
+        // The source revision and actor the run was created with.
+        context = context.with_run_actor(pending.run_actor().clone());
         if let Some(source_revision) = pending.source_revision() {
             context = context.with_source_revision(source_revision.clone());
         }

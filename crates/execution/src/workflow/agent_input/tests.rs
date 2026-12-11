@@ -439,7 +439,7 @@ fn retained_named_and_upstream_values_materialize_exactly_in_declared_order() {
             .keys()
             .map(|name| name.to_str().unwrap())
             .collect::<Vec<_>>(),
-        ["PATH", "VISIBLE"]
+        ["PATH", "USEFUL_RUN_ACTOR", "VISIBLE"]
     );
     assert_eq!(invocation.value_mode().kind(), AgentValueKind::Result);
     assert_eq!(invocation.value_mode().output(), Some("result"));
@@ -518,11 +518,11 @@ fn agent_step_environment_passthrough_narrows_the_harness_environment() {
 
     assert_eq!(
         environment_names(Fixture::with_consumer_environment_passthrough("[]")),
-        ["PATH"]
+        ["PATH", "USEFUL_RUN_ACTOR"]
     );
     assert_eq!(
         environment_names(Fixture::new(ConsumerValueMode::None)),
-        ["PATH", "VISIBLE"]
+        ["PATH", "USEFUL_RUN_ACTOR", "VISIBLE"]
     );
 }
 

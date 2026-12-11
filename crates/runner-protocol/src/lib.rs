@@ -26,7 +26,7 @@ pub const MAXIMUM_CONDITION_TRANSITION_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const MAXIMUM_TERMINAL_FRAME_BYTES: usize = 512 * 1024 * 1024;
 const PROTOCOL_VERSION: i64 = 1;
 const PAYLOAD_VERSION: i64 = 1;
-const CREDENTIAL_ROUTES_VERSION: i64 = 8;
+const CREDENTIAL_ROUTES_VERSION: i64 = 9;
 const RUNNER_TO_CLOUD: &str = "runner_to_cloud";
 const CLOUD_TO_RUNNER: &str = "cloud_to_runner";
 
@@ -89,9 +89,8 @@ pub enum RunnerFrame {
         /// Advertises `credentialMode: 1`: this runner's release applies the credential mode
         /// Cloud names, so Cloud may name one.
         credential_mode: bool,
-        /// Advertises `credentialRoutes: 8`: this runner uses sign-ins by run actor for assignments,
-        /// asks for stored secrets and coding-agent API keys over the secret route and reports
-        /// each requirement of a waiting step.
+        /// Advertises `credentialRoutes: 9`: this runner reads the run actor in assignment offers,
+        /// uses actor sign-ins and the secret route, and reports each requirement of a waiting step.
         credential_routes: bool,
         /// Advertises support for a registration mode in the welcome and during the session.
         registration_mode: bool,
@@ -1598,6 +1597,31 @@ pub struct ArtifactResultConfirmationResponse {
     pub outcome: ArtifactResultConfirmationOutcome,
 }
 
+/// The app or member an assignment's run acts as.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RunActor {
+    App,
+    Member {
+        principal_id: String,
+        display_name: Option<String>,
+    },
+}
+
+impl From<generated::RunActor> for RunActor {
+    fn from(actor: generated::RunActor) -> Self {
+        match actor {
+            generated::RunActor::App => Self::App,
+            generated::RunActor::Member {
+                principal_id,
+                display_name,
+            } => Self::Member {
+                principal_id: principal_id.into(),
+                display_name: display_name.map(Into::into),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CloudFrame {
     Welcome {
@@ -1649,6 +1673,7 @@ pub enum CloudFrame {
         project_id: String,
         attempt_id: String,
         attempt_number: u64,
+        actor: RunActor,
         execution_spec: Box<ExecutionSpecV1RunnerProjection>,
         continuation: Option<Box<ContinuationOffer>>,
         handover: Option<Box<HandoverOffer>>,
@@ -2806,6 +2831,7 @@ fn decode_frame(bytes: &[u8]) -> Result<ValidatedFrame, DecodeError> {
                 project_id: frame.payload.project_id.to_string(),
                 attempt_id: frame.payload.attempt_id.to_string(),
                 attempt_number: frame.payload.attempt_number.get(),
+                actor: frame.payload.actor.into(),
                 execution_spec: Box::new(ExecutionSpecV1RunnerProjection {
                     execution_spec_id: execution_spec.execution_spec_id.to_string(),
                     schema_version,
@@ -3697,6 +3723,7 @@ fn validate_closed_shape(value: &Value) -> Result<(), DecodeError> {
             "projectId",
             "attemptId",
             "attemptNumber",
+            "actor",
             "executionSpec",
         ],
         "assignment_prepare" => &[
@@ -4259,6 +4286,26 @@ mod tests {
     ];
 
     const INVALID_FIXTURES: &[&[u8]] = &[
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-assignment-offer-without-actor.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-assignment-offer-member-without-principal-id.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-assignment-offer-app-with-principal-id.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-assignment-offer-actor-display-name-with-control-character.json"
+        )),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/runner-protocol/v1/invalid/cloud-assignment-offer-actor-display-name-too-long.json"
+        )),
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/runner-protocol/v1/invalid/runner-stopping-zero.json"

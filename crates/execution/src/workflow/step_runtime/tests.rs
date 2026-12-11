@@ -647,8 +647,13 @@ async fn command_uses_contained_cwd_literal_argv_and_isolates_parent_environment
         ] {
             let run = run_fixture_command(form, 0).await;
             assert_eq!(run.report.arguments, fixture_arguments());
-            let expected_environment =
-                ["EXPLICIT_VALUE", "PATH", FIXTURE_EXIT_CODE, FIXTURE_SOCKET];
+            let expected_environment = [
+                "EXPLICIT_VALUE",
+                "PATH",
+                "USEFUL_RUN_ACTOR",
+                FIXTURE_EXIT_CODE,
+                FIXTURE_SOCKET,
+            ];
             let observed_environment = run
                 .report
                 .environment
@@ -744,6 +749,7 @@ async fn concurrent_consumers_receive_private_inputs_and_reserved_environment() 
             let expected_environment = [
                 "EXPLICIT_VALUE",
                 "PATH",
+                "USEFUL_RUN_ACTOR",
                 "USEFUL_STEP_INPUTS",
                 FIXTURE_EXIT_CODE,
                 FIXTURE_SOCKET,

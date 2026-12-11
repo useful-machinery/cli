@@ -1455,6 +1455,7 @@ impl TreeAdmission<'_> {
             &super::super::tree_run::TreePreparation {
                 attempt_id: &offer.attempt_id,
                 assignment_id: &offer.assignment_id,
+                actor: &offer.actor,
                 execution_spec: spec,
                 tree: self.tree,
                 private: &root.private,

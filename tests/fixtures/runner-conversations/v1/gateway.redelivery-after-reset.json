@@ -14,7 +14,7 @@
         "payload": {
           "cloudWaits": 1,
           "credentialMode": 1,
-          "credentialRoutes": 8,
+          "credentialRoutes": 9,
           "heldAssignments": [],
           "holdsWaitingRuns": 1,
           "isolatesSteps": 1,
@@ -80,6 +80,11 @@
         "direction": "cloud_to_runner",
         "messageId": "cmsg_01ky7dhjg00000000000000004",
         "payload": {
+          "actor": {
+            "displayName": "Avery",
+            "kind": "member",
+            "principalId": "prn_01k0z6r1w8f4jy2m7q9v3x5abc"
+          },
           "assignmentId": "asn_01k0z6r1w8f4jy2m7q9v3x5abh",
           "attemptId": "atm_01k0z6r1w8f4jy2m7q9v3x5abc",
           "attemptNumber": 1,

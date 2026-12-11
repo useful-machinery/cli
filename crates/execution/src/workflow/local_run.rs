@@ -41,7 +41,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::admission::{
     AdmittedTree, AdmittedWorkflow, CancellationReason, ResolvedAttachment, ResolvedFile,
-    ResolvedInput, ResolvedInputs, ResolvedJsonInput, SourceRevisionProvenance,
+    ResolvedInput, ResolvedInputs, ResolvedJsonInput, RunActor, SourceRevisionProvenance,
 };
 use super::agent::AgentCompatibilityProfile;
 use super::agent_diagnostics::AgentDiagnosticSessionStore;
@@ -576,6 +576,36 @@ struct WorkflowManifestV1 {
     /// given none keeps its bytes and digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_revision: Option<ManifestSourceRevisionV1>,
+    #[serde(
+        default,
+        deserialize_with = "super::evidence::deserialize_non_null_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    run_actor: Option<ManifestRunActorV1>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum ManifestRunActorV1 {
+    App {},
+    Member {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+
+impl ManifestRunActorV1 {
+    fn recorded(actor: &RunActor) -> Option<Self> {
+        match actor {
+            RunActor::None => None,
+            RunActor::App => Some(Self::App {}),
+            RunActor::Member { id, name, .. } => Some(Self::Member {
+                id: id.to_string(),
+                name: name.as_deref().map(str::to_owned),
+            }),
+        }
+    }
 }
 
 /// The source revision a run was created with, whose variables every admission of the run
@@ -1776,6 +1806,7 @@ pub struct PendingLocalRetry {
     git_baseline: Option<LocalGitBaseline>,
     tree: Option<ManifestTreeV1>,
     source_revision: Option<SourceRevisionProvenance>,
+    run_actor: RunActor,
 }
 
 impl PendingLocalRetry {
@@ -1815,6 +1846,10 @@ impl PendingLocalRetry {
     /// sets; none for a run created without one.
     pub fn source_revision(&self) -> Option<&SourceRevisionProvenance> {
         self.source_revision.as_ref()
+    }
+
+    pub fn run_actor(&self) -> &RunActor {
+        &self.run_actor
     }
 
     pub fn git_baseline(&self) -> Option<&LocalGitBaseline> {
@@ -2012,6 +2047,7 @@ pub struct PendingLocalContinuation {
     quiescence: super::publication::ContinuationQuiescenceV1,
     tree: Option<ManifestTreeV1>,
     source_revision: Option<SourceRevisionProvenance>,
+    run_actor: RunActor,
     /// The effective workspace selection, prepared from the requested steps before admission.
     workspace_entry: WorkspaceEntry,
     supplied_workspace: bool,
@@ -2752,6 +2788,10 @@ impl PendingLocalContinuation {
     /// sets; none for a run created without one.
     pub fn source_revision(&self) -> Option<&SourceRevisionProvenance> {
         self.source_revision.as_ref()
+    }
+
+    pub fn run_actor(&self) -> &RunActor {
+        &self.run_actor
     }
 
     pub fn git_baseline(&self) -> Option<LocalGitBaseline> {
@@ -6753,6 +6793,7 @@ fn retain_execution_specification(
             .execution()
             .source_revision()
             .map(ManifestSourceRevisionV1::recorded),
+        run_actor: ManifestRunActorV1::recorded(admitted.execution().run_actor()),
     };
     validate_manifest(&manifest)?;
     Ok(manifest)
@@ -11272,7 +11313,7 @@ fn acquire_local_continuation_inner(
     let mut retained_read_budget = RetainedReadBudget::default();
     let initial_definition = attempt_definition_for_run(&run);
     let prior_definition = resolved_attempt_definition(&run, &state, prior)?;
-    let (initial_workflow, inputs, maximum_parallel_steps, tree, source_revision) =
+    let (initial_workflow, inputs, maximum_parallel_steps, tree, source_revision, run_actor) =
         load_retained_execution_with_budget(&root, &run, &mut retained_read_budget)?;
     let prior_workflow = if prior_definition == initial_definition {
         initial_workflow.clone()
@@ -11347,6 +11388,7 @@ fn acquire_local_continuation_inner(
             quiescence,
             tree,
             source_revision,
+            run_actor,
             workspace_entry: WorkspaceEntry::Retained(available),
             supplied_workspace: false,
             edge_replay_entry: None,
@@ -11477,7 +11519,7 @@ fn open_locked_retry(
         &mut retained_read_budget,
     )?;
     validate_retained_outputs_against_definition(current, &current_workflow)?;
-    let (workflow, inputs, maximum_parallel_steps, tree, source_revision) =
+    let (workflow, inputs, maximum_parallel_steps, tree, source_revision, run_actor) =
         load_retained_execution_with_budget(&root, &run, &mut retained_read_budget)?;
     verify_retained_output_evidence(&root, &state, current.attempt_number)?;
     cleanup_unreferenced_retained_values(&root, &state, current.attempt_number)?;
@@ -11501,6 +11543,7 @@ fn open_locked_retry(
         git_baseline: run.git_baseline.as_ref().and_then(local_git_baseline),
         tree,
         source_revision,
+        run_actor,
     })))
 }
 
@@ -12744,13 +12787,14 @@ fn run_root_entries() -> BTreeSet<Vec<u8>> {
 }
 
 /// A run's retained definition, inputs and parallelism, its tree record when the run was
-/// admitted from a tree and its source revision when it was created with one.
+/// admitted from a tree, its source revision and its actor.
 type RetainedExecution = (
     ResolvedWorkflow,
     ResolvedInputs,
     usize,
     Option<ManifestTreeV1>,
     Option<SourceRevisionProvenance>,
+    RunActor,
 );
 
 /// The run's `RetainedExecution`, read from its manifest.
@@ -12776,7 +12820,7 @@ pub(super) fn load_attempt_retained_execution_with_budget(
     budget: &mut RetainedReadBudget,
 ) -> Result<(ResolvedWorkflow, ResolvedInputs, usize), LocalRunDirectoryError> {
     load_attempt_retained_execution_full(root, run, state, selected, budget).map(
-        |(workflow, inputs, maximum_parallel_steps, _, _)| {
+        |(workflow, inputs, maximum_parallel_steps, _, _, _)| {
             (workflow, inputs, maximum_parallel_steps)
         },
     )
@@ -12886,7 +12930,8 @@ fn load_retained_execution_directory(
         });
     }
     let manifest: WorkflowManifestV1 = decode_schema_one(&manifest_bytes)?;
-    validate_manifest(&manifest).map_err(|_| LocalRunDirectoryError::StateInvalid)?;
+    let run_actor =
+        validate_manifest(&manifest).map_err(|_| LocalRunDirectoryError::StateInvalid)?;
     // The tree copy is an entry only when the manifest, authenticated by its digest,
     // declares it; `verify_tree_copy` judges the copy's contents.
     let mut expected_workflow_entries = BTreeSet::from([
@@ -13058,6 +13103,7 @@ fn load_retained_execution_directory(
             .source_revision
             .as_ref()
             .map(ManifestSourceRevisionV1::provenance),
+        run_actor,
     ))
 }
 
@@ -14394,7 +14440,7 @@ fn validate_run_state_pair(
     Ok(())
 }
 
-fn validate_manifest(manifest: &WorkflowManifestV1) -> Result<(), LocalRunDirectoryError> {
+fn validate_manifest(manifest: &WorkflowManifestV1) -> Result<RunActor, LocalRunDirectoryError> {
     if manifest.schema_version != 1
         || !is_canonical_relative_path(&manifest.workflow_path)
         || !is_canonical_absolute_path(&manifest.source_root)
@@ -14511,7 +14557,12 @@ fn validate_manifest(manifest: &WorkflowManifestV1) -> Result<(), LocalRunDirect
             .checked_add(1)
             .ok_or(LocalRunDirectoryError::SerializationUnavailable)?;
     }
-    Ok(())
+    match &manifest.run_actor {
+        None => Ok(RunActor::None),
+        Some(ManifestRunActorV1::App {}) => Ok(RunActor::App),
+        Some(ManifestRunActorV1::Member { id, name }) => RunActor::member(id, name.as_deref())
+            .map_err(|_| LocalRunDirectoryError::SerializationUnavailable),
+    }
 }
 
 fn validate_manifest_tree(tree: &ManifestTreeV1) -> Result<(), LocalRunDirectoryError> {

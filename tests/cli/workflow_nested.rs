@@ -11,8 +11,9 @@ use super::workflow_continue::{
 };
 use super::workflow_definition::Home;
 use super::workflow_run::{
-    INHERITED_SOURCE_COMMIT, TreeBundle, assert_run_view_accepts, given_source_revision,
-    isolated_command, progress_records, result_step, run_record, source_revision_options,
+    ACTOR_VARIABLES, INHERITED_SOURCE_COMMIT, TreeBundle, assert_run_view_accepts,
+    command_with_inherited_actor, given_actor, given_source_revision, isolated_command,
+    member_actor_options, progress_records, result_step, run_record, source_revision_options,
 };
 use super::workflow_run_control::{
     attempt_result, control_command, failed_stage_line, plain_status, step_states, summary_row,
@@ -151,7 +152,10 @@ pub(super) fn nested_tree() -> TreeBundle {
         "finish.yaml",
         &nested_tree_stage("finish", "finished, failed", false),
     );
-    bundle.write_program("bin/stage", NESTED_TREE_PROGRAM);
+    bundle.write_program(
+        "bin/stage",
+        &format!("{NESTED_TREE_PROGRAM}printf '%s\\n' {ACTOR_VARIABLES} >> \"$fixture/actor-$stage-$part\"\n"),
+    );
     bundle
 }
 
@@ -324,7 +328,23 @@ fn a_child_runs_steps_see_the_source_revision_the_root_was_created_with() {
         .unwrap();
     let terminal = completed(&output);
     assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_nested_step_observations(&bundle, "source", &given_source_revision());
+}
 
+#[test]
+fn a_child_runs_steps_see_the_actor_the_root_was_created_with() {
+    let bundle = nested_tree();
+    let options = member_actor_options();
+    let options = options.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = command_with_inherited_actor(&nested_args(&bundle, "actor", &options))
+        .candidate_output()
+        .unwrap();
+    let terminal = completed(&output);
+    assert_eq!(terminal["outcome"], "succeeded", "{terminal}");
+    assert_nested_step_observations(&bundle, "actor", &given_actor());
+}
+
+fn assert_nested_step_observations(bundle: &TreeBundle, prefix: &str, expected: &str) {
     for (stage, part, runs) in [
         ("work", "a", 2),
         ("check", "a", 2),
@@ -336,10 +356,10 @@ fn a_child_runs_steps_see_the_source_revision_the_root_was_created_with() {
             fs::read_to_string(
                 bundle
                     .execution_root()
-                    .join(format!("source-{stage}-{part}"))
+                    .join(format!("{prefix}-{stage}-{part}"))
             )
             .unwrap(),
-            given_source_revision().repeat(runs),
+            expected.repeat(runs),
             "{stage} {part}"
         );
     }
