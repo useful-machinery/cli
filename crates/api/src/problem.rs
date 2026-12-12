@@ -36,6 +36,12 @@ pub(super) const IDENTITY_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/identity-not-found";
 pub(super) const GRANT_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-not-found";
+pub(super) const CREDENTIAL_MATERIAL_INVALID: &str =
+    "https://api.usefulmachinery.com/problems/credential-material-invalid";
+pub(super) const CREDENTIAL_EXISTS: &str =
+    "https://api.usefulmachinery.com/problems/credential-exists";
+pub(super) const CLIENT_CREDENTIALS_REFUSED: &str =
+    "https://api.usefulmachinery.com/problems/client-credentials-refused";
 pub(super) const GRANT_RUNNER_NOT_FOUND: &str =
     "https://api.usefulmachinery.com/problems/credential-runner-not-found";
 pub(super) const GRANT_SESSION_NOT_FOUND: &str =

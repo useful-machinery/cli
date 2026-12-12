@@ -38,7 +38,7 @@ pub struct RunCredentialPick {
     /// The step at which a pick changed, or null for the first pick.
     #[serde(rename = "step", deserialize_with = "Option::deserialize")]
     pub step: Option<String>,
-    /// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a coding agent's stored API key, a stored secret, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
+    /// The credential came from the runner host, a member's credential, the organization's OAuth credential or GitHub App installation, a coding agent's stored API key, a stored secret, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
     #[serde(rename = "source")]
     pub source: Source,
     /// The member or organization side that answered, or null where neither answered.
@@ -47,9 +47,12 @@ pub struct RunCredentialPick {
     /// The member whose credential was picked, when recorded.
     #[serde(rename = "principalId", deserialize_with = "Option::deserialize")]
     pub principal_id: Option<String>,
-    /// The member who connected the installation, stored the issued token or secret version, or declared the host credential, when recorded.
+    /// The member who connected the organization's OAuth credential or installation, stored the issued token or secret version, or declared the host credential, when recorded.
     #[serde(rename = "connectedBy", deserialize_with = "Option::deserialize")]
     pub connected_by: Option<String>,
+    /// How the organization's OAuth credential was connected, or null for other picks and picks recorded before the method was stored.
+    #[serde(rename = "credentialMethod", deserialize_with = "Option::deserialize")]
+    pub credential_method: Option<CredentialMethod>,
     /// The newest version of the token or secret issued to the assignment when the pick was recorded.
     #[serde(rename = "tokenVersion", deserialize_with = "Option::deserialize")]
     pub token_version: Option<i64>,
@@ -77,6 +80,7 @@ impl RunCredentialPick {
         side: Option<Side>,
         principal_id: Option<String>,
         connected_by: Option<String>,
+        credential_method: Option<CredentialMethod>,
         token_version: Option<i64>,
         cloud_provider: Option<CloudProvider>,
         reason: Option<Reason>,
@@ -93,6 +97,7 @@ impl RunCredentialPick {
             side,
             principal_id,
             connected_by,
+            credential_method,
             token_version,
             cloud_provider,
             reason,
@@ -129,7 +134,7 @@ impl Default for Requirement {
         Self::RunCredentialPickRequirementMember
     }
 }
-/// The credential came from the runner host, a member's credential, the organization's GitHub App installation, a coding agent's stored API key, a stored secret, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
+/// The credential came from the runner host, a member's credential, the organization's OAuth credential or GitHub App installation, a coding agent's stored API key, a stored secret, or the organization's declared host credential. Cloud sends `none` if nothing was provided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Source {
     #[serde(rename = "host")]
@@ -165,6 +170,20 @@ pub enum Side {
 impl Default for Side {
     fn default() -> Side {
         Self::RunCredentialPickSideMember
+    }
+}
+/// How the organization's OAuth credential was connected, or null for other picks and picks recorded before the method was stored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum CredentialMethod {
+    #[serde(rename = "consent")]
+    RunCredentialPickMethodConsent,
+    #[serde(rename = "client_credentials")]
+    RunCredentialPickMethodClientCredentials,
+}
+
+impl Default for CredentialMethod {
+    fn default() -> CredentialMethod {
+        Self::RunCredentialPickMethodConsent
     }
 }
 /// The declared host credential's cloud provider, or null for other picks.

@@ -21,7 +21,7 @@ pub struct ProviderCredential {
     /// The credential's opaque, stable identifier, prefixed `pgr_`.
     #[serde(rename = "id")]
     pub id: String,
-    /// `oauth` for a consent at a provider of the deployment's provider table, from which Cloud issues tokens.
+    /// `oauth` for a credential from which Cloud issues OAuth access tokens.
     #[serde(rename = "kind")]
     pub kind: Kind,
     /// The provider the credential authorizes.
@@ -47,6 +47,9 @@ pub struct ProviderCredential {
     /// For a member's OAuth credential, the linked identity the credential is bound to.
     #[serde(rename = "identityId", skip_serializing_if = "Option::is_none")]
     pub identity_id: Option<String>,
+    /// The connection method, present exactly for an organization-owned OAuth credential.
+    #[serde(rename = "method", skip_serializing_if = "Option::is_none")]
+    pub method: Option<Method>,
     /// The member who connected this generation, present exactly for an organization-owned OAuth credential.
     #[serde(rename = "connectedBy", skip_serializing_if = "Option::is_none")]
     pub connected_by: Option<String>,
@@ -98,6 +101,7 @@ impl ProviderCredential {
             generation,
             created_at,
             identity_id: None,
+            method: None,
             connected_by: None,
             connected_at: None,
             subject: None,
@@ -109,7 +113,7 @@ impl ProviderCredential {
         }
     }
 }
-/// `oauth` for a consent at a provider of the deployment's provider table, from which Cloud issues tokens.
+/// `oauth` for a credential from which Cloud issues OAuth access tokens.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum Kind {
     #[serde(rename = "oauth")]
@@ -119,5 +123,19 @@ pub enum Kind {
 impl Default for Kind {
     fn default() -> Kind {
         Self::ProviderCredentialKindOAuth
+    }
+}
+/// The connection method, present exactly for an organization-owned OAuth credential.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Method {
+    #[serde(rename = "consent")]
+    ProviderCredentialMethodConsent,
+    #[serde(rename = "client_credentials")]
+    ProviderCredentialMethodClientCredentials,
+}
+
+impl Default for Method {
+    fn default() -> Method {
+        Self::ProviderCredentialMethodConsent
     }
 }

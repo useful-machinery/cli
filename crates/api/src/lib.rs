@@ -107,7 +107,9 @@ pub use generated::models::{
     linear_authorization_session, linear_integration as linear_connection,
 };
 pub use generated::models::{slack_authorization_session, slack_integration as slack_connection};
-pub use organization_provider_credentials::OrganizationProviderCredentialAudience;
+pub use organization_provider_credentials::{
+    OrganizationProviderCredentialAudience, ProviderCredentialMethod,
+};
 pub use organization_provider_rows::{
     OrganizationProviderDiscovery, OrganizationProviderRow, OrganizationProviderRowClientInput,
     OrganizationProviderRowCreateRequest, OrganizationProviderRowLastTest,

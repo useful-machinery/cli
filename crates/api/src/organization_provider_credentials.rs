@@ -1,6 +1,7 @@
 //! The organization's OAuth credentials, read and managed under a human session.
 
 use reqwest::StatusCode;
+use zeroize::Zeroize as _;
 
 use super::generated::{apis, models};
 use super::grants::valid_organization_owner;
@@ -9,9 +10,20 @@ use super::member_grants::{
     SHARED_PROBLEMS, invalid, oauth_provider,
 };
 use super::problem;
-use super::resource::{ProblemRow, classify_problem_error};
+use super::resource::{ProblemRow, classify_problem_error, serialize_body};
 
 pub type OrganizationProviderCredentialAudience = models::OrganizationProviderCredentialAudience;
+pub type ProviderCredentialMethod = models::provider_credential::Method;
+
+impl ProviderCredentialMethod {
+    /// The connection method's wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderCredentialMethodConsent => "consent",
+            Self::ProviderCredentialMethodClientCredentials => "client_credentials",
+        }
+    }
+}
 
 impl From<OrganizationProviderCredentialAudience> for models::CredentialAudience {
     fn from(audience: OrganizationProviderCredentialAudience) -> Self {
@@ -33,6 +45,24 @@ static CREDENTIAL_PROBLEMS: [ProblemRow<MemberGrantFailure>; 1] = [(
     MemberGrantFailure::GrantNotFound,
 )];
 
+static STORE_PROBLEMS: [ProblemRow<MemberGrantFailure>; 3] = [
+    (
+        StatusCode::BAD_REQUEST,
+        problem::CREDENTIAL_MATERIAL_INVALID,
+        MemberGrantFailure::OrganizationProviderCredentialMaterialInvalid,
+    ),
+    (
+        StatusCode::CONFLICT,
+        problem::CREDENTIAL_EXISTS,
+        MemberGrantFailure::OrganizationProviderCredentialExists,
+    ),
+    (
+        StatusCode::CONFLICT,
+        problem::CLIENT_CREDENTIALS_REFUSED,
+        MemberGrantFailure::OrganizationProviderClientCredentialsRefused,
+    ),
+];
+
 fn classify_error<E>(error: apis::Error<E>) -> MemberGrantFailure {
     classify_problem_error(
         error,
@@ -51,6 +81,7 @@ fn names_organization(reference: &str, id: &str) -> bool {
 fn valid_credential(value: &MemberGrant, organization: &str) -> bool {
     useful_support::valid_typed_id(&value.id, "pgr_")
         && oauth_provider(&value.provider)
+        && value.method.is_some()
         && value
             .organization_id
             .as_deref()
@@ -75,6 +106,44 @@ fn valid_credential(value: &MemberGrant, organization: &str) -> bool {
 }
 
 impl MemberGrantApi {
+    /// Stores an organization's OAuth client credentials, replacing the current credential
+    /// for the provider when requested. The secret is read from the caller's zeroizing storage.
+    pub fn store_organization_provider_client_credentials(
+        &self,
+        organization: &str,
+        provider: &str,
+        audience: OrganizationProviderCredentialAudience,
+        (client_id, client_secret): (&str, &[u8]),
+        replace: bool,
+        key: &str,
+    ) -> Result<MemberGrant, MemberGrantFailure> {
+        let client_secret =
+            std::str::from_utf8(client_secret).map_err(|_| MemberGrantFailure::InvalidInput)?;
+        let mut request = models::StoreOrganizationProviderClientCredentialsRequest::new(
+            provider.to_owned(),
+            audience,
+            client_id.to_owned(),
+            client_secret.to_owned(),
+        );
+        request.replace = replace.then_some(true);
+        let body = serialize_body(&request);
+        request.client_secret.zeroize();
+        let credential: MemberGrant = self.post(
+            &self.route(["organizations", organization, "provider-client-credentials"]),
+            key,
+            &body?,
+            &[StatusCode::CREATED, StatusCode::OK],
+            SHARED_PROBLEMS
+                .iter()
+                .chain(&ORGANIZATION_PROBLEMS)
+                .chain(&STORE_PROBLEMS),
+        )?;
+        if credential.provider != provider || !valid_credential(&credential, organization) {
+            return Err(invalid());
+        }
+        Ok(credential)
+    }
+
     pub fn list_organization_provider_credentials(
         &self,
         organization: &str,
@@ -158,6 +227,9 @@ mod tests {
         credential.connected_at = Some("2026-11-13T08:00:00Z".to_owned());
         credential.subject = Some("jira-account".to_owned());
         credential.organization_id = Some(organization.to_owned());
+        assert!(!valid_credential(&credential, organization));
+
+        credential.method = Some(ProviderCredentialMethod::ProviderCredentialMethodConsent);
         assert!(valid_credential(&credential, organization));
 
         credential.organization_id = Some("org_01k0z6r1w8f4jy2m7q9v3x5abd".to_owned());

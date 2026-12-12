@@ -15,6 +15,7 @@ use super::member_grants::{
     SHARED_PROBLEMS, ServedEntries, ServedGrantProvider, display_name, invalid, served,
     valid_provider_id,
 };
+use super::problem;
 use super::resource::{ProblemRow, classify_problem_error, confirmed_delete, serialize_body};
 
 /// Which stored credential a record is: a token service's token or a secret. Each has its own
@@ -140,19 +141,17 @@ pub enum IntegrationTokenOwner<'a> {
     Organization(&'a str),
 }
 
-const TOKEN_INVALID: &str = "https://api.usefulmachinery.com/problems/credential-material-invalid";
-const TOKEN_EXISTS: &str = "https://api.usefulmachinery.com/problems/credential-exists";
 const TOKEN_NOT_FOUND: &str = "https://api.usefulmachinery.com/problems/credential-not-found";
 /// The problems only the integration-token routes answer.
 static TOKEN_PROBLEMS: [ProblemRow<MemberGrantFailure>; 3] = [
     (
         StatusCode::BAD_REQUEST,
-        TOKEN_INVALID,
+        problem::CREDENTIAL_MATERIAL_INVALID,
         MemberGrantFailure::IntegrationTokenInvalid,
     ),
     (
         StatusCode::CONFLICT,
-        TOKEN_EXISTS,
+        problem::CREDENTIAL_EXISTS,
         MemberGrantFailure::IntegrationTokenExists,
     ),
     (
@@ -649,6 +648,7 @@ mod tests {
             name: "github".to_owned(),
             kind: MemberGrantKind::ProviderCredentialKindOAuth,
             organization_id: None,
+            client_credentials: false,
             display_name: Some("GitHub".to_owned()),
         }];
         let token_services = vec![

@@ -15,6 +15,10 @@ pub(in crate::cli) const OAUTH_REVOKE: &[&str] = &[
     "Revoking this credential in Cloud also revokes it at the provider only where the provider supports revocation.",
 ];
 
+/// What revoking an organization's OAuth client credentials does.
+pub(in crate::cli) const CLIENT_CREDENTIALS_REVOKE: &[&str] =
+    &["Cloud revokes this credential without contacting the provider."];
+
 /// What revoking a token does, whoever's it is.
 pub(in crate::cli) const TOKEN_REVOKE: &[&str] = &[
     "the token credential is erased from Cloud; it stays valid at the service until it is ended there",

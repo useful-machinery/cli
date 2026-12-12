@@ -2053,65 +2053,77 @@ fn run_show_reports_credential_picks_in_answer_order() {
         {
             "workflowPath": null, "kind": "integration", "integration": "linear", "replacedIntegration": null, "requirement": null, "step": null,
             "source": "host", "side": null, "principalId": null, "connectedBy": null,
-            "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
+            "credentialMethod": null, "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "build.yaml", "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
             "step": null, "source": "org_integration", "side": "org", "principalId": null,
-            "connectedBy": principal, "tokenVersion": null, "cloudProvider": null,
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": null, "cloudProvider": null,
             "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "build.yaml", "kind": "integration", "integration": "github", "replacedIntegration": null, "requirement": "any",
             "step": "write", "source": "credential", "side": "member", "principalId": principal,
-            "connectedBy": null, "tokenVersion": null, "cloudProvider": null,
+            "connectedBy": null, "credentialMethod": null, "tokenVersion": null, "cloudProvider": null,
             "reason": "preferred_credential_available",
             "recordedAt": "2026-11-17T11:01:00Z"
         },
         {
             "workflowPath": "build.yaml", "kind": "integration", "integration": "jira", "replacedIntegration": null, "requirement": "org",
             "step": null, "source": "credential", "side": "org", "principalId": null,
-            "connectedBy": principal, "tokenVersion": null, "cloudProvider": null,
+            "connectedBy": principal, "credentialMethod": "client_credentials", "tokenVersion": null, "cloudProvider": null,
+            "reason": null, "recordedAt": recorded_at
+        },
+        {
+            "workflowPath": "build.yaml", "kind": "integration", "integration": "jira", "replacedIntegration": null, "requirement": "org",
+            "step": "publish", "source": "credential", "side": "org", "principalId": null,
+            "connectedBy": principal, "credentialMethod": "consent", "tokenVersion": null, "cloudProvider": null,
+            "reason": null, "recordedAt": "2026-11-17T11:02:00Z"
+        },
+        {
+            "workflowPath": "build.yaml", "kind": "integration", "integration": "slack", "replacedIntegration": null, "requirement": "org",
+            "step": null, "source": "credential", "side": "org", "principalId": null,
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": null, "cloudProvider": null,
             "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "build.yaml", "kind": "secret", "integration": "GH_TOKEN", "requirement": "any",
             "step": null, "source": "secret", "side": "member", "principalId": null,
-            "connectedBy": principal, "tokenVersion": 3, "cloudProvider": null, "reason": null,
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": 3, "cloudProvider": null, "reason": null,
             "replacedIntegration": "github", "recordedAt": recorded_at
         },
         {
             "workflowPath": "release.yaml", "kind": "secret", "integration": "MERGIFY_TOKEN", "replacedIntegration": null, "requirement": "any",
             "step": null, "source": "secret", "side": "member", "principalId": null,
-            "connectedBy": principal, "tokenVersion": 1, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": 1, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "release.yaml", "kind": "secret", "integration": "MERGIFY_TOKEN", "replacedIntegration": null, "requirement": "any",
             "step": "publish", "source": "secret", "side": "org", "principalId": null,
-            "connectedBy": principal, "tokenVersion": 2, "cloudProvider": null, "reason": "revoked",
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": 2, "cloudProvider": null, "reason": "revoked",
             "recordedAt": "2026-11-17T11:02:00Z"
         },
         {
             "workflowPath": "release.yaml", "kind": "integration", "integration": "claude_code", "replacedIntegration": null, "requirement": "any",
             "step": null, "source": "token", "side": "member", "principalId": null,
-            "connectedBy": principal, "tokenVersion": 1, "cloudProvider": null,
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": 1, "cloudProvider": null,
             "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "release.yaml", "kind": "integration", "integration": "claude_code", "replacedIntegration": null, "requirement": "any",
             "step": "publish", "source": "token", "side": "org", "principalId": null,
-            "connectedBy": principal, "tokenVersion": 2, "cloudProvider": null, "reason": "revoked",
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": 2, "cloudProvider": null, "reason": "revoked",
             "recordedAt": "2026-11-17T11:02:00Z"
         },
         {
             "workflowPath": "release.yaml", "kind": "integration", "integration": "slack", "replacedIntegration": null, "requirement": "any",
             "step": null, "source": "none", "side": null, "principalId": null, "connectedBy": null,
-            "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
+            "credentialMethod": null, "tokenVersion": null, "cloudProvider": null, "reason": null, "recordedAt": recorded_at
         },
         {
             "workflowPath": "deploy.yaml", "kind": "integration", "integration": "claude_code", "replacedIntegration": null, "requirement": "org",
             "step": null, "source": "declared_host", "side": "org", "principalId": null,
-            "connectedBy": principal, "tokenVersion": null, "cloudProvider": "bedrock",
+            "connectedBy": principal, "credentialMethod": null, "tokenVersion": null, "cloudProvider": "bedrock",
             "reason": null, "recordedAt": recorded_at
         },
     ]);
@@ -2127,7 +2139,13 @@ fn run_show_reports_credential_picks_in_answer_order() {
                     "credential build.yaml github any: at step write, member credential of {principal} (preferred_credential_available)"
                 ),
                 format!(
-                    "credential build.yaml jira org: the organization's credential, connected by {principal}"
+                    "credential build.yaml jira org: the organization's client credentials, connected by {principal}"
+                ),
+                format!(
+                    "credential build.yaml jira org: at step publish, the organization's credential, connected by {principal}"
+                ),
+                format!(
+                    "credential build.yaml slack org: the organization's credential, connected by {principal}"
                 ),
                 format!(
                     "credential build.yaml secret GH_TOKEN any: member secret, version 3, stored by {principal} in place of github"

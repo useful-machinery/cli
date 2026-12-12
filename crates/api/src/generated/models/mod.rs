@@ -810,6 +810,8 @@ pub mod source_display_repository;
 pub use self::source_display_repository::SourceDisplayRepository;
 pub mod source_display_snapshot;
 pub use self::source_display_snapshot::SourceDisplaySnapshot;
+pub mod store_organization_provider_client_credentials_request;
+pub use self::store_organization_provider_client_credentials_request::StoreOrganizationProviderClientCredentialsRequest;
 pub mod store_secret_request;
 pub use self::store_secret_request::StoreSecretRequest;
 pub mod store_token_credential_request;

@@ -30,6 +30,9 @@ pub struct ServedCredentialProvider {
     /// The provider's name for people, at most 64 bytes, such as `GitHub` or `OpenAI API key`.
     #[serde(rename = "displayName")]
     pub display_name: String,
+    /// True for an OAuth provider that accepts an organization's client credentials, otherwise omitted.
+    #[serde(rename = "clientCredentials", skip_serializing_if = "Option::is_none")]
+    pub client_credentials: Option<bool>,
 }
 
 impl ServedCredentialProvider {
@@ -40,6 +43,7 @@ impl ServedCredentialProvider {
             organization_id: None,
             kind,
             display_name,
+            client_credentials: None,
         }
     }
 }

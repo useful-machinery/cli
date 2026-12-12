@@ -103,6 +103,9 @@ pub enum MemberGrantFailure {
     IntegrationTokenExists,
     IntegrationTokenNotFound,
     IntegrationTokenRunnerNotFound,
+    OrganizationProviderCredentialMaterialInvalid,
+    OrganizationProviderCredentialExists,
+    OrganizationProviderClientCredentialsRefused,
     ProviderRowRefused(ProviderRowRefusal),
     RunnerSignInRefused(RunnerSignInRefusal),
     RateLimited { retry_after: Option<u64> },
@@ -491,6 +494,8 @@ pub struct ServedGrantProvider {
     pub kind: MemberGrantKind,
     /// The organization that owns this OAuth provider, when it is organization-managed.
     pub organization_id: Option<String>,
+    /// Whether this OAuth provider accepts an organization's OAuth client credentials.
+    pub client_credentials: bool,
     /// The deployment's name for the provider, kept only when it meets the rule the
     /// deployment's table holds it to.
     pub display_name: Option<String>,
@@ -504,6 +509,8 @@ pub(crate) struct ServedEntry {
     pub(crate) provider: String,
     pub(crate) kind: String,
     pub(crate) organization_id: Option<String>,
+    #[serde(default)]
+    pub(crate) client_credentials: Option<bool>,
     #[serde(default)]
     pub(crate) display_name: serde_json::Value,
 }
@@ -560,6 +567,7 @@ pub(crate) fn served(body: &[u8]) -> Result<Vec<ServedGrantProvider>, MemberGran
             name: item.provider,
             kind: MemberGrantKind::ProviderCredentialKindOAuth,
             organization_id: item.organization_id,
+            client_credentials: item.client_credentials == Some(true),
             display_name: display_name(item.display_name),
         });
     }
@@ -769,6 +777,7 @@ mod tests {
             name: name.to_owned(),
             kind: MemberGrantKind::ProviderCredentialKindOAuth,
             organization_id: None,
+            client_credentials: false,
             display_name: display_name.map(str::to_owned),
         }
     }

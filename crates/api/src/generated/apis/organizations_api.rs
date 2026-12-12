@@ -404,6 +404,22 @@ pub enum RevokeOrganizationTokenCredentialError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`store_organization_provider_client_credentials`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoreOrganizationProviderClientCredentialsError {
+    Status400(models::Problem),
+    Status401(models::Problem),
+    Status403(models::Problem),
+    Status404(models::Problem),
+    Status409(models::Problem),
+    Status413(models::Problem),
+    Status415(models::Problem),
+    Status500(models::Problem),
+    Status503(models::Problem),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`store_organization_secret`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -2225,6 +2241,75 @@ pub fn revoke_organization_token_credential(
     } else {
         let content = resp.text()?;
         let entity: Option<RevokeOrganizationTokenCredentialError> =
+            serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent {
+            status,
+            content,
+            entity,
+        }))
+    }
+}
+
+/// An active owner supplies the OAuth provider, audience, client ID and client secret. Cloud verifies the credentials with the provider before sealing them in its custody. A successful first connection answers 201 with the credential's record, including the client ID as its subject and `client_credentials` as its method. No response carries the secret. An active member who is not an owner is refused 403, and a caller who is not an active member is answered 404.  Where the organization already has an unrevoked credential for the provider, a request without `replace` true is refused `credential-exists`. With `replace` true the request keeps the credential's ID, replaces its material and answers 200 with the next generation. Where no credential exists, `replace` true creates one.  A client ID must be 1 to 255 bytes and a client secret 1 to 4096 bytes, both printable ASCII without spaces. Cloud refuses invalid material as `credential-material-invalid`. A provider that rejects the client credentials is answered as `client-credentials-refused`. An unserved provider, one that does not accept client credentials, or a provider that fails to return a usable response is answered as `provider-unavailable`. No refusal installs the credentials.  Idempotency-Key is scoped to the acting principal and authenticator. The semantic fingerprint holds the organization ID, provider, audience, replace, client ID and a SHA-256 digest of the secret. An exact replay of an accepted request returns the original status and credential record after verifying the submitted credentials again. Reusing the key for a different request conflicts.  Problem types: 400 `credential-material-invalid`; 409 `credential-exists`, `client-credentials-refused`; 503 `provider-unavailable`.
+pub fn store_organization_provider_client_credentials(
+    configuration: &configuration::Configuration,
+    organization_ref: &str,
+    idempotency_key: &str,
+    store_organization_provider_client_credentials_request: models::StoreOrganizationProviderClientCredentialsRequest,
+) -> Result<models::ProviderCredential, Error<StoreOrganizationProviderClientCredentialsError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_path_organization_ref = organization_ref;
+    let p_header_idempotency_key = idempotency_key;
+    let p_body_store_organization_provider_client_credentials_request =
+        store_organization_provider_client_credentials_request;
+
+    let uri_str = format!(
+        "{}/v1/organizations/{organizationRef}/provider-client-credentials",
+        configuration.base_path,
+        organizationRef = crate::generated::apis::urlencode(p_path_organization_ref)
+    );
+    let mut req_builder = configuration
+        .client
+        .request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    req_builder = req_builder.header("Idempotency-Key", p_header_idempotency_key.to_string());
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_store_organization_provider_client_credentials_request);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req)?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text()?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => {
+                return Err(Error::from(serde_json::Error::custom(
+                    "Received `text/plain` content type response that cannot be converted to `models::ProviderCredential`",
+                )));
+            }
+            ContentType::Unsupported(unknown_type) => {
+                return Err(Error::from(serde_json::Error::custom(format!(
+                    "Received `{unknown_type}` content type response that cannot be converted to `models::ProviderCredential`"
+                ))));
+            }
+        }
+    } else {
+        let content = resp.text()?;
+        let entity: Option<StoreOrganizationProviderClientCredentialsError> =
             serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent {
             status,

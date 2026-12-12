@@ -18,7 +18,7 @@ use crate::cli::{CommandFailure, CommandResult, WaitTimeoutArgs};
 use crate::exit_code::ExitCode;
 
 pub(super) const ABOUT: &str = "Renew an integration, or replace the organization's OAuth credential, token credential or secret";
-const AFTER_HELP: &str = "Providers:\n  A GitHub binding is renewed for its own installation once you prove at GitHub that you\n  administer it: the command prints the URL to open, opens it where this machine has a\n  browser and waits for the proof unless --no-wait is given. A disconnected binding becomes\n  active again and an active one has its repositories refreshed. When setup completes,\n  --runs sets the installation's audience. A binding GitHub revoked cannot be reconnected;\n  make a new integration instead:\n    useful org credential connect github\n  A GitLab integration is given the token --token-file names: the command stages it, waits\n  for GitLab to verify it, asks for the verified identity to be confirmed and activates it.\n  Without a terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  A Linear or Slack integration is reauthorized: the command prints the URL to open and waits for the\n  approval unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n  For a disconnected Slack workspace, run useful org credential connect slack.\n  Reconnecting an OAuth credential starts another consent and keeps its audience unless\n  --runs is given.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+const AFTER_HELP: &str = "Providers:\n  A GitHub binding is renewed for its own installation once you prove at GitHub that you\n  administer it: the command prints the URL to open, opens it where this machine has a\n  browser and waits for the proof unless --no-wait is given. A disconnected binding becomes\n  active again and an active one has its repositories refreshed. When setup completes,\n  --runs sets the installation's audience. A binding GitHub revoked cannot be reconnected;\n  make a new integration instead:\n    useful org credential connect github\n  A GitLab integration is given the token --token-file names: the command stages it, waits\n  for GitLab to verify it, asks for the verified identity to be confirmed and activates it.\n  Without a terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  A Linear or Slack integration is reauthorized: the command prints the URL to open and waits for the\n  approval unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n  For a disconnected Slack workspace, run useful org credential connect slack.\n  Reconnecting an OAuth credential starts another consent. At a provider that accepts OAuth\n  client credentials, --client-id ID replaces the credential without consent. Supply the\n  secret with --from-file, standard input or a prompt with echo disabled. Either method\n  keeps the existing audience unless --runs is given.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
@@ -34,6 +34,15 @@ pub(super) struct Command {
 
     #[arg(long, value_name = "PATH", help = FROM_FILE_HELP)]
     from_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = oauth::parse_client_id,
+        conflicts_with_all = ["secret", "no_wait", "timeout"],
+        help = oauth::CLIENT_ID_HELP
+    )]
+    client_id: Option<String>,
 
     #[arg(long, value_enum, value_name = "RUNS", help = oauth::RECONNECT_RUNS_HELP)]
     runs: Option<Runs>,
@@ -63,6 +72,7 @@ impl Command {
             connection,
             secret,
             from_file,
+            client_id,
             runs,
             expires_at,
             version,
@@ -121,6 +131,9 @@ impl Command {
                 });
             }
             Integration::HostCredential(provider) => {
+                if client_id.is_some() {
+                    return Err(oauth::refuse_option("--client-id", &provider.to_string()));
+                }
                 if runs.is_some() {
                     return Err(oauth::refuse_option("--runs", &provider.to_string()));
                 }
@@ -155,6 +168,9 @@ impl Command {
                         organization,
                     };
                     match tokens.lookup(&service)? {
+                        Ok(TokenLookup::Held(_) | TokenLookup::Missing) if client_id.is_some() => {
+                            Err(oauth::refuse_option("--client-id", &service))
+                        }
                         Ok(TokenLookup::Held(_)) => {
                             if let Some(option) = runs
                                 .is_some()
@@ -171,7 +187,8 @@ impl Command {
                             organization,
                             &service,
                             runs,
-                            from_file.is_some(),
+                            from_file.as_deref(),
+                            client_id.as_deref(),
                             options,
                         ),
                         Err(failure) => Ok(crate::cli::integration_token::write_refusal(
@@ -184,6 +201,9 @@ impl Command {
             }
         };
         let given = connection.provider();
+        if client_id.is_some() {
+            return Err(oauth::refuse_option("--client-id", given.as_str()));
+        }
         if runs.is_some() && given != Provider::Github {
             return Err(oauth::refuse_option("--runs", given.as_str()));
         }

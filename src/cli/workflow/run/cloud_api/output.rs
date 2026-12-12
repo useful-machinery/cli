@@ -546,7 +546,15 @@ pub(super) fn write_credential_picks(out: &mut impl Write, run: &Run) -> anyhow:
             ("host", _, _) => "host".to_owned(),
             ("none", _, _) => "not provided".to_owned(),
             ("credential", _, connected_by) if side.as_deref() == Some("org") => {
-                let label = "the organization's credential";
+                let method = pick
+                    .credential_method
+                    .as_ref()
+                    .map(super::enum_text)
+                    .transpose()?;
+                let label = match method.as_deref() {
+                    Some("client_credentials") => "the organization's client credentials",
+                    _ => "the organization's credential",
+                };
                 match connected_by {
                     Some(principal) => format!("{label}, connected by {}", visible_text(principal)),
                     None => label.to_owned(),

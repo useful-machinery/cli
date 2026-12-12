@@ -2882,14 +2882,14 @@ mod run_client_tests {
                 "workflowPath": null, "kind": "integration", "integration": "new-provider",
                 "replacedIntegration": null, "requirement": null, "step": null,
                 "source": "host", "side": null, "principalId": null, "connectedBy": null,
-                "tokenVersion": null, "cloudProvider": null, "reason": null,
+                "credentialMethod": null, "tokenVersion": null, "cloudProvider": null, "reason": null,
                 "recordedAt": "2026-11-17T11:00:00Z"
             },
             {
                 "workflowPath": "build.yaml", "kind": "secret", "integration": "GH_TOKEN",
                 "replacedIntegration": "github", "requirement": "any", "step": "write",
                 "source": "secret", "side": "org", "principalId": null,
-                "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "tokenVersion": 2, "cloudProvider": null,
+                "connectedBy": "prn_01k0z6r1w8f4jy2m7q9v3x5abd", "credentialMethod": null, "tokenVersion": 2, "cloudProvider": null,
                 "reason": "preferred_credential_available", "recordedAt": "2026-11-17T11:01:00Z"
             },
         ]);

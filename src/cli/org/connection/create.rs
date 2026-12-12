@@ -18,8 +18,8 @@ use crate::exit_code::ExitCode;
 pub(super) const ABOUT: &str =
     "Connect an integration or OAuth provider, or store a token credential for the organization";
 /// The help of `--from-file`, which `connect` and `reconnect` share.
-pub(super) const FROM_FILE_HELP: &str = "Read the organization's token of a token service or a secret value from an owned mode-0600 file, or - for standard input";
-const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. When setup completes, --runs sets the installation's audience.\n  Show the session:\n    useful org credential show SESSION\n  gitlab creates an integration, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n\nAn OAuth provider opens its consent where this machine has a browser and waits unless\n  --no-wait is given. Use --runs to choose its audience.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
+pub(super) const FROM_FILE_HELP: &str = "Read the organization's token, secret value or OAuth client secret from an owned mode-0600 file, or - for standard input";
+const AFTER_HELP: &str = "Providers:\n  github lists the organization's installations, begins a setup session and prints the URL\n  to open to install the GitHub App and the URL to open to prove at GitHub which account you\n  are, opening the latter where this machine has a browser. It then waits for the proof and\n  completes the installation it can, or the one --installation names, unless --no-wait is\n  given. When setup completes, --runs sets the installation's audience.\n  Show the session:\n    useful org credential show SESSION\n  gitlab creates an integration, stages the token --token-file names, waits for GitLab to\n  verify it, asks for the verified identity to be confirmed and activates it. Without a\n  terminal, confirm it with --expected-provider-user-id and --dedicated-automation.\n  linear and slack print the URL to open to approve a workspace and wait for the approval\n  unless --no-wait is given. Show a session it stopped observing:\n    useful org credential show SESSION\n\nAn OAuth provider opens its consent where this machine has a browser and waits unless\n  --no-wait is given. At a provider that accepts OAuth client credentials, --client-id ID\n  stores them without consent. Supply the secret with --from-file, standard input or a\n  prompt with echo disabled. Use --runs to choose the audience for either method.\n\nGitLab setup guide: https://docs.usefulmachinery.com/agent/gitlab-setup.md";
 
 #[derive(Debug, Args)]
 #[command(after_help = AFTER_HELP)]
@@ -49,6 +49,15 @@ pub(super) struct Command {
 
     #[arg(long, value_name = "PATH", help = FROM_FILE_HELP)]
     from_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = oauth::parse_client_id,
+        conflicts_with_all = ["secret", "no_wait", "timeout"],
+        help = oauth::CLIENT_ID_HELP
+    )]
+    client_id: Option<String>,
 
     #[arg(long, value_enum, value_name = "RUNS", help = oauth::CONNECT_RUNS_HELP)]
     runs: Option<Runs>,
@@ -126,6 +135,9 @@ impl Command {
                 return self.connect_named(deployment, &service);
             }
         };
+        if self.client_id.is_some() {
+            return Err(oauth::refuse_option("--client-id", provider.as_str()));
+        }
         if self.from_file.is_some() {
             return Err(from_file_refused(provider));
         }
@@ -259,6 +271,7 @@ impl Command {
                     .find(|token| token.name == service)
                 {
                     if let Some(option) = [
+                        self.client_id.is_some().then_some("--client-id"),
                         self.runs.is_some().then_some("--runs"),
                         self.linear.given(),
                         self.wait.timeout.is_some().then_some("--timeout"),
@@ -284,7 +297,14 @@ impl Command {
                 else {
                     return Err(served.refuse(service));
                 };
-                if self.from_file.is_some() {
+                let client = self
+                    .client_id
+                    .as_deref()
+                    .map(|id| oauth::ClientCredentials {
+                        id,
+                        from_file: self.from_file.as_deref(),
+                    });
+                if client.is_none() && self.from_file.is_some() {
                     return Err(oauth::refuse_option("--from-file", service));
                 }
                 oauth::connect(
@@ -292,6 +312,7 @@ impl Command {
                     organization,
                     provider,
                     self.runs.unwrap_or(Runs::App),
+                    client,
                     oauth::ConsentOptions::new(options, self.linear.no_wait(), self.wait.timeout),
                 )
             },

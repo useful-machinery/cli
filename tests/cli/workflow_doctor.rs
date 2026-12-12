@@ -1093,14 +1093,18 @@ fn workflow_doctor_judges_a_declared_oauth_provider() {
         grant["organizationId"] = ORGANIZATION_ID.into();
         grant
     };
-    let mut organization = member("active");
-    organization.as_object_mut().unwrap().remove("identityId");
-    organization["owner"] = "organization".into();
-    organization["custody"] = "stored".into();
-    organization["audience"] = "app_runs".into();
-    organization["connectedBy"] = "prn_01k0z6r1w8f4jy2m7q9v3x5abc".into();
-    organization["connectedAt"] = "2026-11-01T08:00:00Z".into();
-    organization["subject"] = "jira-user".into();
+    let organization = |state, method: &str| {
+        let mut grant = member(state);
+        grant.as_object_mut().unwrap().remove("identityId");
+        grant["owner"] = "organization".into();
+        grant["method"] = method.into();
+        grant["custody"] = "stored".into();
+        grant["audience"] = "app_runs".into();
+        grant["connectedBy"] = "prn_01k0z6r1w8f4jy2m7q9v3x5abc".into();
+        grant["connectedAt"] = "2026-11-01T08:00:00Z".into();
+        grant["subject"] = "jira-user".into();
+        grant
+    };
 
     for (output, exit, state, code, met_by, action) in [
         (
@@ -1128,12 +1132,44 @@ fn workflow_doctor_judges_a_declared_oauth_provider() {
             None,
         ),
         (
-            check(served(), &[], &[organization]),
+            check(served(), &[], &[organization("active", "consent")]),
             0,
             "met",
             "organization_credential_usable",
             Some("organization"),
             None,
+        ),
+        (
+            check(
+                served(),
+                &[],
+                &[organization("active", "client_credentials")],
+            ),
+            0,
+            "met",
+            "organization_credential_usable",
+            Some("organization"),
+            None,
+        ),
+        (
+            check(served(), &[], &[organization("needs_attention", "consent")]),
+            1,
+            "needs_attention",
+            "credential_needs_attention",
+            None,
+            Some("useful org credential reconnect jira --org acme"),
+        ),
+        (
+            check(
+                served(),
+                &[],
+                &[organization("needs_attention", "client_credentials")],
+            ),
+            1,
+            "needs_attention",
+            "credential_needs_attention",
+            None,
+            Some("useful org credential reconnect jira --client-id CLIENT_ID --org acme"),
         ),
         (
             check(served(), &[member("needs_attention")], &[]),
@@ -1157,7 +1193,11 @@ fn workflow_doctor_judges_a_declared_oauth_provider() {
         assert_judged(&report, "jira", state, code, met_by);
         if let Some(action) = action {
             let requirement = requirement(&report, "jira");
-            assert!(next_action(requirement).contains(action), "{requirement}");
+            let next_action = next_action(requirement);
+            assert!(next_action.contains(action), "{requirement}");
+            if action.starts_with("useful org credential reconnect") {
+                assert!(!next_action.contains("pgr_"), "{requirement}");
+            }
         }
     }
 }

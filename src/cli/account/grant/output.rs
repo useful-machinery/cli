@@ -11,8 +11,8 @@ use super::runner_choice::Runner;
 use crate::exit_code::{ExitCode, OutcomeClass};
 use useful_api::{
     CredentialAudience, CredentialCustody, CredentialOwner, CredentialReason, CredentialState,
-    GrantUse, MemberGrant, MemberGrantFailure, RunnerFailure, RunnerSignIn, RunnerSignInProvider,
-    RunnerSignInRefusal,
+    GrantUse, MemberGrant, MemberGrantFailure, ProviderCredentialMethod, RunnerFailure,
+    RunnerSignIn, RunnerSignInProvider, RunnerSignInRefusal,
 };
 
 /// The names the member's other reads give a grant's account: each linked identity's, and
@@ -72,6 +72,8 @@ pub(in crate::cli) struct GrantView<'a> {
     connected_by_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     connected_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<ProviderCredentialMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<&'a str>,
     state: CredentialState,
@@ -148,8 +150,18 @@ impl<'a> DetailView<'a> {
         }
     }
 
-    fn write_human(&self, output: &mut impl Write) -> io::Result<()> {
-        if self.stored_oauth {
+    fn write_human(
+        &self,
+        method: Option<ProviderCredentialMethod>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        if method == Some(ProviderCredentialMethod::ProviderCredentialMethodClientCredentials) {
+            writeln!(
+                output,
+                "{}",
+                super::confirmation::CLIENT_CREDENTIALS_REVOKE[0]
+            )?;
+        } else if self.stored_oauth {
             writeln!(
                 output,
                 "A runner receives a durable token. {}",
@@ -225,6 +237,7 @@ impl<'a> GrantView<'a> {
             connected_by: grant.connected_by.as_deref(),
             connected_by_name,
             connected_at: grant.connected_at.as_deref(),
+            method: grant.method,
             subject: grant.subject.as_deref(),
             state: grant.state,
             reason: grant.reason,
@@ -269,11 +282,14 @@ impl<'a> GrantView<'a> {
         if let Some(connected_at) = self.connected_at {
             writeln!(output, "connected: {connected_at}")?;
         }
+        if let Some(method) = self.method {
+            writeln!(output, "method: {}", method.as_str())?;
+        }
         if let Some(subject) = self.subject {
             writeln!(output, "subject: {subject}")?;
         }
         if let Some(detail) = &self.detail {
-            detail.write_human(output)?;
+            detail.write_human(self.method, output)?;
         }
         match self
             .detail
@@ -889,6 +905,21 @@ pub(in crate::cli) fn report(deployment: &str, failure: &MemberGrantFailure) -> 
             "runner_not_found",
             "error: runner not found in an organization this token credential can serve",
             "List the organization's runners and use a runner ID:\n  useful runner list --org ORG",
+        ),
+        MemberGrantFailure::OrganizationProviderCredentialMaterialInvalid => refused(
+            "credential_material_invalid",
+            "error: the deployment rejected the OAuth client credential material",
+            "Supply the registered client ID and client secret exactly as issued.",
+        ),
+        MemberGrantFailure::OrganizationProviderCredentialExists => refused(
+            "credential_exists",
+            "error: the organization already holds an OAuth credential for this provider",
+            "Replace it with:\n  useful org credential reconnect PROVIDER --client-id ID",
+        ),
+        MemberGrantFailure::OrganizationProviderClientCredentialsRefused => refused(
+            "client_credentials_refused",
+            "error: the provider refused the client credentials",
+            "Check the registered client ID and secret at the provider.",
         ),
         MemberGrantFailure::RunnerSignInRefused(refusal) => match refusal {
             RunnerSignInRefusal::RunnerUnavailable => refused(

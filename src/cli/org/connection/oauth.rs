@@ -1,4 +1,6 @@
-//! Organization OAuth credential consent and management.
+//! Organization OAuth credential consent, client credential storage and management.
+use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
@@ -6,29 +8,65 @@ use clap::ValueEnum;
 use useful_api::{
     CredentialAudience, HttpTransportPolicy, MEMBER_GRANT_PAGE, MemberGrant, MemberGrantApi,
     MemberGrantFailure, MemberGrantKind, MemberGrantProvider,
-    OrganizationProviderCredentialAudience, ServedGrantProvider, ServedTokenService,
+    OrganizationProviderCredentialAudience, ProviderCredentialMethod, ServedGrantProvider,
+    ServedTokenService,
 };
 use useful_human_auth::Deployment;
+use zeroize::Zeroizing;
 
 use super::Runs;
 use super::list::Provider;
 use super::token::GROUP;
 use crate::cli::account::grant::{
     browser,
-    confirmation::{self, OAUTH_REVOKE},
+    confirmation::{self, CLIENT_CREDENTIALS_REVOKE, OAUTH_REVOKE},
     consent::{Consent, ConsentProvider, Options, write_refusal},
     output, replayed,
 };
 use crate::cli::integration_token;
 use crate::cli::paging::every_page;
+use crate::cli::secret_file::{SecretInput, one_line, prompt_without_echo};
 use crate::cli::{
     ApiFailureReport, CommandFailure, CommandResult, HttpOptions, NoAuthenticationArgs,
     with_human_session_api,
 };
 use crate::exit_code::{ExitCode, OutcomeClass};
 
-pub(super) const CONNECT_RUNS_HELP: &str = "Choose which runs can use the organization's OAuth credential or GitHub App installation: app for app runs (the default), or all for every run";
-pub(super) const RECONNECT_RUNS_HELP: &str = "Choose which runs can use the organization's OAuth credential or GitHub App installation: app for app runs, or all for every run. Omit to keep its audience";
+pub(super) const CONNECT_RUNS_HELP: &str = "Limit the OAuth credential or GitHub App installation to app runs with app (the default), or include member runs with all";
+pub(super) const RECONNECT_RUNS_HELP: &str = "Limit the OAuth credential or GitHub App installation to app runs with app, or include member runs with all. Omit to keep its audience";
+pub(super) const CLIENT_ID_HELP: &str = "Store OAuth client credentials without consent using this client ID. Read the secret from --from-file, standard input or a prompt";
+
+pub(super) fn parse_client_id(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > 255 || !value.as_bytes().iter().all(u8::is_ascii_graphic) {
+        return Err(
+            "client ID must be 1 to 255 printable ASCII characters without spaces".to_owned(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
+pub(super) struct ClientCredentials<'a> {
+    pub(super) id: &'a str,
+    pub(super) from_file: Option<&'a Path>,
+}
+
+impl ClientCredentials<'_> {
+    fn read_secret(&self) -> Result<Zeroizing<Vec<u8>>, CommandFailure> {
+        const MAX_SECRET: usize = 4096;
+        const INPUT: SecretInput = SecretInput {
+            name: "OAuth client secret",
+            max_bytes: MAX_SECRET as u64 + 2,
+            max_text: "4 KiB",
+        };
+        let read = match self.from_file {
+            Some(path) => INPUT.read(path),
+            None if !io::stdin().is_terminal() => INPUT.read(Path::new("-")),
+            None => prompt_without_echo("Paste the OAuth client secret (input is hidden): "),
+        };
+        read.and_then(|bytes| one_line(INPUT.name, MAX_SECRET, bytes))
+            .map_err(|error| CommandFailure::with_exit_code(error, ExitCode::UsageError))
+    }
+}
 
 type Audience = OrganizationProviderCredentialAudience;
 impl From<Runs> for Audience {
@@ -269,6 +307,15 @@ impl ConsentOptions {
             self.json,
         )?)
     }
+
+    fn management<'a>(&self, deployment: &'a Deployment, organization: &'a str) -> Management<'a> {
+        Management {
+            deployment,
+            policy: self.http.transport_policy(),
+            json: self.json,
+            organization,
+        }
+    }
 }
 
 pub(super) fn connect(
@@ -276,14 +323,23 @@ pub(super) fn connect(
     organization: &str,
     provider: &ServedGrantProvider,
     runs: Runs,
+    client: Option<ClientCredentials<'_>>,
     options: ConsentOptions,
 ) -> CommandResult {
     let name = &provider.name;
+    if client.is_some() && !provider.client_credentials {
+        return Err(refuse_option("--client-id", name));
+    }
     match options.held(deployment, organization, name)? {
         Ok(Some(credential)) => {
+            let (instruction, flags) = if client.is_some() {
+                ("Replace its client credentials", " --client-id ID")
+            } else {
+                ("Replace it with another consent", "")
+            };
             return Err(CommandFailure::with_exit_code(
                 anyhow!(
-                    "the organization {organization} already holds a {name} OAuth credential: {}\n\nReplace it with another consent:\n  {GROUP} reconnect {name} --org {organization}",
+                    "the organization {organization} already holds a {name} OAuth credential: {}\n\n{instruction}:\n  {GROUP} reconnect {name}{flags} --org {organization}",
                     credential.id
                 ),
                 ExitCode::UsageError,
@@ -291,6 +347,11 @@ pub(super) fn connect(
         }
         Ok(None) => {}
         Err(failure) => return options.refuse(deployment, organization, name, &failure),
+    }
+    if let Some(client) = client {
+        return options
+            .management(deployment, organization)
+            .store_client_credentials(name, runs.into(), client, false);
     }
     options.run(
         deployment,
@@ -310,7 +371,8 @@ pub(super) fn reconnect(
     organization: &str,
     provider: &str,
     runs: Option<Runs>,
-    from_file: bool,
+    from_file: Option<&Path>,
+    client_id: Option<&str>,
     options: ConsentOptions,
 ) -> CommandResult {
     let credential = match options.held(deployment, organization, provider)? {
@@ -325,13 +387,23 @@ pub(super) fn reconnect(
         }
         Err(failure) => return options.refuse(deployment, organization, provider, &failure),
     };
-    if from_file {
-        return Err(refuse_option("--from-file", provider));
-    }
     let runs = runs.unwrap_or(match credential.audience {
         CredentialAudience::CredentialAudienceAllRuns => Runs::All,
         _ => Runs::App,
     });
+    if let Some(id) = client_id {
+        return options
+            .management(deployment, organization)
+            .store_client_credentials(
+                provider,
+                runs.into(),
+                ClientCredentials { id, from_file },
+                true,
+            );
+    }
+    if from_file.is_some() {
+        return Err(refuse_option("--from-file", provider));
+    }
     options.run(
         deployment,
         organization,
@@ -353,6 +425,39 @@ pub(super) struct Management<'a> {
 }
 
 impl Management<'_> {
+    fn store_client_credentials(
+        &self,
+        provider: &str,
+        audience: Audience,
+        client: ClientCredentials<'_>,
+        replace: bool,
+    ) -> CommandResult {
+        let secret = client.read_secret()?;
+        let key = useful_support::generate_idempotency_key()
+            .context("generate OAuth client credentials request key")?;
+        let stored =
+            with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
+                replayed(|| {
+                    api.store_organization_provider_client_credentials(
+                        self.organization,
+                        provider,
+                        audience,
+                        (client.id, &secret),
+                        replace,
+                        &key,
+                    )
+                })
+            })?;
+        drop(secret);
+        Ok(match stored {
+            Ok(credential) => {
+                output::GrantView::organization(&credential, &Default::default(), true)
+                    .write_shown(self.api_url(), self.json)?
+            }
+            Err(failure) => self.refuse(provider, &failure)?,
+        })
+    }
+
     pub(super) fn show(&self, credential: &MemberGrant) -> anyhow::Result<ExitCode> {
         let directory =
             with_human_session_api(self.deployment, self.policy, |api: &MemberGrantApi| {
@@ -364,12 +469,19 @@ impl Management<'_> {
     }
 
     pub(super) fn disconnect(&self, credential: &MemberGrant) -> anyhow::Result<ExitCode> {
+        let effect = if credential.method
+            == Some(ProviderCredentialMethod::ProviderCredentialMethodClientCredentials)
+        {
+            CLIENT_CREDENTIALS_REVOKE
+        } else {
+            OAUTH_REVOKE
+        };
         confirmation::state(
             format_args!(
                 "Revoking {} OAuth credential {} of the organization {}:",
                 credential.provider, credential.id, self.organization
             ),
-            OAUTH_REVOKE,
+            effect,
         )?;
         let key = useful_support::generate_idempotency_key()
             .context("generate OAuth credential revocation request key")?;

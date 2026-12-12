@@ -13,7 +13,10 @@ use serde::Serialize;
 
 use crate::cli::account::grant::runner_supply::{Key, Provision, RunnerSupply, Source};
 use crate::exit_code::ExitCode;
-use useful_api::{CredentialOwner, HostCredentialCloudProvider, MemberGrant, MemberGrantState};
+use useful_api::{
+    CredentialOwner, HostCredentialCloudProvider, MemberGrant, MemberGrantState,
+    ProviderCredentialMethod,
+};
 use useful_execution::ClaudeCodeCloudProvider;
 use useful_runner::{
     CredentialKind, CredentialOrigin, CredentialRequirement, Declaration, DeclarationKind,
@@ -315,9 +318,15 @@ impl<'a> Report<'a> {
             })
             .or_else(|| {
                 organization.filter(needs_attention).map(|grant| {
+                    let client_id_option = if grant.method
+                        == Some(ProviderCredentialMethod::ProviderCredentialMethodClientCredentials)
+                    {
+                        " --client-id CLIENT_ID"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "An organization owner can reconnect the organization's {name} credential with useful org credential reconnect {}{org_option}.",
-                        grant.id
+                        "An organization owner can reconnect the organization's {name} credential with useful org credential reconnect {name}{client_id_option}{org_option}."
                     )
                 })
             });
