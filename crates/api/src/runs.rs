@@ -702,6 +702,11 @@ impl<'a> RunApi<'a> {
                     && item.attempt >= 1
                     && item.reason.is_some() == matches!(item.state, State::Skipped | State::Failed)
                     && item.outcome.is_some() == (item.kind == Kind::RunSettled)
+                    && match item.kind {
+                        Kind::RunStarted => true,
+                        Kind::RunStatus => item.status.is_some(),
+                        _ => item.status.is_none(),
+                    }
                     && item.step.is_some() == (item.kind == Kind::StepHook)
                     && item.transition.is_some() == (item.kind == Kind::StepHook)
             })
@@ -3402,7 +3407,7 @@ mod run_client_tests {
         let item = serde_json::json!({
             "id": "slm_01k0z6r1w8f4jy2m7q9v3x5abc", "kind": "run_started",
             "attempt": 1, "outcome": null, "state": "posted", "reason": null,
-            "step": null, "transition": null,
+            "step": null, "transition": null, "status": null,
             "createdAt": "2026-08-10T12:04:31Z", "updatedAt": "2026-08-10T12:04:32Z",
         });
         let list = |item: &serde_json::Value| {
@@ -3451,6 +3456,18 @@ mod run_client_tests {
         ] {
             let mut invalid = hook.clone();
             invalid[field] = value;
+            assert!(
+                matches!(list(&invalid), Err(RunFailure::Protocol { .. })),
+                "{invalid}"
+            );
+        }
+        let mut edit = item.clone();
+        edit["kind"] = serde_json::json!("run_status");
+        let mut settlement = item;
+        settlement["kind"] = serde_json::json!("run_settled");
+        settlement["outcome"] = serde_json::json!("succeeded");
+        settlement["status"] = serde_json::json!("running");
+        for invalid in [edit, settlement] {
             assert!(
                 matches!(list(&invalid), Err(RunFailure::Protocol { .. })),
                 "{invalid}"

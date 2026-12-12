@@ -8733,16 +8733,31 @@ mod workflow_run_cloud {
             serde_json::json!({
                 "id": "slm_01k0z6r1w8f4jy2m7q9v3x5abc", "kind": "run_started",
                 "attempt": 1, "outcome": null, "state": "posted", "reason": null,
-                "step": null, "transition": null,
+                "step": null, "transition": null, "status": null,
                 "createdAt": "2026-08-10T12:04:00Z", "updatedAt": "2026-08-10T12:04:01Z"
             }),
             serde_json::json!({
                 "id": "slm_01k0z6r1w8f4jy2m7q9v3x5abd", "kind": "run_settled",
                 "attempt": 1, "outcome": outcome, "state": state, "reason": reason,
-                "step": null, "transition": null,
+                "step": null, "transition": null, "status": null,
                 "createdAt": "2026-08-10T12:05:00Z", "updatedAt": "2026-08-10T12:05:01Z"
             }),
         ]
+    }
+
+    fn slack_status(
+        id: &str,
+        status: &str,
+        state: &str,
+        reason: Option<&str>,
+        at: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "kind": "run_status",
+            "attempt": 1, "outcome": null, "state": state, "reason": reason,
+            "step": null, "transition": null, "status": status,
+            "createdAt": at, "updatedAt": at,
+        })
     }
 
     #[test]
@@ -8784,20 +8799,66 @@ mod workflow_run_cloud {
         }
     }
 
+    #[test]
+    fn cloud_show_reports_the_status_of_the_opening_and_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let [mut opening, settlement] = slack_messages("succeeded", "posted", None);
+        opening["status"] = serde_json::json!("queued");
+        let items = [
+            opening,
+            slack_status(
+                "slm_01k0z6r1w8f4jy2m7q9v3x5abe",
+                "running",
+                "posted",
+                None,
+                "2026-08-10T12:04:10Z",
+            ),
+            settlement,
+        ];
+        let (output, _) = show_in_cloud(
+            RUN_ID,
+            &[],
+            vec![
+                run_response(run_body_with_state("succeeded")),
+                slack_messages_response(&items, false),
+            ],
+            home.path(),
+        );
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let (_, lines) = reported_list(&text, "slack messages").unwrap();
+        assert_eq!(
+            lines,
+            [
+                "run_started · attempt 1 · status queued · posted",
+                "run_status · attempt 1 · status running · posted",
+                "run_settled · attempt 1 · outcome succeeded · posted",
+            ]
+        );
+    }
+
     // SC-SLACKHOOK-2
     #[test]
     fn cloud_show_reports_slack_messages_for_step_hooks_between_run_messages() {
         let home = tempfile::tempdir().unwrap();
-        let [opening, settlement] = slack_messages("succeeded", "posted", None);
+        let [mut opening, settlement] = slack_messages("succeeded", "posted", None);
+        opening["status"] = serde_json::json!("queued");
         let hook = |id, transition, created_at, updated_at| {
             serde_json::json!({
-                "id": id, "kind": "step_hook", "attempt": 1, "outcome": null,
+                "id": id, "kind": "step_hook", "attempt": 1, "outcome": null, "status": null,
                 "step": "deploy", "transition": transition, "state": "posted", "reason": null,
                 "createdAt": created_at, "updatedAt": updated_at,
             })
         };
         let items = [
             opening,
+            slack_status(
+                "slm_01k0z6r1w8f4jy2m7q9v3x5abg",
+                "running",
+                "posted",
+                None,
+                "2026-08-10T12:04:05Z",
+            ),
             hook(
                 "slm_01k0z6r1w8f4jy2m7q9v3x5abe",
                 "started",
@@ -8809,6 +8870,13 @@ mod workflow_run_cloud {
                 "succeeded",
                 "2026-08-10T12:04:20Z",
                 "2026-08-10T12:04:21Z",
+            ),
+            slack_status(
+                "slm_01k0z6r1w8f4jy2m7q9v3x5abh",
+                "succeeded",
+                "posted",
+                None,
+                "2026-08-10T12:05:00Z",
             ),
             settlement,
         ];
@@ -8831,9 +8899,11 @@ mod workflow_run_cloud {
                 assert_eq!(
                     lines,
                     [
-                        "run_started · attempt 1 · posted",
+                        "run_started · attempt 1 · status queued · posted",
+                        "run_status · attempt 1 · status running · posted",
                         "step_hook · attempt 1 · deploy started · posted",
                         "step_hook · attempt 1 · deploy succeeded · posted",
+                        "run_status · attempt 1 · status succeeded · posted",
                         "run_settled · attempt 1 · outcome succeeded · posted",
                     ]
                 );
@@ -8875,13 +8945,32 @@ mod workflow_run_cloud {
         }
     }
 
-    // SC-SLACKTHREAD-5: a run without a member or owner records both messages as skipped.
+    // SC-SLACKTHREAD-5
     #[test]
-    fn cloud_show_explains_both_skipped_slack_messages_when_the_run_has_no_member() {
+    fn cloud_show_explains_skipped_slack_messages_when_the_run_has_no_member() {
         let home = tempfile::tempdir().unwrap();
-        let mut items = slack_messages("succeeded", "skipped", Some("no_member"));
-        items[0]["state"] = serde_json::json!("skipped");
-        items[0]["reason"] = serde_json::json!("no_member");
+        let [mut opening, settlement] = slack_messages("succeeded", "skipped", Some("no_member"));
+        opening["status"] = serde_json::json!("queued");
+        opening["state"] = serde_json::json!("skipped");
+        opening["reason"] = serde_json::json!("no_member");
+        let items = [
+            opening,
+            slack_status(
+                "slm_01k0z6r1w8f4jy2m7q9v3x5abe",
+                "running",
+                "skipped",
+                Some("no_member"),
+                "2026-08-10T12:04:10Z",
+            ),
+            slack_status(
+                "slm_01k0z6r1w8f4jy2m7q9v3x5abf",
+                "succeeded",
+                "skipped",
+                Some("no_member"),
+                "2026-08-10T12:05:00Z",
+            ),
+            settlement,
+        ];
         let (output, _) = show_in_cloud(
             RUN_ID,
             &[],
@@ -8897,7 +8986,9 @@ mod workflow_run_cloud {
         assert_eq!(
             lines,
             [
-                "run_started · attempt 1 · skipped no_member",
+                "run_started · attempt 1 · status queued · skipped no_member",
+                "run_status · attempt 1 · status running · skipped no_member",
+                "run_status · attempt 1 · status succeeded · skipped no_member",
                 "run_settled · attempt 1 · outcome succeeded · skipped no_member",
             ]
         );

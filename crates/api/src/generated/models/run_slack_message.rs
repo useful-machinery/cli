@@ -25,6 +25,8 @@ pub struct RunSlackMessage {
     pub attempt: i32,
     #[serde(rename = "outcome", deserialize_with = "Option::deserialize")]
     pub outcome: Option<Outcome>,
+    #[serde(rename = "status", deserialize_with = "Option::deserialize")]
+    pub status: Option<Status>,
     #[serde(rename = "step", deserialize_with = "Option::deserialize")]
     pub step: Option<String>,
     #[serde(rename = "transition", deserialize_with = "Option::deserialize")]
@@ -45,6 +47,7 @@ impl RunSlackMessage {
         kind: Kind,
         attempt: i32,
         outcome: Option<Outcome>,
+        status: Option<Status>,
         step: Option<String>,
         transition: Option<Transition>,
         state: State,
@@ -57,6 +60,7 @@ impl RunSlackMessage {
             kind,
             attempt,
             outcome,
+            status,
             step,
             transition,
             state,
@@ -70,12 +74,20 @@ impl RunSlackMessage {
 pub enum Kind {
     #[serde(rename = "run_started")]
     RunStarted,
+    #[serde(rename = "run_status")]
+    RunStatus,
     #[serde(rename = "run_settled")]
     RunSettled,
     #[serde(rename = "step_hook")]
     StepHook,
     #[serde(rename = "credential_wait")]
     CredentialWait,
+    #[serde(rename = "approval_wait")]
+    ApprovalWait,
+    #[serde(rename = "answer_wait")]
+    AnswerWait,
+    #[serde(rename = "repair_wait")]
+    RepairWait,
     #[serde(rename = "runner_unreachable")]
     RunnerUnreachable,
 }
@@ -102,6 +114,41 @@ pub enum Outcome {
 impl Default for Outcome {
     fn default() -> Outcome {
         Self::Succeeded
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Status {
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "needs_credential")]
+    NeedsCredential,
+    #[serde(rename = "needs_approval")]
+    NeedsApproval,
+    #[serde(rename = "needs_answer")]
+    NeedsAnswer,
+    #[serde(rename = "needs_repair")]
+    NeedsRepair,
+    #[serde(rename = "runner_unreachable")]
+    RunnerUnreachable,
+    #[serde(rename = "held")]
+    Held,
+    #[serde(rename = "succeeded")]
+    Succeeded,
+    #[serde(rename = "failed")]
+    Failed,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+    #[serde(rename = "interrupted")]
+    Interrupted,
+    #[serde(rename = "rejected")]
+    Rejected,
+}
+
+impl Default for Status {
+    fn default() -> Status {
+        Self::Queued
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]

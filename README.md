@@ -2880,9 +2880,10 @@ place holds is refused `run_not_found`, saying where the command looked and whet
 not asked because nobody is signed in or no organization is in effect. A run under the home
 is read without a request or a sign-in. A Cloud run is read with its definition, subject
 claim, workflow state, cancellation, latest progress, exits, newest controls, newest
-trigger deliveries and first 100 Slack messages, beside its version, attempt, sources,
-inputs, placement and Linear binding; its `--json` document adds `on` (`personal` for a run
-with an owner, `project` otherwise) and `deployment`. `--wait` and `--timeout` follow a Cloud run until it is final;
+trigger deliveries and first 100 Slack messages, with the status on messages that carry one,
+beside its version, attempt, sources, inputs, placement and Linear binding. Its `--json`
+document adds `on` (`personal` for a run with an owner, `project` otherwise) and `deployment`.
+`--wait` and `--timeout` follow a Cloud run until it is final.
 `--attempt N` keeps one attempt of a local run.
 
 The control commands `answer`, `approve`, `hand-back`, `pause`, `unpause`, `resume`, `retry`,
@@ -3584,9 +3585,11 @@ is unconfirmed: a transport failure, a `5xx`, or an unreadable response after di
 Progress goes to stderr. `workflow run show` of a Cloud run prints one document with
 `command`, `outcome` (`shown`, `pending`, `refused`, `timed_out` or `observation_stopped`),
 `on`, `deployment`, `organizationRef`, `runId`, `run`, `publication`, `deliveries`,
-`controls` and `slackMessages`, a failure's code under `diagnostics`. Human show results show the Run's automatic publication
-handoff and any observed Publication state, outcome, receipt disposition, failure, and
-redacted confirmed pull-request URL separately from execution. After the run's actor,
+`controls` and `slackMessages`, a failure's code under `diagnostics`. Each Slack message
+has a `status` field, which is null when the message carries no status. Human show results
+show the Run's automatic publication handoff and any observed Publication state, outcome,
+receipt disposition, failure, and redacted confirmed pull-request URL separately from
+execution. After the run's actor,
 `workflow run show` prints each recorded pick in Cloud's order as
 `credential FILE INTEGRATION REQUIREMENT: PICK`. For a whole-run pick it prints
 `credential INTEGRATION: PICK`. A change prints `at step STEP, PICK (REASON)` after the

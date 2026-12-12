@@ -964,6 +964,9 @@ fn write_slack_messages(
         if let Some(outcome) = message.outcome {
             write!(out, " · outcome {}", wire(outcome))?;
         }
+        if let Some(status) = message.status {
+            write!(out, " · status {}", wire(status))?;
+        }
         write!(out, " · {}", wire(message.state))?;
         if let Some(reason) = message.reason {
             write!(out, " {}", wire(reason))?;
