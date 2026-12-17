@@ -16,17 +16,18 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub const PI_JSON_V1_SUPPORTED_RANGE: &str =
-    ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0 || =1.6.1 || =1.7.0 || =1.8.0";
-pub const PI_JSON_V1_QUALIFICATION_VERSION: &str = "1.8.0";
+    ">=0.84.2 <0.88.0 || =0.99.1 || =1.2.0 || =1.3.0 || =1.6.1 || =1.7.0 || =1.8.0 || =1.10.0";
+pub const PI_JSON_V1_QUALIFICATION_VERSION: &str = "1.10.0";
 const PI_JSON_V1_MINIMUM_VERSION: (u64, u64, u64) = (0, 84, 2);
 const PI_JSON_V1_MAXIMUM_VERSION: (u64, u64, u64) = (0, 88, 0);
-const PI_JSON_V1_EXACT_VERSIONS: [(u64, u64, u64); 6] = [
+const PI_JSON_V1_EXACT_VERSIONS: [(u64, u64, u64); 7] = [
     (0, 99, 1),
     (1, 2, 0),
     (1, 3, 0),
     (1, 6, 1),
     (1, 7, 0),
     (1, 8, 0),
+    (1, 10, 0),
 ];
 const CAPABILITY_PROBE_ARGUMENTS: [&str; 7] = [
     "--no-approve",
@@ -239,7 +240,7 @@ impl HarnessInstallationProfile for PiInstallationProfile {
     type Failure = PiInstallationFailure;
 
     const EXECUTABLE_NAME: &'static str = "pi";
-    const QUALIFICATION_VERSION: (u64, u64, u64) = (1, 8, 0);
+    const QUALIFICATION_VERSION: (u64, u64, u64) = (1, 10, 0);
     const CAPABILITY_PROBE_ARGUMENTS: &'static [&'static str] = &CAPABILITY_PROBE_ARGUMENTS;
 
     fn probe_isolation(search_path: &OsStr) -> Result<ProbeIsolation, Self::Failure> {

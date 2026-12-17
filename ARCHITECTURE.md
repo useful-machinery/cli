@@ -106,8 +106,9 @@ executable's native version and help probes. The isolated probes retain inherite
 only so an environment-based launcher can resolve its interpreter; they never use it to
 select another harness candidate.
 
-Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, `1.7.0`, or `1.8.0` into
-`ValidatedPiInstallation`; the repository separately qualifies exact release `1.8.0`.
+Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`,
+`1.3.0`, `1.6.1`, `1.7.0`, `1.8.0`, or `1.10.0` into `ValidatedPiInstallation`.
+The repository separately qualifies exact release `1.10.0`.
 Claude Code maps canonical stable versions in
 `>=2.1.234 <2.2.0` into `ValidatedClaudeCodeInstallation`; the repository separately
 qualifies exact release `2.1.340`. Codex maps stable `>=0.147.0 <0.174.0`
