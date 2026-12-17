@@ -325,6 +325,7 @@ enum CodexErrorKind {
     ApiKeySpendLimitExceeded,
     ProjectSpendLimitExceeded,
     OrganizationSpendLimitExceeded,
+    GatewaySpendLimitExceeded,
     RateLimitExceeded,
     FlexUnavailable,
     ServerOverloaded,
@@ -372,7 +373,8 @@ impl CodexErrorInfo {
             CodexErrorKind::UsageLimitExceeded
             | CodexErrorKind::ApiKeySpendLimitExceeded
             | CodexErrorKind::ProjectSpendLimitExceeded
-            | CodexErrorKind::OrganizationSpendLimitExceeded => "usageLimitExceeded",
+            | CodexErrorKind::OrganizationSpendLimitExceeded
+            | CodexErrorKind::GatewaySpendLimitExceeded => "usageLimitExceeded",
             CodexErrorKind::RateLimitExceeded => "rateLimitExceeded",
             CodexErrorKind::Unauthorized => "unauthorized",
             CodexErrorKind::HttpConnectionFailed if self.http_status_code == Some(401) => {
@@ -1964,6 +1966,7 @@ impl CodexAppServerV1Parser {
                 "apiKeySpendLimitExceeded" => CodexErrorKind::ApiKeySpendLimitExceeded,
                 "projectSpendLimitExceeded" => CodexErrorKind::ProjectSpendLimitExceeded,
                 "organizationSpendLimitExceeded" => CodexErrorKind::OrganizationSpendLimitExceeded,
+                "gatewaySpendLimitExceeded" => CodexErrorKind::GatewaySpendLimitExceeded,
                 "rateLimitExceeded" => CodexErrorKind::RateLimitExceeded,
                 "flexUnavailable" => CodexErrorKind::FlexUnavailable,
                 "serverOverloaded" => CodexErrorKind::ServerOverloaded,

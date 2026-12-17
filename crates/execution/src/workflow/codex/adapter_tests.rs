@@ -4072,12 +4072,9 @@ for line in sys.stdin:
             );
             let mut run = tokio::spawn(run_fixture(fixture));
 
-            let initial = next_request_while_running(&mut provider, &mut run).await;
-            assert!(initial.body["tools"].as_array().is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| tool["name"] == "request_permissions")
-            }));
+            // The scripted call can dispatch even when Codex defers its tool definition.
+            // The guardian handles the native permission request under auto_review.
+            next_request_while_running(&mut provider, &mut run).await;
             let after_permission = after_review(&mut provider, &mut run).await;
             let output = after_permission.body["input"]
                 .as_array()
@@ -4134,12 +4131,7 @@ for line in sys.stdin:
             let (fixture, stdin_capture) = ProcessFixture::capture_exact_binary_stdin(fixture);
             let mut run = tokio::spawn(run_fixture(fixture));
 
-            let initial = next_request_while_running(&mut provider, &mut run).await;
-            assert!(initial.body["tools"].as_array().is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| tool["name"] == "request_user_input")
-            }));
+            next_request_while_running(&mut provider, &mut run).await;
             wait_for_fixture_bytes(&stdin_capture, br#""answers":{}"#).await;
             let after_user_input = next_request_while_running(&mut provider, &mut run).await;
             let serialized = serde_json::to_string(&after_user_input.body["input"]).unwrap();

@@ -3820,8 +3820,8 @@ mod untested_advisory_tests {
         let untested = context()
             .with_codex_installation(ValidatedCodexInstallation::fixture_with_version(
                 PathBuf::from("/bin/codex"),
-                (0, 174, 0),
-                "0.174.0",
+                (0, 179, 0),
+                "0.179.0",
             ))
             .with_claude_code_installation(ValidatedClaudeCodeInstallation::fixture(PathBuf::from(
                 "/bin/claude",
@@ -3844,7 +3844,7 @@ mod untested_advisory_tests {
             .collect::<Vec<_>>();
         assert_eq!(
             named,
-            [("Pi", "1.11.0", "1.10.0"), ("Codex", "0.174.0", "0.173.0")]
+            [("Pi", "1.11.0", "1.10.0"), ("Codex", "0.179.0", "0.178.0")]
         );
     }
 }

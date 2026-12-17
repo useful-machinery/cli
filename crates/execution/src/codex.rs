@@ -17,10 +17,10 @@ use super::harness_installation::{
 use crate::process::CommandRunner;
 use crate::process::{CommandOutput, SystemCommandRunner};
 
-pub const CODEX_APP_SERVER_V1_SUPPORTED_RANGE: &str = ">=0.147.0 <0.174.0";
-pub const CODEX_APP_SERVER_V1_QUALIFICATION_VERSION: &str = "0.173.0";
+pub const CODEX_APP_SERVER_V1_SUPPORTED_RANGE: &str = ">=0.147.0 <0.179.0";
+pub const CODEX_APP_SERVER_V1_QUALIFICATION_VERSION: &str = "0.178.0";
 const CODEX_APP_SERVER_V1_MINIMUM_VERSION: (u64, u64, u64) = (0, 147, 0);
-const CODEX_APP_SERVER_V1_MAXIMUM_VERSION: (u64, u64, u64) = (0, 174, 0);
+const CODEX_APP_SERVER_V1_MAXIMUM_VERSION: (u64, u64, u64) = (0, 179, 0);
 const CAPABILITY_PROBE_ARGUMENTS: [&str; 4] =
     ["app-server", "generate-json-schema", "--out", "../schemas"];
 const MAXIMUM_SCHEMA_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -334,7 +334,7 @@ impl HarnessInstallationProfile for CodexInstallationProfile {
     type Failure = CodexInstallationFailure;
 
     const EXECUTABLE_NAME: &'static str = "codex";
-    const QUALIFICATION_VERSION: (u64, u64, u64) = (0, 173, 0);
+    const QUALIFICATION_VERSION: (u64, u64, u64) = (0, 178, 0);
     const CAPABILITY_PROBE_ARGUMENTS: &'static [&'static str] = &CAPABILITY_PROBE_ARGUMENTS;
 
     // Codex owns its isolated native-state directories independently of Pi's trust policy.
@@ -806,6 +806,11 @@ mod tests {
             "0.172.999",
             "0.173.0",
             "0.173.999",
+            "0.174.0",
+            "0.174.999",
+            "0.177.999",
+            "0.178.0",
+            "0.178.999",
         ] {
             let runner = compatible_runner(version);
             let installation = validate_codex_installation_with(
@@ -846,7 +851,7 @@ mod tests {
             installation.version().as_str(),
             CODEX_APP_SERVER_V1_QUALIFICATION_VERSION
         );
-        assert_eq!(installation.version().numeric(), (0, 173, 0));
+        assert_eq!(installation.version().numeric(), (0, 178, 0));
     }
 
     #[test]
@@ -903,10 +908,11 @@ mod tests {
             CAPABILITY_PROBE_ARGUMENTS.map(str::to_owned).to_vec(),
         ];
         for (version, expected) in [
-            ("0.173.1", HarnessQualification::Untested),
-            ("0.174.0", HarnessQualification::Untested),
+            ("0.178.1", HarnessQualification::Untested),
+            ("0.179.0", HarnessQualification::Untested),
             ("1.0.0", HarnessQualification::Untested),
-            ("0.173.0", HarnessQualification::SupportedRange),
+            ("0.178.0", HarnessQualification::SupportedRange),
+            ("0.174.0", HarnessQualification::SupportedRange),
         ] {
             let runner = compatible_runner(version);
             let installation = validate_codex_installation_with(
@@ -928,7 +934,7 @@ mod tests {
                 let advisory = advisory.unwrap();
                 assert_eq!(advisory.harness(), "Codex");
                 assert_eq!(advisory.version(), version);
-                assert_eq!(advisory.qualification_version(), "0.173.0");
+                assert_eq!(advisory.qualification_version(), "0.178.0");
             } else {
                 assert_eq!(advisory, None);
             }
@@ -936,7 +942,7 @@ mod tests {
 
         let incompatible = FakeRunner {
             schema_compatible: false,
-            ..compatible_runner("0.174.0")
+            ..compatible_runner("0.179.0")
         };
         assert!(matches!(
             validate_codex_installation_with(

@@ -2803,6 +2803,10 @@ fn structured_codex_failures_project_safe_runner_diagnostics() {
             json!({"harnessError": "usage_limit_exceeded", "harnessFailure": "model_error"}),
         ),
         (
+            json!("gatewaySpendLimitExceeded"),
+            json!({"harnessError": "usage_limit_exceeded", "harnessFailure": "model_error"}),
+        ),
+        (
             json!("rateLimitExceeded"),
             json!({"harnessError": "rate_limited", "harnessFailure": "model_error"}),
         ),
