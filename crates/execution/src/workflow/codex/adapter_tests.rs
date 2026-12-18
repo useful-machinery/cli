@@ -693,13 +693,11 @@ async fn run_fixture_with_synthetic_model_provider(
 async fn run_response_process(
     scenario: &str,
     maximum_response_bytes: u64,
+    prepare: impl FnOnce(&ProcessFixture),
 ) -> (ProcessFixture, AgentOutcome, bool) {
-    run_fixture(ProcessFixture::new(
-        scenario,
-        response_mode(),
-        maximum_response_bytes,
-    ))
-    .await
+    let fixture = ProcessFixture::new(scenario, response_mode(), maximum_response_bytes);
+    prepare(&fixture);
+    run_fixture(fixture).await
 }
 
 fn assert_fixture_quiescent(fixture: &ProcessFixture) {
@@ -4849,7 +4847,7 @@ pub(super) mod response_authority {
 
     async fn run_response_fixture(scenario: &str) -> (AgentOutcome, bool) {
         with_scenario_watchdog(scenario, async {
-            let (_, outcome, started) = run_response_process(scenario, 5).await;
+            let (_, outcome, started) = run_response_process(scenario, 5, |_| {}).await;
             (outcome, started)
         })
         .await
@@ -5375,7 +5373,7 @@ pub(super) mod failure_ordering {
         expected_detail: AgentHarnessFailureDetail,
     ) {
         with_watchdog(async {
-            let (fixture, outcome, started) = run_response_process(scenario, 1024).await;
+            let (fixture, outcome, started) = run_response_process(scenario, 1024, |_| {}).await;
             assert_eq!(started, expected_started, "{scenario}: {outcome:?}");
             assert_eq!(
                 outcome,
@@ -5477,6 +5475,26 @@ pub(super) mod adversarial_lifecycle {
     use super::*;
 
     #[tokio::test]
+    async fn obstructed_conversation_stream_preserves_the_completed_response() {
+        with_watchdog(async {
+            let (fixture, outcome, started) = run_response_process("normal", 1024, |fixture| {
+                std::fs::create_dir(fixture.diagnostic_session.join("session/stream.jsonl"))
+                    .unwrap();
+            })
+            .await;
+            assert!(started, "{outcome:?}");
+            let AgentOutcome::Completed(CompletedAgentInvocation::Response(response)) = outcome
+            else {
+                panic!("expected a completed response: {outcome:?}");
+            };
+            assert_eq!(response.as_str(), RESPONSE);
+            assert_fixture_quiescent(&fixture);
+            assert_no_native_rollout(&fixture);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn malformed_output_after_a_candidate_never_commits() {
         for (scenario, reason) in [
             ("malformed-after-output", "frame_decode_failed"),
@@ -5484,7 +5502,8 @@ pub(super) mod adversarial_lifecycle {
             ("truncated-after-output", "partial_frame_at_end_of_stream"),
         ] {
             with_scenario_watchdog(scenario, async {
-                let (fixture, outcome, started) = run_response_process(scenario, 1024).await;
+                let (fixture, outcome, started) =
+                    run_response_process(scenario, 1024, |_| {}).await;
                 assert!(started, "{scenario}: {outcome:?}");
                 assert_failure_cause(outcome, AgentFailureCause::HarnessProtocolFailed, scenario);
                 assert_fixture_quiescent(&fixture);

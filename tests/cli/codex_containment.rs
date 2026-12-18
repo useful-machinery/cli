@@ -183,7 +183,7 @@ impl Run {
         (output, result_json(&self.destination), finished)
     }
 
-    fn assert_rejection(&self, reason: &str) {
+    fn diagnostic_directory(&self) -> PathBuf {
         let [entry]: [_; 1] = fs::read_dir(
             self.destination
                 .join("attempts/000001/diagnostics/codex-app-server-v1"),
@@ -192,11 +192,39 @@ impl Run {
         .collect::<Vec<_>>()
         .try_into()
         .unwrap();
+        entry.unwrap().path()
+    }
+
+    fn assert_rejection(&self, reason: &str) {
         let rejection: Value = serde_json::from_reader(
-            File::open(entry.unwrap().path().join("protocol-rejection.json")).unwrap(),
+            File::open(self.diagnostic_directory().join("protocol-rejection.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(rejection["detail"]["reason"], reason, "{rejection}");
+    }
+
+    fn conversation_record(&self, pid: u32) -> (Value, Vec<Value>) {
+        let session = self.diagnostic_directory().join("session");
+        let summary: Value =
+            serde_json::from_reader(File::open(session.join("conversations.json")).unwrap())
+                .unwrap();
+        let lead_id = lead_thread_id(pid);
+        assert!(
+            summary["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|conversation| {
+                    conversation["threadId"] == lead_id && conversation["lead"] == true
+                }),
+            "{summary}"
+        );
+        let stream = fs::read_to_string(session.join("stream.jsonl")).unwrap();
+        let entries = stream
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (summary, entries)
     }
 }
 
@@ -355,6 +383,10 @@ async fn sigint_during_a_turn_interrupts_it_and_discards_the_response() {
         let launch = run.launch();
         assert_interrupt(&launch);
         assert!(launch.directory.join("client-eof").exists());
+        let (_, entries) = run.conversation_record(launch.process.pid);
+        assert!(entries.iter().any(|entry| {
+            entry["from"] == "client" && entry["frame"]["method"] == "turn/interrupt"
+        }));
         assert_gone(leader);
     }
 }
@@ -425,6 +457,7 @@ async fn successful_step_contains_a_stubborn_descendant() {
 
 #[tokio::test]
 async fn malformed_output_after_a_candidate_rejects_the_protocol_and_discards_the_response() {
+    const AFTER_REJECTION: &str = "notification-after-protocol-rejection";
     for (bytes, reason, exit) in [
         (&b"{malformed\n"[..], "frame_decode_failed", false),
         (&[0xff, b'\n'][..], "frame_decode_failed", false),
@@ -434,7 +467,12 @@ async fn malformed_output_after_a_candidate_rejects_the_protocol_and_discards_th
             true,
         ),
     ] {
-        let mut protocol = running([message(RESPONSE, false), CodexFrame::Bytes(bytes.to_vec())]);
+        let mut output_bytes = bytes.to_vec();
+        if !exit {
+            let later = json!({"method": "error", "params": {"message": AFTER_REJECTION}});
+            output_bytes.extend_from_slice(format!("{later}\n").as_bytes());
+        }
+        let mut protocol = running([message(RESPONSE, false), CodexFrame::Bytes(output_bytes)]);
         // The partial frame becomes detectable at EOF, so its sender exits.
         if exit {
             protocol.turn.push(CodexFrame::Exit);
@@ -444,8 +482,34 @@ async fn malformed_output_after_a_candidate_rejects_the_protocol_and_discards_th
         assert_exit(&output, 1);
         assert_failed(&result, "harness_protocol_failed", "response");
         run.assert_rejection(reason);
+        let launch = run.launch();
+        let lead_id = lead_thread_id(launch.process.pid);
+        let (summary, entries) = run.conversation_record(launch.process.pid);
+        let expected_bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        assert_eq!(summary["stream"]["unreadableLines"], 1, "{reason}");
+        let completed = entries
+            .iter()
+            .position(|entry| {
+                let frame = &entry["frame"];
+                entry["from"] == "server"
+                    && frame["method"] == "item/completed"
+                    && frame["params"]["threadId"] == lead_id
+                    && frame["params"]["item"]["text"] == RESPONSE
+            })
+            .unwrap();
+        assert_eq!(
+            entries[completed + 1],
+            json!({"from": "server", "unreadable": {
+                "bytes": expected_bytes.len(), "text": String::from_utf8_lossy(expected_bytes)
+            }}),
+            "{reason}",
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| { entry["frame"]["params"]["message"] == AFTER_REJECTION })
+        );
         if !exit {
-            let launch = run.launch();
             assert_interrupt(&launch);
             assert!(launch.directory.join("client-eof").exists());
         }

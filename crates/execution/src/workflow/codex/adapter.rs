@@ -15,7 +15,11 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use super::input::initial_turn_input;
-use super::{CodexAppServerV1Parser, CodexAppServerV1RejectionReason, ParserProgress};
+use super::record::{ConversationRecord, ConversationRecordLimits};
+use super::{
+    CodexAppServerV1Parser, CodexAppServerV1ProtocolLimits, CodexAppServerV1RejectionReason,
+    ParserProgress,
+};
 use crate::codex::compatibility_profile_for_version;
 use crate::workflow::admission::CODEX_LOGIN_VARIABLE;
 use crate::workflow::agent::{
@@ -120,14 +124,25 @@ where
         invocation: AgentInvocation,
         started: &AgentStartCallback,
     ) -> AgentOutcome {
+        let native_configuration = invocation.adapter().native_configuration().codex();
+        let record_frame_limit = native_configuration
+            .map_or_else(CodexAppServerV1ProtocolLimits::profile, |(_, limits)| {
+                limits
+            })
+            .maximum_frame_bytes();
+        let mut record = ConversationRecord::open(
+            invocation.diagnostic_session().clone(),
+            record_frame_limit,
+            ConversationRecordLimits::profile(),
+        );
         // Setup ordering is part of Codex start authority; keep it local even though the
         // cancellation checkpoints resemble the independent Pi adapter.
         if let Some(reason) = invocation.cancellation().cancellation_reason() {
+            finish_record(record).await;
             return AgentOutcome::Cancelled { reason };
         }
-        let Some((configuration, protocol_limits)) =
-            invocation.adapter().native_configuration().codex()
-        else {
+        let Some((configuration, protocol_limits)) = native_configuration else {
+            finish_record(record).await;
             return failed_agent_outcome(setup_failure(AgentHarnessSetupStage::ExecutableLaunch));
         };
         let model: Arc<str> = Arc::from(configuration.model.as_str());
@@ -141,7 +156,10 @@ where
             .await
         {
             Ok(prepared) => prepared,
-            Err(outcome) => return outcome,
+            Err(outcome) => {
+                finish_record(record).await;
+                return outcome;
+            }
         };
         let result_validator = self.result_validator(&invocation);
         let (invocation, mut plan, process, standard_error, process_directives) = match self
@@ -153,7 +171,10 @@ where
             .await
         {
             Ok(launched) => launched,
-            Err(outcome) => return outcome,
+            Err(outcome) => {
+                finish_record(record).await;
+                return outcome;
+            }
         };
         let diagnostic = self.start_diagnostic(&invocation, standard_error);
         let expected_cwd = Arc::clone(&plan.expected_cwd);
@@ -182,6 +203,7 @@ where
             Err(cause) => {
                 let mut process = process;
                 let _ = process.child.force_stop(process.process_group).await;
+                finish_record(record).await;
                 diagnostic.abort();
                 diagnostic
                     .finish(wait_for_diagnostic_grace(&self.clock))
@@ -193,7 +215,7 @@ where
             &invocation,
             started,
             process,
-            parser,
+            (parser, &mut record),
             process_directives,
             result_validator,
             ProcessTimingConfiguration {
@@ -204,6 +226,7 @@ where
             },
         )
         .await;
+        finish_record(record).await;
         finish_agent_diagnostic_capture(
             invocation.diagnostic_session(),
             diagnostic,
@@ -413,6 +436,7 @@ struct CodexProtocol<'a, Clock, Worker> {
     invocation: &'a AgentInvocation,
     started: &'a AgentStartCallback,
     parser: CodexAppServerV1Parser,
+    record: &'a mut ConversationRecord,
     result_validator: Option<AuthoritativeResultValidator<Clock, Worker>>,
     standard_input: Option<UnixStream>,
     cooperative_interrupts: mpsc::UnboundedReceiver<()>,
@@ -448,6 +472,7 @@ where
         if begin_cooperative_interrupt(
             &mut self.standard_input,
             &mut self.parser,
+            self.record,
             &mut state.clock,
             self.write_timeout,
         )
@@ -471,6 +496,7 @@ where
         if let Err(cause) = write_pending_frames(
             &mut self.standard_input,
             &mut self.parser,
+            self.record,
             &mut state.clock,
             self.write_timeout,
         )
@@ -534,7 +560,15 @@ where
 
     async fn on_stdout(&mut self, bytes: &[u8], state: &mut agent_process_driver::State<Clock>) {
         let (parsed, observations) = agent_process_driver::collect_stdout_observations(|emit| {
-            self.parser.push_stdout(bytes, emit)
+            let mut progress = ParserProgress::default();
+            // Keep the breaking line when one read also contains later frames.
+            for chunk in bytes.split_inclusive(|byte| *byte == b'\n') {
+                self.record.record_stdout(chunk);
+                let line_progress = self.parser.push_stdout(chunk, &mut *emit)?;
+                progress.start_acknowledged |= line_progress.start_acknowledged;
+                progress.close_standard_input |= line_progress.close_standard_input;
+            }
+            Ok(progress)
         });
         match parsed {
             Ok(progress) => {
@@ -575,6 +609,7 @@ where
                     && let Err(cause) = write_pending_frames(
                         &mut self.standard_input,
                         &mut self.parser,
+                        self.record,
                         &mut state.clock,
                         self.write_timeout,
                     )
@@ -630,6 +665,7 @@ where
                 let _ = write_pending_frames(
                     &mut self.standard_input,
                     &mut self.parser,
+                    self.record,
                     &mut state.clock,
                     self.write_timeout,
                 )
@@ -642,6 +678,7 @@ where
                 }
             }
         }
+        self.record.flush();
     }
 
     fn classify_read_failure(&mut self) {
@@ -724,6 +761,7 @@ where
                         progress,
                         &mut self.standard_input,
                         &mut self.parser,
+                        self.record,
                         &mut state.clock,
                         self.write_timeout,
                     )
@@ -822,7 +860,7 @@ async fn drive_process<Clock, Worker>(
     invocation: &AgentInvocation,
     started: &AgentStartCallback,
     process: LaunchedCodexProcess,
-    parser: CodexAppServerV1Parser,
+    (parser, record): (CodexAppServerV1Parser, &mut ConversationRecord),
     process_directives: mpsc::UnboundedReceiver<AgentProcessDirective>,
     result_validator: Option<AuthoritativeResultValidator<Clock, Worker>>,
     timing: ProcessTimingConfiguration<Clock>,
@@ -836,6 +874,7 @@ where
         invocation,
         started,
         parser,
+        record,
         result_validator,
         standard_input: Some(process.standard_input),
         cooperative_interrupts,
@@ -873,14 +912,20 @@ where
     .await
 }
 
+/// Finishing the record syncs its files, so it runs off the executor.
+async fn finish_record(record: ConversationRecord) {
+    let _ = tokio::task::spawn_blocking(move || record.finish()).await;
+}
+
 async fn begin_cooperative_interrupt<Clock: CoordinatorClock>(
     standard_input: &mut Option<UnixStream>,
     parser: &mut CodexAppServerV1Parser,
+    record: &mut ConversationRecord,
     clock: &mut Clock,
     write_timeout: Duration,
 ) -> Result<(), AgentFailureCause> {
     let active_turn = parser.request_turn_interrupt()?;
-    write_pending_frames(standard_input, parser, clock, write_timeout).await?;
+    write_pending_frames(standard_input, parser, record, clock, write_timeout).await?;
     if !active_turn {
         close_standard_input(standard_input).await.map_err(|()| {
             parser.failure_for(CodexAppServerV1RejectionReason::StandardInputCloseFailed)
@@ -895,11 +940,12 @@ async fn apply_result_progress<Clock: CoordinatorClock>(
     progress: Result<ParserProgress, AgentFailureCause>,
     standard_input: &mut Option<UnixStream>,
     parser: &mut CodexAppServerV1Parser,
+    record: &mut ConversationRecord,
     clock: &mut Clock,
     write_timeout: Duration,
 ) -> Result<(), AgentFailureCause> {
     let progress = progress?;
-    write_pending_frames(standard_input, parser, clock, write_timeout).await?;
+    write_pending_frames(standard_input, parser, record, clock, write_timeout).await?;
     if progress.close_standard_input {
         close_standard_input(standard_input).await.map_err(|()| {
             parser.failure_for(CodexAppServerV1RejectionReason::StandardInputCloseFailed)
@@ -920,6 +966,7 @@ async fn wait_for_result_settlement(wait: &mut Option<ResultSettlementWait>) {
 async fn write_pending_frames<Clock: CoordinatorClock>(
     standard_input: &mut Option<UnixStream>,
     parser: &mut CodexAppServerV1Parser,
+    record: &mut ConversationRecord,
     clock: &mut Clock,
     write_timeout: Duration,
 ) -> Result<(), AgentFailureCause> {
@@ -929,6 +976,7 @@ async fn write_pending_frames<Clock: CoordinatorClock>(
                 return Err(());
             };
             input.write_all(&frame).await.map_err(|_| ())?;
+            record.record_sent(&frame);
         }
         Ok(())
     };

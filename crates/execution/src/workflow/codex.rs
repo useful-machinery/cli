@@ -54,6 +54,7 @@ mod config_tests {
 
 pub(crate) mod adapter;
 mod input;
+mod record;
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};

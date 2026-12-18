@@ -3211,7 +3211,7 @@ fn codex_only_response_and_no_value_use_the_selected_production_dispatcher() {
             serde_json::from_slice(&fs::read(invocation.join("metadata.json")).unwrap()).unwrap();
         assert_eq!(metadata["profile"], "CodexAppServerV1");
         assert_eq!(metadata["codexVersion"], "0.147.0");
-        assert!(!invocation.join("session").exists());
+        assert!(invocation.join("session/conversations.json").is_file());
         if scenario == "response" {
             let status = isolated_command(&[
                 "workflow".to_owned(),

@@ -507,7 +507,7 @@ fn oversized_system_prompt_fails_before_the_app_server_launch() {
 }
 
 #[test]
-fn two_codex_steps_leave_distinct_diagnostics_and_no_native_session() {
+fn two_codex_steps_leave_distinct_diagnostics_with_conversation_records() {
     let codex = CodexStandIn::new(&CodexScript::response());
     let source = response_codex_agent_source().replace(
         "exports:\n",
@@ -547,7 +547,11 @@ exports:
             serde_json::from_reader(File::open(path.join("metadata.json")).unwrap()).unwrap();
         assert_eq!(metadata["profile"], "CodexAppServerV1");
         assert_eq!(metadata["codexVersion"], VERSION);
-        assert!(!path.join("session").exists());
+        assert_eq!(
+            metadata["conversationRecord"],
+            json!({"relativeDirectory": "session", "formatVersion": 1}),
+        );
+        assert!(path.join("session/conversations.json").is_file());
         steps.insert(metadata["stepId"].as_str().unwrap().to_owned());
     }
     assert_eq!(invocations.len(), 2);

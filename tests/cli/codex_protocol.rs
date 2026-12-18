@@ -11,6 +11,7 @@ use useful_test_support::watchdog::host_scaled_duration;
 use crate::CandidateCommand as _;
 use crate::codex_harness::{
     CodexFrame, CodexProtocol, CodexScript, CodexStandIn, LEAD_THREAD, TURN_ID, client_frames,
+    lead_thread_id,
 };
 use crate::harness::{RecordedLaunch, activity_observations, assert_exit, only_recorded_launch};
 use crate::workflow_run::{
@@ -376,6 +377,113 @@ fn json_frame(frame: &mut CodexFrame) -> &mut Value {
         panic!("fixture frame is not a JSON document");
     };
     value
+}
+
+#[test]
+fn sc_agentoutcome_6_a_finished_step_shows_what_its_builder_did_and_used() {
+    // SC-AGENTOUTCOME-6
+    const BUILDER_PROMPT: &str = "builder prompt sentinel";
+    const BUILDER_RESPONSE: &str = "builder response sentinel";
+    let run = Replay::activity([
+        lead_notification(
+            "item/agentMessage/delta",
+            json!({"itemId": "lead", "delta": "partial lead response"}),
+        ),
+        item(
+            "item/completed",
+            json!({
+                "id": "spawn",
+                "type": "collabAgentToolCall",
+                "prompt": BUILDER_PROMPT,
+                "receiverThreadIds": [CHILD],
+            }),
+        ),
+        lead_notification(
+            "thread/tokenUsage/updated",
+            json!({"tokenUsage": {"total": {
+                "inputTokens": 12, "cachedInputTokens": 6, "outputTokens": 4,
+                "reasoningOutputTokens": 2, "totalTokens": 16,
+            }}}),
+        ),
+        notification(
+            "thread/started",
+            json!({"thread": {"id": CHILD, "parentThreadId": LEAD_THREAD, "agentNickname": "builder"}}),
+        ),
+        notification(
+            "turn/started",
+            json!({"threadId": CHILD, "turn": {"id": "builder-turn", "status": "inProgress"}}),
+        ),
+        notification(
+            "item/completed",
+            json!({"threadId": CHILD, "turnId": "builder-turn", "item": {
+                "id": "builder-message", "type": "agentMessage", "text": BUILDER_RESPONSE,
+            }}),
+        ),
+        notification(
+            "thread/tokenUsage/updated",
+            json!({"threadId": CHILD, "turnId": "builder-turn", "tokenUsage": {"total": {
+                "inputTokens": 30, "cachedInputTokens": 10, "outputTokens": 8,
+                "reasoningOutputTokens": 4, "totalTokens": 38,
+            }}}),
+        ),
+        notification(
+            "turn/completed",
+            json!({"threadId": CHILD, "turn": {"id": "builder-turn", "status": "completed"}}),
+        ),
+    ]);
+
+    let session = run.diagnostic_directory().join("session");
+    let summary: Value =
+        serde_json::from_slice(&fs::read(session.join("conversations.json")).unwrap()).unwrap();
+    let [lead, child] = summary["conversations"].as_array().unwrap().as_slice() else {
+        panic!("expected two conversations: {summary}");
+    };
+    let lead_id = lead_thread_id(run.launch.process.pid);
+    assert_eq!(lead["threadId"], lead_id);
+    assert_eq!(lead["lead"], true);
+    assert_eq!(lead["tokenUsage"]["total"]["cachedInputTokens"], 6);
+    assert_eq!(child["threadId"], CHILD);
+    assert_eq!(child["lead"], false);
+    assert_eq!(child["parentThreadId"], lead_id);
+    assert_eq!(child["agentNickname"], "builder");
+    assert_eq!(child["tokenUsage"]["total"]["cachedInputTokens"], 10);
+
+    let stream = fs::read_to_string(session.join("stream.jsonl")).unwrap();
+    let entries: Vec<Value> = stream
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(entries.iter().all(Value::is_object));
+    let clients: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["from"] == "client")
+        .map(|entry| &entry["frame"])
+        .collect();
+    let [thread_start, turn_start] = clients.as_slice() else {
+        panic!("expected two requests: {clients:?}");
+    };
+    assert_eq!(thread_start["method"], "thread/start");
+    assert_eq!(turn_start["method"], "turn/start");
+    assert_eq!(turn_start["params"]["input"][0]["text"], "prompt");
+    assert!(entries.iter().any(|entry| {
+        entry["from"] == "server"
+            && entry["frame"]["params"]["threadId"] == CHILD
+            && entry["frame"]["params"]["item"]["text"] == BUILDER_RESPONSE
+    }));
+    assert!(entries.iter().any(|entry| {
+        entry["from"] == "server" && entry["frame"]["params"]["item"]["prompt"] == BUILDER_PROMPT
+    }));
+    for entry in &entries {
+        let frame = &entry["frame"];
+        assert!(
+            !frame["method"]
+                .as_str()
+                .is_some_and(|method| method.ends_with("delta"))
+        );
+        if entry["from"] == "server" && frame.get("method").is_none() {
+            assert!(!matches!(frame["id"].as_u64(), Some(1 | 2)));
+        }
+    }
 }
 
 #[test]

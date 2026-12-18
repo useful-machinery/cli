@@ -22,6 +22,8 @@ const CODEX_APP_SERVER_V1_DIRECTORY: &str = "codex-app-server-v1";
 const NATIVE_SESSION_DIRECTORY: &str = "session";
 const CLAUDE_CODE_TRANSCRIPT_FILE: &str = "transcript.jsonl";
 const CLAUDE_CODE_RESOURCES_DIRECTORY: &str = "resources";
+const CODEX_CONVERSATIONS_FILE: &str = "conversations.json";
+const CODEX_STREAM_FILE: &str = "stream.jsonl";
 const METADATA_FILE: &str = "metadata.json";
 const PROTOCOL_REJECTION_FILE: &str = "protocol-rejection.json";
 const MAXIMUM_PROTOCOL_REJECTION_BYTES: usize = 64 * 1024;
@@ -76,6 +78,7 @@ pub(crate) struct AgentDiagnosticSession {
     directory_handle: Arc<OwnedFd>,
     pi_native_session: Option<PiNativeDiagnosticSession>,
     claude_code_native_session: Option<ClaudeCodeNativeDiagnosticSession>,
+    codex_conversation_record: Option<CodexConversationDiagnosticSession>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +93,12 @@ struct ClaudeCodeNativeDiagnosticSession {
     directory_handle: Arc<OwnedFd>,
     resources_directory_handle: Arc<OwnedFd>,
     session_id: Arc<str>,
+}
+
+#[derive(Clone, Debug)]
+struct CodexConversationDiagnosticSession {
+    directory: PathBuf,
+    directory_handle: Arc<OwnedFd>,
 }
 
 impl AgentCompatibilityProfile {
@@ -289,6 +298,20 @@ impl AgentDiagnosticSessionStore {
             AgentCompatibilityProfile::CodexAppServerV1 => (None, None),
         };
 
+        let codex_conversation_record = if profile == AgentCompatibilityProfile::CodexAppServerV1 {
+            create_native_session()
+                .and_then(|(directory, directory_handle)| {
+                    sync_directory(&directory_handle)?;
+                    Ok(CodexConversationDiagnosticSession {
+                        directory,
+                        directory_handle: Arc::new(directory_handle),
+                    })
+                })
+                .ok()
+        } else {
+            None
+        };
+
         if let Some(owner) = &self.local_owner {
             let bytes = metadata_bytes(owner, identity, profile, harness_version)?;
             write_immutable_file(invocation, METADATA_FILE, &bytes)?;
@@ -312,6 +335,7 @@ impl AgentDiagnosticSessionStore {
             ),
             pi_native_session,
             claude_code_native_session,
+            codex_conversation_record,
         };
         session.verify_path_binding()?;
         match profile {
@@ -369,7 +393,11 @@ fn metadata_bytes(
             "stepId": identity.step(),
             "invocationId": identity.invocation().transition_sequence.get(),
             "profile": "CodexAppServerV1",
-            "codexVersion": harness_version
+            "codexVersion": harness_version,
+            "conversationRecord": {
+                "relativeDirectory": NATIVE_SESSION_DIRECTORY,
+                "formatVersion": 1
+            }
         }),
     };
     let mut bytes = serde_json::to_vec_pretty(&metadata)
@@ -413,6 +441,43 @@ impl AgentDiagnosticSession {
 
     pub(crate) fn verify_path_binding(&self) -> Result<(), AgentDiagnosticSessionError> {
         verify_directory_binding(&self.directory, self.directory_handle.as_ref())
+    }
+
+    pub(crate) fn open_codex_conversation_stream(
+        &self,
+    ) -> Result<File, AgentDiagnosticSessionError> {
+        let directory = self.codex_conversation_record_directory()?;
+        let descriptor = openat(
+            directory,
+            CODEX_STREAM_FILE,
+            OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|error| AgentDiagnosticSessionError::at("diagnostic I/O", error))?;
+        Ok(File::from(descriptor))
+    }
+
+    pub(crate) fn retain_codex_conversations(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(), AgentDiagnosticSessionError> {
+        let directory = self.codex_conversation_record_directory()?;
+        write_immutable_file(directory, CODEX_CONVERSATIONS_FILE, bytes)?;
+        sync_directory(directory)
+    }
+
+    fn codex_conversation_record_directory(&self) -> Result<&OwnedFd, AgentDiagnosticSessionError> {
+        let record = self
+            .codex_conversation_record
+            .as_ref()
+            .ok_or(AgentDiagnosticSessionError::invalid("diagnostic session"))?;
+        verify_directory_binding(&record.directory, record.directory_handle.as_ref())?;
+        Ok(record.directory_handle.as_ref())
     }
 
     pub(crate) fn retain_claude_code_permission_mode(
@@ -511,6 +576,7 @@ impl AgentDiagnosticSession {
                 directory: native_session_directory,
             }),
             claude_code_native_session: None,
+            codex_conversation_record: None,
         }
     }
 
@@ -537,21 +603,30 @@ impl AgentDiagnosticSession {
                 directory: native_session_directory,
                 session_id: Arc::from(FIXTURE_CLAUDE_CODE_SESSION_ID),
             }),
+            codex_conversation_record: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn codex_fixture(directory: PathBuf) -> Self {
-        std::fs::create_dir_all(&directory).unwrap();
+        let record_directory = directory.join(NATIVE_SESSION_DIRECTORY);
+        std::fs::create_dir_all(&record_directory).unwrap();
         let directory_handle = Arc::new(
             open_directory_path(&directory)
                 .expect("the Codex diagnostic-session fixture must be openable"),
         );
+        let record_handle = open_directory_path(&record_directory)
+            .expect("the Codex conversation record fixture must be openable");
+        fchmod(&record_handle, Mode::RWXU).unwrap();
         Self {
             directory_handle,
             directory,
             pi_native_session: None,
             claude_code_native_session: None,
+            codex_conversation_record: Some(CodexConversationDiagnosticSession {
+                directory: record_directory,
+                directory_handle: Arc::new(record_handle),
+            }),
         }
     }
 }
@@ -941,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_diagnostics_retain_invocation_metadata_without_native_session_artifacts() {
+    fn codex_diagnostics_allocate_a_private_conversation_record_directory() {
         let temporary = tempfile::tempdir().unwrap();
         let (_, store) = diagnostic_store(&temporary);
         let identity = invocation_identity();
@@ -970,9 +1045,11 @@ mod tests {
 
         assert_ne!(first.directory(), second.directory());
         assert_ne!(first.directory(), retried.directory());
-        assert_eq!(std::fs::read_dir(first.directory()).unwrap().count(), 1);
-        // Keep Codex's complete no-native-session metadata explicit so profile fields
-        // remain reviewable without coupling this fixture to Pi's native-session shape.
+        assert_eq!(std::fs::read_dir(first.directory()).unwrap().count(), 2);
+        let record_directory = first.directory().join("session");
+        let record_metadata = std::fs::metadata(record_directory).unwrap();
+        assert!(record_metadata.is_dir());
+        assert_eq!(record_metadata.permissions().mode() & 0o777, 0o700);
         let metadata: serde_json::Value =
             serde_json::from_slice(&std::fs::read(first.directory().join(METADATA_FILE)).unwrap())
                 .unwrap();
@@ -985,7 +1062,8 @@ mod tests {
                 "stepId": "agent-step",
                 "invocationId": 0,
                 "profile": "CodexAppServerV1",
-                "codexVersion": "0.147.23"
+                "codexVersion": "0.147.23",
+                "conversationRecord": {"relativeDirectory": "session", "formatVersion": 1}
             })
         );
         assert!(metadata.get("environment").is_none());
