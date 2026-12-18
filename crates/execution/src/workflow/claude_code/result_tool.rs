@@ -2,7 +2,8 @@
 //! server `useful_workflow_result` that Claude Code starts from the invocation's `--mcp-config`
 //! file. It serves the one tool `submit` and relays each call to the invocation's result
 //! channel, where the adapter judges it. It holds no state of its own, so a Claude Code that
-//! starts it again loses nothing.
+//! starts it again loses nothing. A second worker role runs the step's Stop hook and relays
+//! whether the agent is idle.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU64;
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -19,6 +21,7 @@ use crate::workflow::agent_result_socket::ResultSocketResponse;
 
 pub(super) const ROLE_ENVIRONMENT: &str = "USEFUL_INTERNAL_RESULT_TOOL_WORKER";
 pub(super) const ROLE_VALUE: &str = "claude-code-result-tool";
+pub(super) const STOP_CHECK_ROLE_ARGUMENT: &str = "--internal-claude-code-stop-check";
 pub(super) const SOCKET_ENVIRONMENT: &str = "USEFUL_INTERNAL_RESULT_TOOL_SOCKET";
 pub(super) const SERVER_NAME: &str = "useful_workflow_result";
 pub(super) const TOOL_NAME: &str = "submit";
@@ -52,23 +55,26 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 
-/// What the relay asks the result channel: a hello when Claude Code initializes it, or a
-/// submission carrying a `tools/call`'s arguments verbatim.
+/// The relay sends a hello and carries each `tools/call`'s arguments verbatim. The Stop hook
+/// sends only whether the agent is idle.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum ResultChannelRequest {
     Hello,
     Submission { arguments: Value },
+    StopCheck { idle: bool },
 }
 
-/// The result channel's answer: the hello is recorded, the submission is accepted, rejected
-/// with feedback, or the channel failed with a closed cause.
+/// The result channel records the hello, judges the submission or decides whether to ask
+/// for a missing result.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum ResultChannelAnswer {
     Ready,
     Accepted,
     Rejected { feedback: String },
+    Ask,
+    Proceed,
     Failed { cause: ResultChannelFailure },
 }
 
@@ -108,14 +114,28 @@ pub(super) fn tool_definition() -> Value {
     })
 }
 
-/// Whether this process was launched as the Claude Code result tool. Asking also records that
-/// the executable dispatches the worker roles, as the other roles' do.
+pub(super) fn result_tool_name() -> String {
+    format!("mcp__{SERVER_NAME}__{TOOL_NAME}")
+}
+
+/// Whether this process was launched as the Claude Code relay or Stop hook. Asking also
+/// records that the executable dispatches the worker roles, as the other roles' do.
 pub fn internal_worker_requested() -> bool {
     crate::process::record_internal_worker_dispatch();
-    std::env::var(ROLE_ENVIRONMENT).as_deref() == Ok(ROLE_VALUE)
+    stop_check_requested() || std::env::var(ROLE_ENVIRONMENT).as_deref() == Ok(ROLE_VALUE)
 }
 
 pub fn run_internal_worker() -> ExecutionOutcome {
+    if stop_check_requested() {
+        if let Some(socket) = std::env::args_os().nth(2) {
+            check_stop(
+                &PathBuf::from(socket),
+                io::stdin().lock(),
+                &mut io::stdout().lock(),
+            );
+        }
+        return ExecutionOutcome::Succeeded;
+    }
     let socket = std::env::var_os(SOCKET_ENVIRONMENT).map(PathBuf::from);
     match serve(io::stdin(), &mut io::stdout().lock(), socket) {
         Ok(()) => ExecutionOutcome::Succeeded,
@@ -123,6 +143,52 @@ pub fn run_internal_worker() -> ExecutionOutcome {
             let _ = writeln!(io::stderr(), "useful result tool: {failure}");
             ExecutionOutcome::Failed
         }
+    }
+}
+
+fn stop_check_requested() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == STOP_CHECK_ROLE_ARGUMENT)
+}
+
+#[derive(Deserialize)]
+struct StopHookInput {
+    background_tasks: Vec<IgnoredAny>,
+    session_crons: Vec<IgnoredAny>,
+}
+
+fn stop_check_is_idle(input: impl Read) -> bool {
+    let maximum = MAXIMUM_REQUEST_FRAME_BYTES.get();
+    let mut bytes = Vec::new();
+    let Ok(length) = input.take(maximum + 1).read_to_end(&mut bytes) else {
+        return false;
+    };
+    if u64::try_from(length).unwrap_or(u64::MAX) > maximum
+        || bytes
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+    {
+        return false;
+    }
+    serde_json::from_slice::<StopHookInput>(&bytes)
+        .is_ok_and(|input| input.background_tasks.is_empty() && input.session_crons.is_empty())
+}
+
+fn check_stop(socket: &Path, input: impl Read, output: &mut impl Write) {
+    let idle = stop_check_is_idle(input);
+    if matches!(
+        exchange_with_channel(socket, &ResultChannelRequest::StopCheck { idle }),
+        Ok(ResultChannelAnswer::Ask),
+    ) {
+        let tool = result_tool_name();
+        let reason = format!(
+            "This turn ended without an accepted result for the step. Submit the result for \
+             the work already done with `{tool}`. Do not redo the work."
+        );
+        let _ = write_message(output, &json!({"decision": "block", "reason": reason}));
     }
 }
 
@@ -527,11 +593,17 @@ mod tests {
     use std::fs;
     use std::num::NonZeroU64;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    use std::process::Stdio;
     use std::sync::Arc;
     use std::time::Duration;
 
     use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixListener;
+    use tokio::process::{Child, Command};
     use useful_test_support::mcp::{MCP_PROTOCOL_VERSION, McpServerProcess, tool_answer};
+    use useful_test_support::watchdog::{FIXTURE_WAIT_BASE, host_scaled_watchdog};
 
     use super::super::result_channel::{
         PreparedResultChannel, ResultChannelEvent, ResultSubmissions, SubmissionJudgement,
@@ -543,6 +615,80 @@ mod tests {
     use crate::workflow::test_support::{InlineValidationWorker, PendingClock};
 
     const FEEDBACK_BYTES: NonZeroU64 = NonZeroU64::new(8 * 1024).unwrap();
+
+    async fn spawn_stop_check(socket: &Path, input: &[u8]) -> Child {
+        let mut child = Command::new(crate::process::internal_worker_executable().unwrap())
+            .arg("--internal-claude-code-stop-check")
+            .arg(socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).await.unwrap();
+        child
+    }
+
+    #[tokio::test]
+    async fn stop_check_sends_only_the_idle_fact() {
+        host_scaled_watchdog("Claude Code Stop hook request", FIXTURE_WAIT_BASE, async {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("stop.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            for (input, idle) in [
+                (r#"{"background_tasks":[],"session_crons":[],"last_assistant_message":"private"}"#, true),
+                (r#"{"background_tasks":[{"type":"shell","command":"private"}],"session_crons":[]}"#, false),
+                (r#"{"background_tasks":[],"session_crons":[{}]}"#, false),
+                (r#"{"background_tasks":[]}"#, false),
+                (r#"{"session_crons":[]}"#, false),
+                (r#"{"background_tasks":{},"session_crons":[]}"#, false),
+                ("[[],[]]", false),
+                ("unreadable", false),
+            ] {
+                let mut child = spawn_stop_check(&socket, input.as_bytes()).await;
+                let (mut stream, _) = tokio::select! {
+                    connection = listener.accept() => connection.unwrap(),
+                    status = child.wait() => panic!("the Stop hook exited before sending a request: {status:?}"),
+                };
+                let length = stream.read_u32().await.unwrap();
+                let mut payload = vec![0; usize::try_from(length).unwrap()];
+                stream.read_exact(&mut payload).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&payload).unwrap(),
+                    json!({"kind": "stop_check", "idle": idle}),
+                );
+
+                let answer = br#"{"kind":"proceed"}"#;
+                stream.write_u32(u32::try_from(answer.len()).unwrap()).await.unwrap();
+                stream.write_all(answer).await.unwrap();
+                let output = child.wait_with_output().await.unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(output.stdout.is_empty(), "{output:?}");
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn stop_check_silently_proceeds_when_the_socket_is_absent() {
+        host_scaled_watchdog(
+            "Claude Code Stop hook without a socket",
+            FIXTURE_WAIT_BASE,
+            async {
+                let directory = tempfile::tempdir().unwrap();
+                let child = spawn_stop_check(
+                    &directory.path().join("absent.sock"),
+                    br#"{"background_tasks":[],"session_crons":[]}"#,
+                )
+                .await;
+                let output = child.wait_with_output().await.unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(output.stdout.is_empty(), "{output:?}");
+                assert!(output.stderr.is_empty(), "{output:?}");
+            },
+        )
+        .await;
+    }
 
     type Validator = AuthoritativeResultValidator<PendingClock, InlineValidationWorker>;
 

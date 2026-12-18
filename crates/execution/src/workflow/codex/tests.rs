@@ -285,6 +285,69 @@ fn turn_completed(items: Vec<Value>, status: &str) -> Value {
     })
 }
 
+fn start_follow_up(parser: &mut CodexAppServerV1Parser, request_id: u64, turn_id: &str) {
+    let request = take_json(parser);
+    assert_eq!(request["id"], request_id);
+    assert_eq!(request["method"], "turn/start");
+    assert_eq!(request["params"]["threadId"], THREAD_ID);
+    assert_eq!(request["params"]["outputSchema"], weak_json_schema());
+    let input = request["params"]["input"].as_array().unwrap();
+    let [text] = input.as_slice() else {
+        panic!("expected one text input: {input:?}");
+    };
+    assert_eq!(text["type"], "text");
+    assert!(!text["text"].as_str().unwrap().is_empty());
+    assert!(parser.take_outbound().is_none());
+
+    let turn = json!({"id": turn_id, "items": [], "status": "inProgress"});
+    feed(parser, json!({"id": request_id, "result": {"turn": turn}})).unwrap();
+    let (progress, _) = feed(
+        parser,
+        json!({"method": "turn/started", "params": {"threadId": THREAD_ID, "turn": turn}}),
+    )
+    .unwrap();
+    assert_eq!(progress, ParserProgress::default());
+}
+
+fn complete_result_turn(
+    parser: &mut CodexAppServerV1Parser,
+    turn_id: &str,
+    result: Option<Value>,
+) -> (ParserProgress, Vec<AgentObservation>) {
+    if let Some(result) = result {
+        let mut completed =
+            item_completed("result", &result_envelope(result), json!("final_answer"));
+        completed["params"]["turnId"] = json!(turn_id);
+        feed(parser, completed).unwrap();
+    }
+    let mut completed = turn_completed(vec![], "completed");
+    completed["params"]["turn"]["id"] = json!(turn_id);
+    feed(parser, completed).unwrap()
+}
+
+fn assert_ask_without_a_result_ends_missing(parser: &mut CodexAppServerV1Parser) {
+    start_follow_up(parser, 6, "turn-2");
+    let (progress, _) = complete_result_turn(parser, "turn-2", None);
+    assert!(progress.close_standard_input);
+    assert!(parser.take_outbound().is_none());
+    assert_eq!(
+        parser.finish(true),
+        AgentOutcome::Failed(AgentFailureCause::MissingResult.into()),
+    );
+}
+
+fn assert_seven_is_accepted(parser: &mut CodexAppServerV1Parser) {
+    let candidate = parser.take_result_candidate().unwrap();
+    assert_eq!(*candidate, json!(7));
+    let result = CapturedJson::fixture(candidate);
+    let progress = parser.accept_result(result.clone()).unwrap();
+    assert!(progress.close_standard_input);
+    assert_eq!(
+        parser.finish(true),
+        AgentOutcome::Completed(CompletedAgentInvocation::Result(result)),
+    );
+}
+
 fn turn_completed_with_items_view(items: Vec<Value>, status: &str, items_view: &str) -> Value {
     let mut completed = turn_completed(items, status);
     completed["params"]["turn"]["itemsView"] = json!(items_view);
@@ -1007,10 +1070,7 @@ fn a_thread_other_than_the_leads_decides_nothing_announced_or_not() {
 
     let mut missing = parser.clone();
     feed(&mut missing, turn_completed(vec![], "completed")).unwrap();
-    assert_eq!(
-        missing.finish(true),
-        AgentOutcome::Failed(AgentFailureCause::MissingResult.into())
-    );
+    assert_ask_without_a_result_ends_missing(&mut missing);
     let mut failed = parser.clone();
     let mut terminal = turn_completed(vec![], "failed");
     terminal["params"]["turn"]["error"] = json!({"message": "lead failed"});
@@ -1088,10 +1148,7 @@ fn a_delegated_codex_thread_cannot_settle_the_leads_turn() {
     spawn["params"]["item"]["receiverThreadIds"] = json!([]);
     feed(&mut unmatched, spawn.clone()).unwrap();
     feed(&mut unmatched, turn_completed(vec![], "completed")).unwrap();
-    assert_eq!(
-        unmatched.finish(true),
-        AgentOutcome::Failed(AgentFailureCause::MissingResult.into())
-    );
+    assert_ask_without_a_result_ends_missing(&mut unmatched);
     spawn["params"]["item"]["receiverThreadIds"] = json!([CHILD]);
     feed(&mut parser, spawn).unwrap();
 
@@ -1263,10 +1320,7 @@ fn partial_answers_have_no_response_or_result_authority() {
                 }
                 (AgentValueKind::Result, false) => {
                     assert!(parser.take_result_candidate().is_none());
-                    assert_eq!(
-                        parser.finish(true),
-                        AgentOutcome::Failed(AgentFailureCause::MissingResult.into()),
-                    );
+                    assert_ask_without_a_result_ends_missing(&mut parser);
                 }
                 _ => panic!("only response and result modes are exercised"),
             }
@@ -1469,10 +1523,7 @@ fn async_delivery_is_observable_but_has_no_response_or_result_authority() {
         turn_completed(vec![async_item("not a result envelope")], "completed"),
     )
     .unwrap();
-    assert_eq!(
-        missing.finish(true),
-        AgentOutcome::Failed(AgentFailureCause::MissingResult.into())
-    );
+    assert_ask_without_a_result_ends_missing(&mut missing);
 }
 
 #[test]
@@ -1885,10 +1936,7 @@ fn candidate_additive_events_are_bounded_nonsettling_observations() {
     ));
     assert!(result.take_result_candidate().is_none());
     feed(&mut result, turn_completed(vec![], "completed")).unwrap();
-    assert_eq!(
-        result.finish(true),
-        AgentOutcome::Failed(AgentFailureCause::MissingResult.into()),
-    );
+    assert_ask_without_a_result_ends_missing(&mut result);
 
     for event in [
         json!({
@@ -2225,7 +2273,7 @@ fn absent_empty_oversized_delta_only_and_failed_outputs_never_commit() {
 }
 
 #[test]
-fn malformed_or_ambiguous_submissions_get_a_correction_but_absent_submissions_end() {
+fn malformed_or_ambiguous_submissions_get_a_correction() {
     for text in [
         "not-json",
         "```json\n{\"result\":\"1\"}\n```",
@@ -2271,14 +2319,81 @@ fn malformed_or_ambiguous_submissions_get_a_correction_but_absent_submissions_en
     feed(&mut duplicate, turn_completed(items, "completed")).unwrap();
     assert!(duplicate.take_result_candidate().is_none());
     assert_eq!(take_json(&mut duplicate)["method"], "turn/start");
+}
 
-    let mut missing = running_parser(AgentValueKind::Result, 1024);
-    let (progress, _) = feed(&mut missing, turn_completed(vec![], "completed")).unwrap();
-    assert!(progress.close_standard_input);
-    assert_eq!(
-        missing.finish(true),
-        AgentOutcome::Failed(AgentFailureCause::MissingResult.into()),
-    );
+#[test]
+fn a_completed_turn_without_a_result_queues_one_same_thread_ask() {
+    for answer in [false, true] {
+        let mut parser = running_parser(AgentValueKind::Result, 1024);
+        let (progress, observations) = complete_result_turn(&mut parser, "turn-1", None);
+        assert!(!progress.close_standard_input);
+        assert!(parser.take_result_candidate().is_none());
+        assert_eq!(
+            observations
+                .iter()
+                .filter(|observation| matches!(observation, AgentObservation::Diagnostic { .. }))
+                .count(),
+            1,
+        );
+        assert!(
+            !observations
+                .iter()
+                .any(|observation| matches!(observation, AgentObservation::ValueRejected { .. }))
+        );
+        if answer {
+            start_follow_up(&mut parser, 6, "turn-2");
+            complete_result_turn(&mut parser, "turn-2", Some(json!(7)));
+            assert_seven_is_accepted(&mut parser);
+        } else {
+            assert_ask_without_a_result_ends_missing(&mut parser);
+        }
+    }
+}
+
+#[test]
+fn a_missing_result_ask_can_be_followed_by_a_correction() {
+    let mut parser = running_parser(AgentValueKind::Result, 1024);
+    let (progress, _) = complete_result_turn(&mut parser, "turn-1", None);
+    assert!(!progress.close_standard_input);
+    start_follow_up(&mut parser, 6, "turn-2");
+    complete_result_turn(&mut parser, "turn-2", Some(json!(0)));
+    assert_eq!(parser.take_result_candidate().as_deref(), Some(&json!(0)));
+    let progress = parser
+        .reject_result(
+            ResultReturned::SchemaRejected,
+            Arc::from("result must be positive"),
+        )
+        .unwrap();
+    assert!(!progress.close_standard_input);
+    start_follow_up(&mut parser, 7, "turn-3");
+    let (progress, observations) = complete_result_turn(&mut parser, "turn-1", None);
+    assert_eq!(progress, ParserProgress::default());
+    assert!(matches!(
+        observations.as_slice(),
+        [AgentObservation::UnrecognizedHarnessEvent { .. }]
+    ));
+    complete_result_turn(&mut parser, "turn-3", Some(json!(7)));
+    assert_seven_is_accepted(&mut parser);
+}
+
+#[test]
+fn a_correction_can_be_followed_by_a_missing_result_ask() {
+    let mut parser = running_parser(AgentValueKind::Result, 1024);
+    complete_result_turn(&mut parser, "turn-1", Some(json!(0)));
+    assert_eq!(parser.take_result_candidate().as_deref(), Some(&json!(0)));
+    let progress = parser
+        .reject_result(
+            ResultReturned::SchemaRejected,
+            Arc::from("result must be positive"),
+        )
+        .unwrap();
+    assert!(!progress.close_standard_input);
+    start_follow_up(&mut parser, 6, "turn-2");
+    let (progress, _) = complete_result_turn(&mut parser, "turn-2", None);
+    assert!(!progress.close_standard_input);
+    start_follow_up(&mut parser, 7, "turn-3");
+    complete_result_turn(&mut parser, "turn-3", Some(json!(7)));
+    assert_seven_is_accepted(&mut parser);
 }
 
 #[test]
@@ -2335,7 +2450,10 @@ fn one_rejection_queues_one_same_thread_correction_then_exhausts() {
             &json!(value)
         );
         let progress = parser
-            .reject_result(Arc::from("bounded authoritative feedback"))
+            .reject_result(
+                ResultReturned::SchemaRejected,
+                Arc::from("bounded authoritative feedback"),
+            )
             .unwrap();
         if id == "first" {
             assert!(!progress.close_standard_input);
@@ -2407,7 +2525,7 @@ fn schema_rejection_correction_identifies_the_inner_weak_envelope_value() {
     assert_eq!(parser.take_result_candidate().unwrap().as_ref(), &invalid);
 
     parser
-        .reject_result(Arc::from(
+        .reject_result(ResultReturned::SchemaRejected, Arc::from(
             "Result rejected by the workflow schema:\n1. instance /findings/0 violates `type` at schema /properties/findings/items/type\n2. instance $ violates `additionalProperties` at schema /additionalProperties\n",
         ))
         .unwrap();
@@ -2441,7 +2559,9 @@ fn rejected_correction_turn_remains_a_post_start_protocol_failure() {
     )
     .unwrap();
     parser.take_result_candidate().unwrap();
-    parser.reject_result(Arc::from("feedback")).unwrap();
+    parser
+        .reject_result(ResultReturned::SchemaRejected, Arc::from("feedback"))
+        .unwrap();
     assert_eq!(take_json(&mut parser)["id"], 6);
     assert_eq!(
         feed(
@@ -2659,10 +2779,7 @@ fn a_summary_without_a_streamed_message_has_no_authority() {
         turn_completed(vec![summary.clone(), summary], "completed"),
     )
     .unwrap();
-    assert_eq!(
-        parser.finish(true),
-        AgentOutcome::Failed(AgentFailureCause::MissingResult.into())
-    );
+    assert_ask_without_a_result_ends_missing(&mut parser);
 }
 
 #[test]
@@ -3553,7 +3670,9 @@ fn deciding_notifications_on_the_leads_thread_are_read_strictly() {
         assert_eq!(parser.pending_result_candidate.as_deref(), Some(&json!(7)));
     }
     parser.take_result_candidate().unwrap();
-    parser.reject_result(Arc::from("try again")).unwrap();
+    parser
+        .reject_result(ResultReturned::SchemaRejected, Arc::from("try again"))
+        .unwrap();
     for frame in [terminal, error, message] {
         feed(&mut parser, frame).unwrap();
         assert_eq!(parser.state, SetupState::TurnStart);

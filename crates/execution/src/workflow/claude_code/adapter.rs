@@ -293,6 +293,7 @@ pub(super) fn prepare_launch<Clock: CoordinatorClock>(
             configuration.effort.as_str(),
             &session_id,
             system_prompt_file.path(),
+            channel.settings_path(),
             channel.configuration_path(),
         ),
         None => normal_mode_arguments(
@@ -992,17 +993,24 @@ where
         let mut observations = Vec::new();
         self.reader
             .finish(|observation| observations.push(observation));
-        let accepted = self
-            .result_tool
-            .as_ref()
-            .and_then(|tool| tool.submissions.accepted().cloned());
-        if let Some(tool) = self.result_tool.take()
-            && let Err(error) = tool.channel.shutdown().await
+        let submissions = if let Some(ResultTool {
+            channel,
+            submissions,
+            ..
+        }) = self.result_tool.take()
         {
-            observations.push(warning(format!(
-                "the result tool's socket could not be removed: {error}"
-            )));
-        }
+            if let Err(error) = channel.shutdown().await {
+                observations.push(warning(format!(
+                    "the result tool's socket could not be removed: {error}"
+                )));
+            }
+            Some(submissions)
+        } else {
+            None
+        };
+        let accepted = submissions
+            .as_ref()
+            .and_then(|submissions| submissions.accepted().cloned());
         if state.wait_failed || !supervisor_quiesced {
             self.failure
                 .get_or_insert(AgentFailureCause::HarnessProtocolFailed);
@@ -1041,7 +1049,7 @@ where
                 self.reader.deciding_result().cloned(),
             ),
         };
-        decide(StepFacts {
+        let outcome = decide(StepFacts {
             cancellation: state.cancelled,
             own_failure: self.failure,
             started,
@@ -1049,7 +1057,15 @@ where
             deciding_result,
             accepted,
             ending,
-        })
+        });
+        if let Some(submissions) = submissions {
+            let record = submissions.into_record(&outcome);
+            // The write syncs the file and its directory, so it runs off the executor.
+            let session = self.invocation.diagnostic_session().clone();
+            let _ =
+                tokio::task::spawn_blocking(move || session.retain_result_record(&record)).await;
+        }
+        outcome
     }
 }
 
@@ -1137,8 +1153,8 @@ where
         agent_process_driver::signal_interrupt(state.process_group);
     }
 
-    /// A hello is answered; a submission is judged and answered. Both restart
-    /// the quiet bound.
+    /// A hello is answered; a submission or a stop check is judged and answered. Each
+    /// restarts the quiet bound.
     async fn on_channel_event(
         &mut self,
         event: ResultChannelEvent,

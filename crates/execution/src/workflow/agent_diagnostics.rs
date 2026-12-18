@@ -14,6 +14,7 @@ use super::agent::{
     AgentProtocolRejectionDiagnostic,
 };
 use super::private_staging::{open_directory_path, remove_open_tree_at};
+use super::result_record::ResultRecord;
 
 const DIAGNOSTICS_DIRECTORY: &str = "diagnostics";
 const PI_JSON_V1_DIRECTORY: &str = "pi-json-v1";
@@ -504,6 +505,20 @@ impl AgentDiagnosticSession {
         {
             let _ = self.retain_protocol_rejection(rejection);
         }
+    }
+
+    pub(super) fn retain_result_record(
+        &self,
+        record: &ResultRecord,
+    ) -> Result<(), AgentDiagnosticSessionError> {
+        self.verify_path_binding()?;
+        let mut bytes = serde_json::to_vec_pretty(record)
+            .map_err(|error| AgentDiagnosticSessionError::at("diagnostic I/O", error))?;
+        bytes.push(b'\n');
+        fchmod(self.directory_handle.as_ref(), Mode::RWXU)
+            .map_err(|error| AgentDiagnosticSessionError::at("diagnostic I/O", error))?;
+        write_immutable_file(self.directory_handle.as_ref(), "result-record.json", &bytes)?;
+        sync_directory(self.directory_handle.as_ref())
     }
 
     /// Writes the diagnostic's members.

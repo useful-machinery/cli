@@ -727,9 +727,10 @@ where
                     None
                 }
                 ResultValidationOutcome::Decided(ResultValidationDecision::Rejected {
+                    reason,
                     feedback,
                 }) => {
-                    let progress = self.parser.reject_result(feedback);
+                    let progress = self.parser.reject_result(reason.into(), feedback);
                     Some((progress, self.parser.take_observations(), false))
                 }
                 ResultValidationOutcome::Decided(ResultValidationDecision::Valid(result)) => {
@@ -835,6 +836,12 @@ where
                     .failure_for(CodexAppServerV1RejectionReason::ProcessWaitFailed),
             )
         };
+        if let Some(record) = self.parser.take_result_record(&outcome) {
+            // The write syncs the file and its directory, so it runs off the executor.
+            let session = self.invocation.diagnostic_session().clone();
+            let _ =
+                tokio::task::spawn_blocking(move || session.retain_result_record(&record)).await;
+        }
         self.parser.prepare_completion_rejection();
         let protocol_rejection = self.parser.protocol_rejection();
         match outcome {

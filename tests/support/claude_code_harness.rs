@@ -3,7 +3,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,7 @@ pub(super) struct ClaudeCodeScript {
     pub(super) initialize_result_relay: bool,
     /// Requests after the init frame. Each group uses a freshly initialized relay.
     pub(super) result_tool_sessions: Vec<Vec<McpRequest>>,
+    pub(super) check_stop_before_and_after_submissions: bool,
     pub(super) write_transcript: bool,
     pub(super) capture_attachment_paths: bool,
     #[cfg(target_os = "linux")]
@@ -120,6 +121,7 @@ impl ClaudeCodeScript {
             exit_code: 0,
             initialize_result_relay: true,
             result_tool_sessions: Vec::new(),
+            check_stop_before_and_after_submissions: false,
             write_transcript: true,
             capture_attachment_paths: false,
             #[cfg(target_os = "linux")]
@@ -444,6 +446,36 @@ pub(super) fn recorded_mcp_replies(launch: &RecordedLaunch) -> Vec<Vec<Value>> {
     serde_json::from_slice(&fs::read(launch.directory.join("mcp-replies.json")).unwrap()).unwrap()
 }
 
+pub(super) fn recorded_stop_checks(launch: &RecordedLaunch) -> Vec<Value> {
+    serde_json::from_reader(File::open(launch.directory.join("stop-checks.json")).unwrap()).unwrap()
+}
+
+fn check_idle_stop(settings: &Path) -> Value {
+    let settings: Value = serde_json::from_reader(File::open(settings).unwrap()).unwrap();
+    let hook = &settings["hooks"]["Stop"][0]["hooks"][0];
+    let mut child = Command::new(hook["command"].as_str().unwrap())
+        .args(
+            hook["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = json!({"hook_event_name": "Stop", "background_tasks": [], "session_crons": []});
+    serde_json::to_writer(child.stdin.take().unwrap(), &input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    if output.stdout.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
 fn initialize_result_relay(config: &Path) -> (McpServerProcess, Value) {
     let mut relay = McpServerProcess::start(config).unwrap();
     let initialized = relay.initialize().unwrap();
@@ -515,6 +547,10 @@ fn claude_code_stand_in() {
     snapshot_file(&launch, &prompt, "system-prompt");
     record_native_session(&launch, session, script.write_transcript);
     let config = argument(&launch, "--mcp-config");
+    let settings = argument(&launch, "--settings");
+    if let Some(settings) = &settings {
+        snapshot_file(&launch, settings, "settings.json");
+    }
     let mut relay = config.as_deref().and_then(|config| {
         snapshot_file(&launch, config, "mcp-config.json");
         script
@@ -524,15 +560,41 @@ fn claude_code_stand_in() {
     let remaining = if script.result_tool_sessions.is_empty() {
         frames
     } else {
-        let (init, remaining) = frames.split_once('\n').unwrap();
+        let (init, mut remaining) = frames.split_once('\n').unwrap();
         writeln!(stdout, "{init}").unwrap();
         stdout.flush().unwrap();
+        let stop_before = script.check_stop_before_and_after_submissions.then(|| {
+            writeln!(
+                stdout,
+                "{}",
+                json!({"type": "assistant", "message": {
+                        "id": "msg-before-stop", "type": "message", "role": "assistant",
+                        "content": [{"type": "text", "text": "finished working"}],
+                        "model": model.to_str().unwrap(),
+                    }, "parent_tool_use_id": null, "session_id": session}),
+            )
+            .unwrap();
+            stdout.flush().unwrap();
+            check_idle_stop(settings.as_deref().expect("launch supplies --settings"))
+        });
         record_mcp_sessions(
             &launch,
             config.as_deref().unwrap(),
             relay.take().unwrap(),
             script.result_tool_sessions,
         );
+        if let Some(stop_before) = stop_before {
+            let (response, result) = remaining.split_once('\n').unwrap();
+            writeln!(stdout, "{response}").unwrap();
+            stdout.flush().unwrap();
+            remaining = result;
+            let stop_after = check_idle_stop(settings.as_deref().unwrap());
+            serde_json::to_writer(
+                File::create(launch.directory.join("stop-checks.json")).unwrap(),
+                &[stop_before, stop_after],
+            )
+            .unwrap();
+        }
         #[cfg(target_os = "linux")]
         if let Some((containment, runtime)) = &containment
             && matches!(containment.phase, ClaudeCodePhase::AfterSubmission)

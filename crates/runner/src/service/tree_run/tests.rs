@@ -11897,6 +11897,7 @@ Options:
   --session-id <uuid> Use session
   --permission-mode <mode> Permission mode
   --setting-sources <sources> Setting sources
+  --settings <file-or-json> Load settings
   --model <model> Model
   --effort <level> Effort
   --bare Context via --append-system-prompt[-file]

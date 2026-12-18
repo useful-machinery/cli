@@ -20,7 +20,7 @@ use crate::workflow_run::{RunBundle, fixture_path_with_host_tools, isolated_comm
 
 pub(super) const VERSION: &str = "0.171.0";
 pub(super) const TURN_ID: &str = "turn-stand-in";
-pub(super) const CORRECTION_TURN_ID: &str = "turn-correction";
+pub(super) const FOLLOW_UP_TURN_ID: &str = "turn-follow-up";
 pub(super) const LEAD_THREAD: &str = "$lead-thread";
 #[cfg(target_os = "linux")]
 pub(super) const APPROVAL: &str = "item/commandExecution/requestApproval";
@@ -118,7 +118,7 @@ pub(super) struct CodexProtocol {
     pub(super) config: Vec<CodexFrame>,
     pub(super) thread: Vec<CodexFrame>,
     pub(super) turn: Vec<CodexFrame>,
-    pub(super) correction: Vec<CodexFrame>,
+    pub(super) follow_up: Vec<CodexFrame>,
     pub(super) stay_alive_after_eof: bool,
     #[cfg(target_os = "linux")]
     pub(super) containment: Option<CodexContainment>,
@@ -131,7 +131,7 @@ impl Default for CodexProtocol {
             config: vec![CodexFrame::Reply],
             thread: vec![CodexFrame::Reply, CodexFrame::ThreadStarted(None)],
             turn: vec![CodexFrame::Reply, CodexFrame::TurnStarted],
-            correction: Vec::new(),
+            follow_up: Vec::new(),
             stay_alive_after_eof: false,
             #[cfg(target_os = "linux")]
             containment: None,
@@ -535,11 +535,11 @@ fn codex_stand_in() {
     record_local_images(&launch, &turn_request);
     let turn = json!({"id": TURN_ID, "items": [], "status": "inProgress"});
     server.exchange(&protocol.turn, &turn_request, &json!({"turn": turn}));
-    if !protocol.correction.is_empty() {
+    if !protocol.follow_up.is_empty() {
         let request = server.receive();
         assert_eq!(request["method"], "turn/start");
-        let turn = json!({"id": CORRECTION_TURN_ID, "items": [], "status": "inProgress"});
-        server.exchange(&protocol.correction, &request, &json!({"turn": turn}));
+        let turn = json!({"id": FOLLOW_UP_TURN_ID, "items": [], "status": "inProgress"});
+        server.exchange(&protocol.follow_up, &request, &json!({"turn": turn}));
     }
     if script.protocol.is_none() {
         complete_turn(&mut server.output, &thread_id, &script.final_message);

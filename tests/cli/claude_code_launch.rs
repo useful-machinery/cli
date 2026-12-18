@@ -94,9 +94,13 @@ fn assert_launch_arguments(launch: &RecordedLaunch, effort: &str, result: bool) 
         prompt.to_str().unwrap(),
     ];
     if result {
-        let config = Path::new(&launch.arguments[23]);
+        let settings = Path::new(&launch.arguments[21]);
+        let config = Path::new(&launch.arguments[25]);
+        assert!(settings.is_absolute(), "{settings:?}");
         assert!(config.is_absolute(), "{config:?}");
         expected.extend([
+            "--settings",
+            settings.to_str().unwrap(),
             "--allowedTools",
             "mcp__useful_workflow_result__submit",
             "--mcp-config",
@@ -159,7 +163,26 @@ fn result_launch_approves_only_the_result_tool_and_removes_its_configuration() {
     let server = &servers["useful_workflow_result"];
     assert_eq!(server["type"], "stdio");
     assert_eq!(server["alwaysLoad"], true);
-    assert!(!Path::new(&launch.arguments[23]).exists());
+    let recorded_settings = launch.directory.join("settings.json");
+    assert_eq!(recorded_mode(&launch, "settings.json"), 0o400);
+    let settings: Value = serde_json::from_reader(File::open(recorded_settings).unwrap()).unwrap();
+    let hooks = settings["hooks"].as_object().unwrap();
+    assert_eq!(hooks.len(), 1);
+    let stop = hooks["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 1);
+    let commands = stop[0]["hooks"].as_array().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["type"], "command");
+    assert_eq!(commands[0]["command"], server["command"]);
+    assert_eq!(
+        commands[0]["args"],
+        json!([
+            "--internal-claude-code-stop-check",
+            server["env"]["USEFUL_INTERNAL_RESULT_TOOL_SOCKET"]
+        ]),
+    );
+    assert!(!Path::new(&launch.arguments[21]).exists());
+    assert!(!Path::new(&launch.arguments[25]).exists());
 }
 
 #[test]

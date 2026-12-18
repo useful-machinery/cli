@@ -6,6 +6,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -107,8 +108,8 @@ printf '{"type":"result","subtype":"success","is_error":false,"terminal_reason":
 printf '%s\n' "$output"
 "#;
 
-/// A Claude Code that records its arguments, exports the `--mcp-config` file they name, and
-/// hands over to the scripted process fixture, which writes its frames on fd 3.
+/// A Claude Code that records its arguments, exports the `--mcp-config` and `--settings`
+/// files they name, and hands over to the scripted process fixture, whose frames go to fd 3.
 const SCRIPTED_FAKE_CLAUDE: &str = r#"#!/bin/sh
 for argument in "$@"; do
   printf '%s\0' "$argument"
@@ -118,6 +119,10 @@ for argument in "$@"; do
   if [ "$previous" = --mcp-config ]; then
     CLAUDE_FIXTURE_MCP_CONFIG=$argument
     export CLAUDE_FIXTURE_MCP_CONFIG
+  fi
+  if [ "$previous" = --settings ]; then
+    CLAUDE_FIXTURE_SETTINGS=$argument
+    export CLAUDE_FIXTURE_SETTINGS
   fi
   previous=$argument
 done
@@ -807,6 +812,14 @@ fn submit(value: Value) -> Value {
     json!({"submit": {"submission": {"result": value}}})
 }
 
+fn stop_check(input: Value) -> Value {
+    json!({"stop_check": input})
+}
+
+fn idle_stop_check() -> Value {
+    stop_check(json!({"background_tasks": [], "session_crons": []}))
+}
+
 fn frame(value: Value) -> Value {
     json!({"frame": value})
 }
@@ -818,10 +831,17 @@ fn successful_result(text: &str) -> Value {
     )
 }
 
-/// What the scripted fixture reported, in action order: each submission's answer and each
-/// `stdin` probe.
+/// What the scripted fixture reported, in action order: submissions, stop checks and
+/// `stdin` probes.
 fn fixture_report(fixture: &ProcessFixture) -> Vec<Value> {
     serde_json::from_slice(&std::fs::read(&fixture.report).unwrap()).unwrap()
+}
+
+fn result_record(fixture: &ProcessFixture) -> Value {
+    let path = fixture.diagnostic_directory.join("result-record.json");
+    let record = std::fs::read(&path)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+    serde_json::from_slice(&record).unwrap()
 }
 
 fn recorded_arguments(fixture: &ProcessFixture) -> Vec<OsString> {
@@ -1077,7 +1097,8 @@ fn standard_input_state() -> &'static str {
 /// performs `CLAUDE_FIXTURE_ACTIONS` in order: `{"relay": _}` starts the relay the
 /// `--mcp-config` file names and initializes it, as Claude Code does before `init`;
 /// `{"init": version}` writes `system/init` naming `version`; `{"submit": arguments}` calls
-/// the result tool and reports its answer; `{"frame": value}` writes a frame; `{"exit": code}`
+/// the result tool and reports its answer; `{"stop_check": input}` runs the Stop hook and
+/// reports its stdout; `{"frame": value}` writes a frame; `{"exit": code}`
 /// exits; `"ready"` signals ready; `"release"` waits for the case's release; `"stdin"`
 /// reports whether stdin is still `open`; `"catch_interrupt"` keeps SIGINT from ending it;
 /// `"interrupted"` waits for SIGINT and signals it; `"park"` never returns. It then writes
@@ -1136,6 +1157,7 @@ fn scripted_process_fixture() {
                             Err(error) => json!({"error": error.to_string()}),
                         });
                     }
+                    "stop_check" => report.push(run_fixture_stop_check(value)),
                     "frame" => write_fixture_frames(&mut protocol, std::slice::from_ref(value)),
                     "exit" => std::process::exit(i32::try_from(value.as_i64().unwrap()).unwrap()),
                     _ => panic!("unknown fixture action {action}"),
@@ -1148,6 +1170,32 @@ fn scripted_process_fixture() {
         serde_json::to_vec(&report).unwrap(),
     )
     .unwrap();
+}
+
+fn run_fixture_stop_check(input: &Value) -> Value {
+    let settings = std::env::var_os("CLAUDE_FIXTURE_SETTINGS").expect("launch supplies --settings");
+    let settings: Value = serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+    let hook = &settings["hooks"]["Stop"][0]["hooks"][0];
+    let mut child = Command::new(hook["command"].as_str().unwrap())
+        .args(
+            hook["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    if output.stdout.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
 }
 
 // Plain functions, not `async fn`: the body reaches the watchdog's heap pin before any
@@ -2015,30 +2063,265 @@ async fn an_oversized_submission_receives_bounded_feedback_before_a_valid_one() 
         let feedback = report[0]["text"].as_str().unwrap();
         assert!(!feedback.is_empty() && feedback.len() <= 512);
         assert_eq!(report[1]["isError"], false);
+        assert_eq!(
+            result_record(&fixture)["events"],
+            json!(["too_large", "corrected", "accepted"]),
+        );
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_step_without_an_accepted_submission_fails_with_missing_result() {
+async fn the_result_record_keeps_the_ask_correction_and_acceptance_in_order() {
+    let fixture = ProcessFixture::scripted(
+        result_mode(positive_integer_schema()),
+        &[
+            relay(),
+            init(),
+            idle_stop_check(),
+            submit(json!(0)),
+            submit(json!(7)),
+            successful_result("submitted"),
+        ],
+    );
+    let (fixture, outcome, _) =
+        with_watchdog(run_scripted(fixture, PendingClock, InlineValidationWorker)).await;
+    let AgentOutcome::Completed(CompletedAgentInvocation::Result(result)) = outcome else {
+        panic!("the corrected submission must complete: {outcome:?}");
+    };
+    assert_eq!(result.value(), &json!(7));
+    assert_eq!(
+        result_record(&fixture),
+        json!({
+            "schemaVersion": 1,
+            "events": ["no_result", "asked", "schema_rejected", "corrected", "accepted"],
+            "asks": 1,
+            "corrections": 1,
+            "disposition": "accepted",
+            "reason": "accepted",
+        }),
+    );
+}
+
+#[tokio::test]
+async fn the_result_record_keeps_malformed_as_the_latest_submission_when_the_stop_asks() {
+    let fixture = ProcessFixture::scripted(
+        result_mode(positive_integer_schema()),
+        &[
+            relay(),
+            init(),
+            json!({"submit": {"submission": {}}}),
+            idle_stop_check(),
+            successful_result("no submission after the ask"),
+        ],
+    );
+    let (fixture, outcome, _) =
+        with_watchdog(run_scripted(fixture, PendingClock, InlineValidationWorker)).await;
+    assert_eq!(
+        outcome,
+        failed_agent_outcome(AgentFailureCause::MissingResult),
+    );
+    let record = result_record(&fixture);
+    assert_eq!(record["events"], json!(["malformed", "corrected", "asked"]));
+    assert_eq!(record["disposition"], "malformed");
+    assert_eq!(record["reason"], "ask_limit_reached");
+}
+
+#[tokio::test]
+async fn the_result_record_reports_not_asked_without_an_idle_stop_or_a_submission() {
+    for stop in [
+        None,
+        Some(stop_check(json!({
+            "background_tasks": [{"type": "shell"}],
+            "session_crons": [],
+        }))),
+    ] {
+        let mut actions = vec![relay(), init()];
+        actions.extend(stop);
+        actions.push(successful_result("no submission"));
+        let fixture = ProcessFixture::scripted(result_mode(positive_integer_schema()), &actions);
+        let (fixture, outcome, _) =
+            with_watchdog(run_scripted(fixture, PendingClock, InlineValidationWorker)).await;
+        assert_eq!(
+            outcome,
+            failed_agent_outcome(AgentFailureCause::MissingResult),
+        );
+        let record = result_record(&fixture);
+        assert_eq!(record["disposition"], "not_observed");
+        assert_eq!(record["reason"], "not_asked");
+        assert_eq!(record["events"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn an_idle_stop_without_an_accepted_submission_is_blocked_once() {
     with_watchdog(async {
-        for actions in [
-            vec![relay(), init(), successful_result("no submission")],
-            vec![
+        let fixture = ProcessFixture::scripted(
+            result_mode(positive_integer_schema()),
+            &[
+                relay(),
+                init(),
+                idle_stop_check(),
+                frame(json!({
+                    "type": "assistant",
+                    "message": {"id": "after-ask", "role": "assistant",
+                        "content": [{"type": "text", "text": "still no submission"}]},
+                })),
+                idle_stop_check(),
+                successful_result("no submission"),
+            ],
+        );
+        let (fixture, outcome, started) =
+            run_scripted(fixture, PendingClock, InlineValidationWorker).await;
+        assert!(started);
+        assert_eq!(
+            outcome,
+            failed_agent_outcome(AgentFailureCause::MissingResult)
+        );
+        let report = fixture_report(&fixture);
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0]["decision"], "block");
+        assert!(
+            report[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(test_support::RESULT_TOOL)
+        );
+        assert_eq!(report[1], Value::Null);
+        let record = result_record(&fixture);
+        assert_eq!(record["events"], json!(["no_result", "asked", "no_result"]));
+        assert_eq!(record["disposition"], "no_result");
+        assert_eq!(record["reason"], "ask_limit_reached");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn truncating_result_events_keeps_the_latest_entries_and_the_accepted_disposition() {
+    let mut actions = vec![relay(), init(), submit(json!(7))];
+    actions.extend((0..69).map(|_| submit(json!(0))));
+    actions.push(json!({"submit": {"submission": {}}}));
+    actions.push(successful_result("finished"));
+    let fixture = ProcessFixture::scripted(result_mode(positive_integer_schema()), &actions);
+    let (fixture, outcome, _) =
+        with_watchdog(run_scripted(fixture, PendingClock, InlineValidationWorker)).await;
+    let AgentOutcome::Completed(CompletedAgentInvocation::Result(result)) = outcome else {
+        panic!("the accepted submission must stand: {outcome:?}");
+    };
+    assert_eq!(result.value(), &json!(7));
+    let record = result_record(&fixture);
+    let mut events = vec!["truncated", "corrected"];
+    events.extend(["schema_rejected", "corrected"].repeat(30));
+    events.extend(["malformed", "corrected"]);
+    assert_eq!(events.len(), 64);
+    assert_eq!(record["events"], json!(events));
+    assert_eq!(record["corrections"], 70);
+    assert_eq!(record["disposition"], "accepted");
+    assert_eq!(record["reason"], "accepted");
+}
+
+#[tokio::test]
+async fn a_blocked_result_record_write_does_not_change_the_accepted_outcome() {
+    let fixture = ProcessFixture::scripted(
+        result_mode(positive_integer_schema()),
+        &[
+            relay(),
+            init(),
+            submit(json!(7)),
+            successful_result("submitted"),
+        ],
+    );
+    let blocked_path = fixture.diagnostic_directory.join("result-record.json");
+    std::fs::create_dir(&blocked_path).unwrap();
+    let (_, outcome, _) =
+        with_watchdog(run_scripted(fixture, PendingClock, InlineValidationWorker)).await;
+    let AgentOutcome::Completed(CompletedAgentInvocation::Result(result)) = outcome else {
+        panic!("a diagnostic write failure must preserve the outcome: {outcome:?}");
+    };
+    assert_eq!(result.value(), &json!(7));
+}
+
+#[tokio::test]
+async fn a_stop_check_with_background_work_or_missing_arrays_leaves_the_ask_unused() {
+    with_watchdog(async {
+        for input in [
+            json!({"background_tasks": [{"type": "shell"}], "session_crons": []}),
+            json!({"background_tasks": [], "session_crons": [{"cron": "future"}]}),
+            json!({}),
+        ] {
+            let fixture = ProcessFixture::scripted(
+                result_mode(positive_integer_schema()),
+                &[
+                    relay(),
+                    init(),
+                    stop_check(input),
+                    idle_stop_check(),
+                    successful_result("no submission"),
+                ],
+            );
+            let (fixture, outcome, started) =
+                run_scripted(fixture, PendingClock, InlineValidationWorker).await;
+            assert!(started);
+            assert_eq!(
+                outcome,
+                failed_agent_outcome(AgentFailureCause::MissingResult)
+            );
+            let report = fixture_report(&fixture);
+            assert_eq!(report.len(), 2);
+            assert_eq!(report[0], Value::Null);
+            assert_eq!(report[1]["decision"], "block");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_idle_stop_after_an_accepted_submission_goes_ahead() {
+    with_watchdog(async {
+        let fixture = ProcessFixture::scripted(
+            result_mode(positive_integer_schema()),
+            &[
+                relay(),
+                init(),
+                submit(json!(7)),
+                idle_stop_check(),
+                successful_result("submitted"),
+            ],
+        );
+        let (fixture, outcome, started) =
+            run_scripted(fixture, PendingClock, InlineValidationWorker).await;
+        assert!(started);
+        let AgentOutcome::Completed(CompletedAgentInvocation::Result(result)) = outcome else {
+            panic!("the valid submission must complete: {outcome:?}");
+        };
+        assert_eq!(result.value(), &json!(7));
+        let report = fixture_report(&fixture);
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0]["isError"], false);
+        assert_eq!(report[1], Value::Null);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_step_with_only_a_rejected_submission_fails_with_missing_result() {
+    with_watchdog(async {
+        let fixture = ProcessFixture::scripted(
+            result_mode(positive_integer_schema()),
+            &[
                 relay(),
                 init(),
                 submit(json!(0)),
                 successful_result("rejected"),
             ],
-        ] {
-            let fixture =
-                ProcessFixture::scripted(result_mode(positive_integer_schema()), &actions);
-            let (_, outcome, _) = run_scripted(fixture, PendingClock, InlineValidationWorker).await;
-            assert_eq!(
-                outcome,
-                failed_agent_outcome(AgentFailureCause::MissingResult)
-            );
-        }
+        );
+        let (_, outcome, started) =
+            run_scripted(fixture, PendingClock, InlineValidationWorker).await;
+        assert!(started);
+        assert_eq!(
+            outcome,
+            failed_agent_outcome(AgentFailureCause::MissingResult)
+        );
     })
     .await;
 }

@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use std::process::Output;
 
 use serde_json::{Value, json};
@@ -6,7 +7,7 @@ use useful_test_support::mcp::{McpToolAnswer, tool_answer};
 
 use crate::CandidateCommand as _;
 use crate::claude_code_harness::{
-    ClaudeCodeScript, ClaudeCodeStandIn, McpRequest, recorded_mcp_replies,
+    ClaudeCodeScript, ClaudeCodeStandIn, McpRequest, recorded_mcp_replies, recorded_stop_checks,
 };
 use crate::harness::activity_observations;
 use crate::workflow_run::{RunBundle, result_claude_code_agent_source, result_json};
@@ -15,6 +16,8 @@ const RESULT_LIMIT: usize = 8 * 1024 * 1024;
 const FEEDBACK_LIMIT: usize = 8 * 1024;
 
 struct ResultRun {
+    _bundle: RunBundle,
+    destination: PathBuf,
     output: Output,
     result: Value,
     export: Option<Value>,
@@ -22,16 +25,24 @@ struct ResultRun {
 }
 
 impl ResultRun {
-    fn run(mut schema: Value, sessions: Vec<Vec<McpRequest>>) -> Self {
+    fn run(schema: Value, sessions: Vec<Vec<McpRequest>>) -> Self {
+        Self::run_script(
+            schema,
+            ClaudeCodeScript {
+                result_tool_sessions: sessions,
+                ..ClaudeCodeScript::response()
+            },
+        )
+        .0
+    }
+
+    fn run_script(mut schema: Value, script: ClaudeCodeScript) -> (Self, ClaudeCodeStandIn) {
         let bundle = RunBundle::new(result_claude_code_agent_source());
         bundle.write_source("system.md", "system");
         bundle.write_source("message.md", "prompt");
         schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
         bundle.write_source("result.schema.json", serde_json::to_vec(&schema).unwrap());
-        let stand_in = ClaudeCodeStandIn::new(&ClaudeCodeScript {
-            result_tool_sessions: sessions,
-            ..ClaudeCodeScript::response()
-        });
+        let stand_in = ClaudeCodeStandIn::new(&script);
         let destination = bundle.result("result-tool");
         let output = stand_in
             .command(&bundle, &destination)
@@ -51,12 +62,28 @@ impl ResultRun {
         let launches = stand_in.launches();
         assert_eq!(launches.len(), 1, "{stderr}");
         let replies = recorded_mcp_replies(&launches[0]);
-        Self {
-            output,
-            result,
-            export,
-            replies,
-        }
+        (
+            Self {
+                _bundle: bundle,
+                destination,
+                output,
+                result,
+                export,
+                replies,
+            },
+            stand_in,
+        )
+    }
+
+    fn result_record(&self) -> String {
+        let mut entries = fs::read_dir(
+            self.destination
+                .join("attempts/000001/diagnostics/claude-code-stream-json-v1"),
+        )
+        .unwrap();
+        let invocation = entries.next().unwrap().unwrap();
+        assert!(entries.next().is_none());
+        fs::read_to_string(invocation.path().join("result-record.json")).unwrap()
     }
 
     #[track_caller]
@@ -200,17 +227,51 @@ fn oversized_submission_gets_bounded_feedback_and_can_be_corrected() {
 }
 
 #[test]
+fn claude_code_stop_hook_asks_once_and_run_exports_the_result() {
+    // SC-AGENTOUTCOME-8: a result submitted after the ask becomes the workflow's export.
+    let (run, stand_in) = ResultRun::run_script(
+        json!({"type": "integer", "minimum": 1}),
+        ClaudeCodeScript {
+            result_tool_sessions: vec![vec![submit(json!(7))]],
+            check_stop_before_and_after_submissions: true,
+            ..ClaudeCodeScript::response()
+        },
+    );
+    run.assert_export(&json!(7));
+    let checks = recorded_stop_checks(&stand_in.launches()[0]);
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["decision"], "block");
+    assert!(
+        checks[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("mcp__useful_workflow_result__submit")
+    );
+    assert_eq!(checks[1], Value::Null);
+    assert!(run.output.stderr.split(|&byte| byte == b'\n').any(|line| {
+        activity_observations(line, "diagnostic")
+            .iter()
+            .any(|entry| entry.contains("Asked Claude Code") && entry.contains("missing result"))
+    }));
+    let record: Value = serde_json::from_str(&run.result_record()).unwrap();
+    assert_eq!(record["events"], json!(["no_result", "asked", "accepted"]));
+    assert_eq!(record["asks"], 1);
+    assert_eq!(record["corrections"], 0);
+}
+
+#[test]
 fn successful_turn_without_an_accepted_submission_fails_with_missing_result() {
     let schema = json!({"type": "integer", "minimum": 1});
     let no_submission = ResultRun::run(schema.clone(), vec![vec![]]);
     assert!(submission_answers(&no_submission.replies[0]).is_empty());
     no_submission.assert_missing_result();
 
+    let rejected_value = "private rejected result marker";
     let rejected = ResultRun::run(
         schema,
         vec![vec![
             submit_arguments(json!({"submission": {}})),
-            submit(json!(0)),
+            submit(json!(rejected_value)),
         ]],
     );
     let answers = submission_answers(&rejected.replies[0]);
@@ -218,6 +279,19 @@ fn successful_turn_without_an_accepted_submission_fails_with_missing_result() {
     assert_eq!(errors, [true, true]);
     rejected.assert_missing_result();
     rejected.assert_submission_activity(&["value_rejected", "value_rejected"]);
+    let record = rejected.result_record();
+    assert!(!record.contains(rejected_value));
+    assert_eq!(
+        serde_json::from_str::<Value>(&record).unwrap(),
+        json!({
+            "schemaVersion": 1,
+            "disposition": "schema_rejected",
+            "reason": "not_asked",
+            "asks": 0,
+            "corrections": 2,
+            "events": ["malformed", "corrected", "schema_rejected", "corrected"],
+        }),
+    );
 }
 
 #[test]

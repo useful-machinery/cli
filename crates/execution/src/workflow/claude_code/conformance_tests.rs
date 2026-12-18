@@ -172,6 +172,11 @@ fn assert_retained_native_session(root: &SyntheticClaudeCodeRoot, expected: &[&s
     );
 }
 
+fn result_record(root: &SyntheticClaudeCodeRoot) -> Value {
+    let path = root.private().join("diagnostics/result-record.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
 #[test]
 #[ignore = "requires pinned harness"]
 fn pinned_real_claude_code_00_qualification_anchor_is_exact() {
@@ -889,7 +894,60 @@ async fn pinned_real_claude_code_03e_a_subagents_own_background_command_is_waite
 
 #[tokio::test]
 #[ignore = "requires pinned harness"]
-async fn pinned_real_claude_code_03f_a_turn_without_a_submission_fails_missing_result() {
+async fn pinned_real_claude_code_03f_a_turn_without_a_submission_is_asked_for_the_result() {
+    // SC-AGENTOUTCOME-8: the ask continues the same conversation.
+    let (executable, _exclusive) = exclusive_conformance_executable().await;
+    host_scaled_watchdog("pinned Claude Code result ask", WATCHDOG, async {
+        let mut provider = LoopbackProvider::start().await;
+        provider.block_reviews();
+        let root = SyntheticClaudeCodeRoot::new();
+        let running = RunningProductionClaudeCode::launch(
+            executable,
+            &root,
+            &provider,
+            result_mode(positive_integer_schema()),
+            RecordingObservationSink::default(),
+        )
+        .await_started()
+        .await;
+        let mut terminal = running.terminal;
+        next_request_or_outcome(&mut provider, &mut terminal)
+            .await
+            .release_text(RESPONSE);
+        let asked = next_request_or_outcome(&mut provider, &mut terminal).await;
+        assert!(
+            asked.body()["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains(RESULT_TOOL)
+        );
+        asked.release_submission(json!(7));
+        let accepted = next_request_or_outcome(&mut provider, &mut terminal).await;
+        assert!(
+            !accepted.tool_answer().0,
+            "the valid submission was rejected"
+        );
+        accepted.release_text("submitted");
+        let outcome = outcome_without_another_request(&mut provider, &mut terminal).await;
+        running.task.await.unwrap();
+        assert_eq!(result_value(outcome), json!(7));
+        assert!(!provider.has_pending_request());
+        assert_retained_native_session(&root, &[RESPONSE, "submitted"]);
+        let record = result_record(&root);
+        assert_eq!(record["disposition"], "accepted");
+        assert_eq!(record["reason"], "accepted");
+        assert_eq!(record["asks"], 1);
+        provider.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned harness"]
+async fn pinned_real_claude_code_03f_an_ask_without_a_submission_fails_missing_result() {
     let (executable, _exclusive) = exclusive_conformance_executable().await;
     host_scaled_watchdog("pinned Claude Code missing result", WATCHDOG, async {
         let mut provider = LoopbackProvider::start().await;
@@ -907,20 +965,35 @@ async fn pinned_real_claude_code_03f_a_turn_without_a_submission_fails_missing_r
         next_request_or_outcome(&mut provider, &mut terminal)
             .await
             .release_text(RESPONSE);
-        // Nothing reminds the agent: the provider sees no further request before the exit.
-        let outcome = tokio::select! {
-            outcome = &mut terminal => outcome.unwrap(),
-            request = provider.next_request() => {
-                panic!("Claude Code asked again after a turn without a submission: {}", request.body())
-            }
-        };
+        next_request_or_outcome(&mut provider, &mut terminal)
+            .await
+            .release_text("still no result");
+        let outcome = outcome_without_another_request(&mut provider, &mut terminal).await;
         running.task.await.unwrap();
-        assert_eq!(outcome, failed_agent_outcome(AgentFailureCause::MissingResult));
+        assert_eq!(
+            outcome,
+            failed_agent_outcome(AgentFailureCause::MissingResult)
+        );
         assert!(!provider.has_pending_request());
-        assert_retained_native_session(&root, &[RESPONSE]);
+        assert_retained_native_session(&root, &[RESPONSE, "still no result"]);
+        let record = result_record(&root);
+        assert_eq!(record["disposition"], "no_result");
+        assert_eq!(record["reason"], "ask_limit_reached");
         provider.shutdown().await;
     })
     .await;
+}
+
+async fn outcome_without_another_request(
+    provider: &mut LoopbackProvider,
+    terminal: &mut tokio::sync::oneshot::Receiver<AgentOutcome>,
+) -> AgentOutcome {
+    tokio::select! {
+        outcome = terminal => outcome.unwrap(),
+        request = provider.next_request() => {
+            panic!("Claude Code unexpectedly continued after its answer: {}", request.body())
+        }
+    }
 }
 
 #[tokio::test]

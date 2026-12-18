@@ -15,8 +15,8 @@ const CLAUDE_CODE_CHECK_ID: &str = "execution.harness.claude-code-stream-json-v1
 const PI_CHECK_ID: &str = "execution.harness.pi-json-v1";
 const VERSION_PROBE: &[u8] = b"--version\n";
 const CLOSED_PROBES: &[u8] = b"--version\n--help\n";
-pub(super) const COMPLETE_HELP: &str = "Usage: claude [options] [command] [prompt]\nOptions:\n  -p, --print Print response\n  --input-format <format> Input format: stream-json\n  --output-format <format> Output format: stream-json\n  --verbose Verbose mode\n  --include-partial-messages Include chunks\n  --forward-subagent-text Forward text\n  --session-id <uuid> Use session\n  --permission-mode <mode> Permission mode\n  --setting-sources <sources> Setting sources\n  --model <model> Model\n  --effort <level> Effort\n  --bare Context via --append-system-prompt[-file]\n  --allowedTools, --allowed-tools <tools...> Allow tools\n  --mcp-config <configs...> Load MCP servers from JSON files or strings\n";
-const REQUIRED_CAPABILITIES: &str = "print_mode,stream_json_input,stream_json_output,verbose,partial_messages,forward_subagent_text,session_id,permission_mode,setting_sources,model,effort,append_system_prompt_file,mcp_config,allowed_tools";
+pub(super) const COMPLETE_HELP: &str = "Usage: claude [options] [command] [prompt]\nOptions:\n  -p, --print Print response\n  --input-format <format> Input format: stream-json\n  --output-format <format> Output format: stream-json\n  --verbose Verbose mode\n  --include-partial-messages Include chunks\n  --forward-subagent-text Forward text\n  --session-id <uuid> Use session\n  --permission-mode <mode> Permission mode\n  --setting-sources <sources> Setting sources\n  --settings <file-or-json> Load settings\n  --model <model> Model\n  --effort <level> Effort\n  --bare Context via --append-system-prompt[-file]\n  --allowedTools, --allowed-tools <tools...> Allow tools\n  --mcp-config <configs...> Load MCP servers from JSON files or strings\n";
+const REQUIRED_CAPABILITIES: &str = "print_mode,stream_json_input,stream_json_output,verbose,partial_messages,forward_subagent_text,session_id,permission_mode,setting_sources,model,effort,append_system_prompt_file,settings,mcp_config,allowed_tools";
 
 pub(super) struct ClaudeCodeFixture {
     _directory: tempfile::TempDir,
@@ -380,6 +380,7 @@ fn doctor_reports_each_claude_code_installation_failure_without_fallback() {
     );
     assert!(fallback.recorded_probes().is_empty());
 
+    let missing_settings_help = COMPLETE_HELP.replace("--settings", "--setting");
     let missing_mcp_config_help = COMPLETE_HELP.replace("--mcp-config", "--mcp");
     let missing_allowed_tools_help = COMPLETE_HELP.replace(
         "--allowedTools, --allowed-tools <tools...>",
@@ -441,6 +442,13 @@ fn doctor_reports_each_claude_code_installation_failure_without_fallback() {
             "malformed_claude_code_capabilities",
             CLOSED_PROBES,
             None,
+        ),
+        (
+            "2.1.234 (Claude Code)",
+            missing_settings_help.as_str(),
+            "unsupported_claude_code_capability",
+            CLOSED_PROBES,
+            Some("settings"),
         ),
         (
             "2.1.234 (Claude Code)",

@@ -2303,7 +2303,8 @@ containment, descendant-quiescence boundary, result authority, and atomic public
 path as local execution; no runner protocol or credential boundary changes by harness.
 Claude execution requires native initialization to report the startup version. Each step
 requests `--permission-mode auto`, and a structured-result step pre-approves only its
-result tool. Claude's Auto mode provides no sandbox. For each ephemeral Codex thread,
+result tool and supplies a `Stop` hook that asks the agent once for a missing result.
+Claude's Auto mode provides no sandbox. For each ephemeral Codex thread,
 the adapter requests Codex's `workspace-write` sandbox, `on-request` approval and
 automatic review. It starts a turn only after Codex reports all three. Codex enforces
 the sandbox using the configuration the step loads, including project settings, and
@@ -2941,10 +2942,12 @@ also keeps `permission-mode.json` there with the requested and reported permissi
 CodexAppServerV1 starts
 one fresh ephemeral thread and uses one transient owner-private SQLite directory beneath
 invocation staging. App Server events remain authoritative, the SQLite directory is
-removed after settlement, and no Codex-native thread or file is retained. A PiJsonV1 or
-CodexAppServerV1 protocol failure may retain a bounded structural rejection document there;
-ClaudeCodeStreamJsonV1 retains none, since nothing in Claude Code's stream is refused. The
-run-directory path is the local run handle. Add `--json` for one terminal
+removed after settlement, and no Codex-native thread or file is retained. A Codex or Claude
+Code step that requests a structured result keeps `result-record.json` in its diagnostics with
+the kinds of result it observed, its asks and corrections, and the reason the exchange ended.
+A PiJsonV1 or CodexAppServerV1 protocol failure may retain a bounded structural rejection
+document there; ClaudeCodeStreamJsonV1 retains none, since nothing in Claude Code's stream is
+refused. The run-directory path is the local run handle. Add `--json` for one terminal
 schema-version-1 object on stdout while the live presentation remains on stderr, or
 `--plain` to force the line presentation on stdout. The `--json` object of `run create`,
 `run retry`, `run resume` and the control leaves that continue a run conforms to

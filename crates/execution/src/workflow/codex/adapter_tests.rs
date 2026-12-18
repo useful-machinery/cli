@@ -48,7 +48,7 @@ const PROVIDER: &str = "loopback";
 const RESPONSE: &str = "driver response";
 const THREAD_ID: &str = "018f7f1e-7b5a-7d13-8f19-2b6a4c8d0e12";
 const TURN_ID: &str = "turn-fixture";
-const CORRECTION_TURN_ID: &str = "turn-correction";
+const FOLLOW_UP_TURN_ID: &str = "turn-follow-up";
 const PLACEHOLDER_KEY: &str = "scherzo-loopback-placeholder";
 
 fn conformance_executable() -> PathBuf {
@@ -1011,6 +1011,52 @@ fn result_envelope(result: Value) -> String {
     json!({"result": serde_json::to_string(&result).unwrap()}).to_string()
 }
 
+fn start_result_follow_up(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    capture: &mut impl Write,
+) {
+    let request = read_client_frame(input, capture);
+    assert_eq!(request["id"], 6);
+    assert_eq!(request["method"], "turn/start");
+    assert_eq!(request["params"]["threadId"], THREAD_ID);
+    assert_eq!(
+        request["params"]["outputSchema"],
+        json!({
+            "type": "object",
+            "properties": {
+                "result": {
+                    "type": "string",
+                    "description": "JSON-encode the structured workflow result as one string.",
+                }
+            },
+            "required": ["result"],
+            "additionalProperties": false,
+        }),
+    );
+    write_server_frame(
+        output,
+        json!({
+            "id": 6,
+            "result": {"turn": {
+                "id": FOLLOW_UP_TURN_ID,
+                "items": [],
+                "status": "inProgress",
+            }},
+        }),
+    );
+    write_server_frame(
+        output,
+        json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": THREAD_ID,
+                "turn": {"id": FOLLOW_UP_TURN_ID, "items": [], "status": "inProgress"},
+            },
+        }),
+    );
+}
+
 fn send_result_turn(
     output: &mut impl Write,
     turn_id: &str,
@@ -1600,7 +1646,16 @@ fn codex_process_fixture() {
                 );
             }
             "builder-only-result" => {
-                send_result_turn(&mut output, TURN_ID, "lead", None, "completed", vec![])
+                send_result_turn(&mut output, TURN_ID, "lead", None, "completed", vec![]);
+                start_result_follow_up(&mut input, &mut output, &mut capture);
+                send_result_turn(
+                    &mut output,
+                    FOLLOW_UP_TURN_ID,
+                    "lead",
+                    None,
+                    "completed",
+                    vec![],
+                );
             }
             _ => send_turn_terminal(
                 &mut output,
@@ -1638,7 +1693,7 @@ fn codex_process_fixture() {
             "result-root-boolean" => Some(result_envelope(json!(true))),
             "result-root-null" => Some(result_envelope(json!(null))),
             "result-async-before-final" => Some(result_envelope(json!(7))),
-            "result-missing" | "result-async-only" => None,
+            "result-missing" | "result-async-only" | "result-ask-answered" => None,
             _ => panic!("unknown result scenario"),
         };
         let items = if matches!(
@@ -1675,66 +1730,27 @@ fn codex_process_fixture() {
             assert!(trailing.is_empty());
             return;
         }
-        if scenario != "result-missing" && scenario != "result-async-only" {
-            let correction = read_client_frame(&mut input, &mut capture);
-            assert_eq!(correction["id"], 6);
-            assert_eq!(correction["method"], "turn/start");
-            assert_eq!(correction["params"]["threadId"], THREAD_ID);
-            assert_eq!(
-                correction["params"]["outputSchema"],
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "result": {
-                            "type": "string",
-                            "description": "JSON-encode the structured workflow result as one string.",
-                        }
-                    },
-                    "required": ["result"],
-                    "additionalProperties": false,
-                }),
-            );
-            write_server_frame(
-                &mut output,
-                json!({
-                    "id": 6,
-                    "result": {"turn": {
-                        "id": CORRECTION_TURN_ID,
-                        "items": [],
-                        "status": "inProgress",
-                    }},
-                }),
-            );
-            write_server_frame(
-                &mut output,
-                json!({
-                    "method": "turn/started",
-                    "params": {
-                        "threadId": THREAD_ID,
-                        "turn": {"id": CORRECTION_TURN_ID, "items": [], "status": "inProgress"},
-                    },
-                }),
-            );
-            let (candidate, status) = match scenario.as_str() {
-                "result-correction" | "result-envelope-corrected" => {
-                    (Some(result_envelope(json!(7))), "completed")
-                }
-                "result-envelope-exhausted" => (Some("invalid JSON again".to_owned()), "completed"),
-                "result-exhausted" => (Some(result_envelope(json!(0))), "completed"),
-                "result-oversized" => (Some(result_envelope(json!("ok"))), "completed"),
-                "result-correction-failed" => (None, "failed"),
-                "result-correction-interrupted" => (None, "interrupted"),
-                _ => panic!("unknown correction fixture scenario"),
-            };
-            send_result_turn(
-                &mut output,
-                CORRECTION_TURN_ID,
-                "result-second",
-                candidate.as_deref(),
-                status,
-                vec![],
-            );
-        }
+        start_result_follow_up(&mut input, &mut output, &mut capture);
+        let (candidate, status) = match scenario.as_str() {
+            "result-correction" | "result-envelope-corrected" | "result-ask-answered" => {
+                (Some(result_envelope(json!(7))), "completed")
+            }
+            "result-envelope-exhausted" => (Some("invalid JSON again".to_owned()), "completed"),
+            "result-exhausted" => (Some(result_envelope(json!(0))), "completed"),
+            "result-oversized" => (Some(result_envelope(json!("ok"))), "completed"),
+            "result-correction-failed" => (None, "failed"),
+            "result-correction-interrupted" => (None, "interrupted"),
+            "result-missing" | "result-async-only" => (None, "completed"),
+            _ => panic!("unknown result follow-up fixture scenario"),
+        };
+        send_result_turn(
+            &mut output,
+            FOLLOW_UP_TURN_ID,
+            "result-second",
+            candidate.as_deref(),
+            status,
+            vec![],
+        );
         let mut trailing = Vec::new();
         input.read_to_end(&mut trailing).unwrap();
         assert!(trailing.is_empty());
@@ -5024,6 +5040,67 @@ pub(super) mod structured_result {
                 started,
                 AgentFailureCause::MissingResult,
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_the_missing_result_ask_is_validated_and_committed() {
+        let scenario = "result-ask-answered";
+        with_scenario_watchdog(scenario, async {
+            let fixture =
+                ProcessFixture::new(scenario, result_mode(positive_integer_schema()), 1024);
+            let (_, outcome, started) = run_fixture(fixture).await;
+            assert!(started);
+            let AgentOutcome::Completed(CompletedAgentInvocation::Result(result)) = outcome else {
+                panic!("the answer to the missing result ask must complete: {outcome:?}");
+            };
+            assert_eq!(result.value(), &json!(7));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unwritable_result_record_does_not_change_the_accepted_result() {
+        let scenario = "result-ask-answered";
+        with_scenario_watchdog(scenario, async {
+            let fixture =
+                ProcessFixture::new(scenario, result_mode(positive_integer_schema()), 1024);
+            let record = fixture.diagnostic_session.join("result-record.json");
+            std::fs::create_dir(&record).unwrap();
+            let (_fixture, outcome, started) = run_fixture(fixture).await;
+            assert!(started);
+            let AgentOutcome::Completed(CompletedAgentInvocation::Result(result)) = outcome else {
+                panic!("the result must complete despite the diagnostic write: {outcome:?}");
+            };
+            assert_eq!(result.value(), &json!(7));
+            assert!(record.is_dir());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_before_result_validation_records_an_interruption() {
+        let scenario = "failure-after-start-model";
+        with_scenario_watchdog(scenario, async {
+            let fixture =
+                ProcessFixture::new(scenario, result_mode(positive_integer_schema()), 1024);
+            let (fixture, outcome, started) = run_fixture(fixture).await;
+            assert_started_failure(
+                scenario,
+                outcome,
+                started,
+                AgentFailureCause::HarnessFailed {
+                    detail: AgentHarnessFailureDetail::ModelError,
+                },
+            );
+            let record: Value = serde_json::from_slice(
+                &std::fs::read(fixture.diagnostic_session.join("result-record.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["disposition"], "not_observed");
+            assert_eq!(record["reason"], "interrupted");
+            assert_eq!(record["events"], json!([]));
         })
         .await;
     }

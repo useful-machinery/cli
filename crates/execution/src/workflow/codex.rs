@@ -72,6 +72,9 @@ use super::agent::{
     AgentToolCallPhase, AgentValueKind, BoundedAgentResponse, CanonicalHarnessFailure,
     CapturedJson, CompletedAgentInvocation, HarnessFailureDiagnostic,
 };
+use super::result_record::{
+    ResultEndReason, ResultEvent, ResultEvents, ResultRecord, ResultReturned,
+};
 
 const MAXIMUM_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 const MAXIMUM_CORRELATION_BYTES: u64 = 64 * 1024;
@@ -86,8 +89,10 @@ const CONFIG_READ_REQUEST_ID: RequestId = RequestId(2);
 const THREAD_START_REQUEST_ID: RequestId = RequestId(3);
 const TURN_START_REQUEST_ID: RequestId = RequestId(4);
 const TURN_INTERRUPT_REQUEST_ID: RequestId = RequestId(5);
-const CORRECTION_TURN_START_REQUEST_ID: RequestId = RequestId(6);
+const FIRST_FOLLOW_UP_TURN_START_REQUEST_ID: RequestId = RequestId(6);
 const MAXIMUM_CORRECTION_TURNS: u8 = 1;
+const MAXIMUM_MISSING_RESULT_ASKS: u8 = 1;
+const MISSING_RESULT_ASK: &str = "The turn ended without the step's result. Return it now as the final message in the result envelope for the work already done. Do not redo the work.";
 const CLIENT_NAME: &str = "useful";
 const SCHEMA_REJECTION_PREFIX: &str = "Result rejected by the workflow schema:\n";
 const CODEX_SCHEMA_CORRECTION_PREFIX: &str = "Correct the inner workflow JSON encoded in the outer `result` string; the harness owns the envelope. Schema diagnostics:\n";
@@ -432,6 +437,8 @@ pub(super) struct CodexAppServerV1Parser {
     outstanding_request: Option<RequestId>,
     turn_start_request: RequestId,
     correction_turns_started: u8,
+    missing_result_asks_started: u8,
+    result_events: ResultEvents,
     invocation_start_acknowledged: bool,
     completed_requests: BTreeSet<RequestId>,
     completed_server_requests: BTreeSet<ServerRequestId>,
@@ -444,7 +451,7 @@ pub(super) struct CodexAppServerV1Parser {
     turn_started_seen: bool,
     held_turn_frames: VecDeque<Vec<u8>>,
     held_turn_frame_bytes: u64,
-    previous_turn_id: Option<TurnId>,
+    previous_turn_ids: Vec<TurnId>,
     result_message: Option<(Arc<str>, Arc<str>)>,
     other_result_messages: usize,
     retained_correlation_bytes: u64,
@@ -509,6 +516,8 @@ impl CodexAppServerV1Parser {
             outstanding_request: None,
             turn_start_request: TURN_START_REQUEST_ID,
             correction_turns_started: 0,
+            missing_result_asks_started: 0,
+            result_events: ResultEvents::default(),
             invocation_start_acknowledged: false,
             completed_requests: BTreeSet::new(),
             completed_server_requests: BTreeSet::new(),
@@ -521,7 +530,7 @@ impl CodexAppServerV1Parser {
             turn_started_seen: false,
             held_turn_frames: VecDeque::new(),
             held_turn_frame_bytes: 0,
-            previous_turn_id: None,
+            previous_turn_ids: Vec::new(),
             result_message: None,
             other_result_messages: 0,
             retained_correlation_bytes: 0,
@@ -621,6 +630,8 @@ impl CodexAppServerV1Parser {
             return self
                 .fail_current_phase(CodexAppServerV1RejectionReason::ResultTransitionInvalid);
         }
+        self.result_events
+            .push(ResultEvent::Returned(ResultReturned::Accepted));
         self.accepted_result = Some(result);
         self.state = SetupState::Terminal;
         self.observations
@@ -633,12 +644,14 @@ impl CodexAppServerV1Parser {
 
     pub(super) fn reject_result(
         &mut self,
+        kind: ResultReturned,
         feedback: Arc<str>,
     ) -> Result<ParserProgress, AgentFailureCause> {
         if !self.result_validation_is_ready() {
             return self
                 .fail_current_phase(CodexAppServerV1RejectionReason::ResultTransitionInvalid);
         }
+        self.result_events.push(ResultEvent::Returned(kind));
         let limit = usize::try_from(self.maximum_result_rejection_feedback_bytes.get())
             .unwrap_or(usize::MAX);
         let feedback = if feedback.len() > limit {
@@ -660,24 +673,49 @@ impl CodexAppServerV1Parser {
             });
         }
 
-        self.correction_turns_started += 1;
-        self.turn_start_request = RequestId(
-            CORRECTION_TURN_START_REQUEST_ID
-                .0
-                .checked_add(u64::from(self.correction_turns_started - 1))
-                .ok_or_else(|| self.failure_for_current_phase())?,
-        );
-        self.reset_completed_turn();
         let feedback = codex_result_correction_feedback(
             feedback,
             self.maximum_result_rejection_feedback_bytes,
         );
+        let progress = self.start_result_follow_up(&feedback)?;
+        self.correction_turns_started += 1;
+        self.result_events.push(ResultEvent::Corrected);
+        Ok(progress)
+    }
+
+    fn start_result_follow_up(&mut self, text: &str) -> Result<ParserProgress, AgentFailureCause> {
+        let turn_number =
+            u64::from(self.correction_turns_started) + u64::from(self.missing_result_asks_started);
+        self.turn_start_request = RequestId(FIRST_FOLLOW_UP_TURN_START_REQUEST_ID.0 + turn_number);
+        self.reset_completed_turn();
         self.queue_turn_start(vec![json!({
             "type": "text",
-            "text": feedback.as_ref(),
+            "text": text,
         })])?;
         self.state = SetupState::TurnStart;
         Ok(ParserProgress::default())
+    }
+
+    pub(super) fn take_result_record(&mut self, outcome: &AgentOutcome) -> Option<ResultRecord> {
+        (self.value_kind == AgentValueKind::Result).then(|| {
+            let missing_result_reason = matches!(outcome, AgentOutcome::Failed(failure)
+                if failure.cause() == &AgentFailureCause::MissingResult)
+            .then(|| match self.result_events.returned() {
+                Some(ResultReturned::NoResult) => ResultEndReason::AskLimitReached,
+                Some(
+                    ResultReturned::Malformed
+                    | ResultReturned::SchemaRejected
+                    | ResultReturned::TooLarge,
+                ) => ResultEndReason::CorrectionLimitReached,
+                Some(ResultReturned::Accepted) | None => ResultEndReason::Interrupted,
+            });
+            ResultRecord::new(
+                std::mem::take(&mut self.result_events),
+                u32::from(self.missing_result_asks_started),
+                u32::from(self.correction_turns_started),
+                missing_result_reason,
+            )
+        })
     }
 
     fn result_validation_is_ready(&self) -> bool {
@@ -1304,10 +1342,7 @@ impl CodexAppServerV1Parser {
             _ => required_nonempty_string(params, "turnId"),
         }
         .ok_or_else(|| self.failure_for(CodexAppServerV1RejectionReason::TurnCorrelationInvalid))?;
-        if self
-            .previous_turn_id
-            .as_ref()
-            .is_some_and(|id| id.0.as_ref() == turn_id)
+        if self.previous_turn_matches(turn_id)
             || (self.native_terminal.is_some() && self.turn_matches(turn_id))
         {
             self.observe_unrecognized(method, value);
@@ -1327,6 +1362,12 @@ impl CodexAppServerV1Parser {
             self.parse_native_error(params)?;
         }
         Ok(ParserProgress::default())
+    }
+
+    fn previous_turn_matches(&self, turn_id: &str) -> bool {
+        self.previous_turn_ids
+            .iter()
+            .any(|id| id.0.as_ref() == turn_id)
     }
 
     fn turn_matches(&self, turn_id: &str) -> bool {
@@ -1860,8 +1901,23 @@ impl CodexAppServerV1Parser {
                     self.pending_result_candidate = Some(candidate);
                     return Ok(ParserProgress::default());
                 }
-                Err(feedback) => return self.reject_result(Arc::from(feedback)),
-                Ok(None) => {}
+                Err(feedback) => {
+                    return self.reject_result(ResultReturned::Malformed, Arc::from(feedback));
+                }
+                Ok(None) => {
+                    self.result_events
+                        .push(ResultEvent::Returned(ResultReturned::NoResult));
+                    if self.missing_result_asks_started < MAXIMUM_MISSING_RESULT_ASKS {
+                        let progress = self.start_result_follow_up(MISSING_RESULT_ASK)?;
+                        self.missing_result_asks_started += 1;
+                        self.result_events.push(ResultEvent::Asked);
+                        self.observations.push(AgentObservation::Diagnostic {
+                            level: AgentDiagnosticLevel::Information,
+                            message: Arc::from("Asked Codex for its missing result."),
+                        });
+                        return Ok(progress);
+                    }
+                }
             }
         }
         self.state = SetupState::Terminal;
@@ -1886,7 +1942,7 @@ impl CodexAppServerV1Parser {
     }
 
     fn reset_completed_turn(&mut self) {
-        self.previous_turn_id = self.turn_id.take();
+        self.previous_turn_ids.extend(self.turn_id.take());
         self.other_result_messages = 0;
         self.turn_started_seen = false;
         self.result_message = None;
@@ -1946,6 +2002,11 @@ impl CodexAppServerV1Parser {
                 );
             }
         } else {
+            if self.previous_turn_matches(turn_id) {
+                return Err(
+                    self.failure_for(CodexAppServerV1RejectionReason::TurnCorrelationInvalid)
+                );
+            }
             self.turn_id = Some(self.retain_turn_id(turn_id)?);
         }
         Ok(())

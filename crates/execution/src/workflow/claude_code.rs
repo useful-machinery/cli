@@ -179,24 +179,22 @@ pub(crate) fn normal_mode_arguments(
     .into()
 }
 
-/// Pre-approve the invocation's result tool. Both options consume values up to the
-/// next flag, so keep the MCP configuration file last.
+/// Supply the invocation's Stop hook and pre-approve its result tool. Keep the MCP
+/// configuration last, after the other option that takes a list of values.
 pub(crate) fn result_mode_arguments(
     model: &str,
     effort: &str,
     session_id: &str,
     system_prompt_file: &Path,
+    settings_file: &Path,
     mcp_configuration_file: &Path,
 ) -> Vec<OsString> {
     let mut arguments = normal_mode_arguments(model, effort, session_id, system_prompt_file);
-    let result_tool = format!(
-        "mcp__{}__{}",
-        result_tool::SERVER_NAME,
-        result_tool::TOOL_NAME
-    );
     arguments.extend([
+        OsString::from("--settings"),
+        settings_file.as_os_str().to_owned(),
         OsString::from("--allowedTools"),
-        OsString::from(result_tool),
+        OsString::from(result_tool::result_tool_name()),
         OsString::from("--mcp-config"),
         mcp_configuration_file.as_os_str().to_owned(),
     ]);

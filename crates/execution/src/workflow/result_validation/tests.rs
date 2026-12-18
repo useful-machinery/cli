@@ -37,6 +37,7 @@ async fn candidates_are_bounded_rejected_and_corrected_through_one_validator() {
     assert_eq!(
         oversized,
         ResultValidationOutcome::Decided(ResultValidationDecision::Rejected {
+            reason: ResultRejectionReason::TooLarge,
             feedback: Arc::from("Result rejected: canonical JSON exceeds the 128-byte limit.\n")
         })
     );
@@ -52,8 +53,10 @@ async fn candidates_are_bounded_rejected_and_corrected_through_one_validator() {
         .await;
     let second_rejection = validator.validate(invalid_candidate, &cancellation).await;
     assert_eq!(first_rejection, second_rejection);
-    let ResultValidationOutcome::Decided(ResultValidationDecision::Rejected { feedback }) =
-        first_rejection
+    let ResultValidationOutcome::Decided(ResultValidationDecision::Rejected {
+        reason: ResultRejectionReason::Schema,
+        feedback,
+    }) = first_rejection
     else {
         panic!("schema-invalid candidate must be rejected");
     };
@@ -151,6 +154,7 @@ async fn worker_candidate_limit_accepts_four_mib_and_exact_cap_then_rejects_exce
     assert_eq!(
         oversized,
         ResultValidationOutcome::Decided(ResultValidationDecision::Rejected {
+            reason: ResultRejectionReason::TooLarge,
             feedback: Arc::from(format!(
                 "Result rejected: canonical JSON exceeds the {MAXIMUM_AGENT_RESULT_BYTES}-byte limit.\n"
             ))
@@ -182,7 +186,8 @@ async fn rejection_feedback_stops_at_sixteen_failures_and_the_byte_bound() {
         .await;
     let second = validator.validate(candidate, &cancellation).await;
     assert_eq!(first, second);
-    let ResultValidationOutcome::Decided(ResultValidationDecision::Rejected { feedback }) = first
+    let ResultValidationOutcome::Decided(ResultValidationDecision::Rejected { feedback, .. }) =
+        first
     else {
         panic!("invalid fixture must be rejected");
     };
@@ -220,7 +225,8 @@ async fn rejection_feedback_truncates_at_a_utf8_boundary() {
         .await;
     let second = validator.validate(candidate, &cancellation).await;
     assert_eq!(first, second);
-    let ResultValidationOutcome::Decided(ResultValidationDecision::Rejected { feedback }) = first
+    let ResultValidationOutcome::Decided(ResultValidationDecision::Rejected { feedback, .. }) =
+        first
     else {
         panic!("invalid fixture must be rejected");
     };

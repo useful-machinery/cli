@@ -4,7 +4,7 @@ use std::fs;
 use std::sync::Mutex;
 use std::time::Duration;
 
-const COMPLETE_HELP: &str = "Usage: claude [options] [command] [prompt]\nOptions:\n  -p, --print Print response\n  --input-format <format> Input format: stream-json\n  --output-format <format> Output format: stream-json\n  --verbose Verbose mode\n  --include-partial-messages Include chunks\n  --forward-subagent-text Forward text\n  --session-id <uuid> Use session\n  --permission-mode <mode> Permission mode\n  --setting-sources <sources> Setting sources\n  --model <model> Model\n  --effort <level> Effort\n  --bare Context via --append-system-prompt[-file]\n  --allowedTools, --allowed-tools <tools...> Allow tools\n  --mcp-config <configs...> Load MCP servers from JSON files or strings\n";
+const COMPLETE_HELP: &str = "Usage: claude [options] [command] [prompt]\nOptions:\n  -p, --print Print response\n  --input-format <format> Input format: stream-json\n  --output-format <format> Output format: stream-json\n  --verbose Verbose mode\n  --include-partial-messages Include chunks\n  --forward-subagent-text Forward text\n  --session-id <uuid> Use session\n  --permission-mode <mode> Permission mode\n  --setting-sources <sources> Setting sources\n  --settings <file-or-json> Load settings\n  --model <model> Model\n  --effort <level> Effort\n  --bare Context via --append-system-prompt[-file]\n  --allowedTools, --allowed-tools <tools...> Allow tools\n  --mcp-config <configs...> Load MCP servers from JSON files or strings\n";
 
 struct FakeRunner {
     invocations: Mutex<Vec<Vec<String>>>,
@@ -190,6 +190,11 @@ fn malformed_incompatible_and_missing_capability_outputs_are_distinct() {
     }
 
     for (option, replacement, capability) in [
+        (
+            "--settings <file-or-json>",
+            "--setting <file-or-json>",
+            ClaudeCodeCapability::Settings,
+        ),
         (
             "--mcp-config <configs...>",
             "--mcp <configs...>",

@@ -52,6 +52,7 @@ pub(crate) mod rejection;
 mod render_style;
 pub(crate) mod resolution;
 mod result_metadata;
+mod result_record;
 pub(crate) mod result_validation;
 pub(crate) mod run_record;
 pub(crate) mod run_timing;

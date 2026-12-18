@@ -253,9 +253,11 @@ The driver checks candidate behavior beyond command output.
   `<session id>.jsonl` and `<session id>` under `projects/<slug>` in the configuration
   directory.
 - The stand-in starts the one server that the `--mcp-config` file names with that entry's
-  `command`, `args` and `env`, and calls `submit` over MCP.
+  `command`, `args` and `env`, and calls `submit` over MCP. When its script asks, it runs the
+  `Stop` hook supplied through `--settings` before and after the scripted submissions.
 - The driver reads `permission-mode.json`, `metadata.json` and `session/` in the invocation
-  directory under `attempts/<n>/diagnostics/claude-code-stream-json-v1/`.
+  directory under `attempts/<n>/diagnostics/claude-code-stream-json-v1/`. For result steps,
+  it also reads `result-record.json`.
 - `USEFUL_TEST_CLAUDE_CODE_QUIET_BOUND_MILLISECONDS` is an upper bound on the Claude Code
   quiet bound. The driver waits in real time for the 30 s force delay after it and the
   10 s cancellation grace.
@@ -265,7 +267,8 @@ The driver checks candidate behavior beyond command output.
   followed by `-c sqlite_home="<dir>" app-server --strict-config --listen stdio://`, with the
   working directory and SQLite directory JSON-quoted. The driver compares the
   newline-delimited JSON frames by method and parameters. The stand-in echoes the
-  candidate's request IDs. The driver reads each invocation's `metadata.json` under
+  candidate's request IDs. The driver reads `metadata.json` and, for result steps,
+  `result-record.json` under
   `attempts/<n>/diagnostics/codex-app-server-v1/invocation-<ulid>/` and waits in real time
   for the 30 s write deadline, 30 s settlement grace and 10 s cancellation grace.
   The driver removes each of six review and sandbox capabilities from the exported schemas

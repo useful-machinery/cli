@@ -826,7 +826,9 @@ where
         .await
     {
         ResultValidationOutcome::Cancelled { reason } => ResultEventProgress::Cancelled(reason),
-        ResultValidationOutcome::Decided(ResultValidationDecision::Rejected { feedback }) => {
+        ResultValidationOutcome::Decided(ResultValidationDecision::Rejected {
+            feedback, ..
+        }) => {
             match respond_with_cancellation(
                 incoming,
                 ValidatePiResultV1Response::rejected(&feedback),

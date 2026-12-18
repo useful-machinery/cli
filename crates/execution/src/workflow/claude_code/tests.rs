@@ -45,6 +45,8 @@ fn normal_mode_arguments_and_input_frame_are_exact() {
     let mut result = normal.to_vec();
     result.extend(
         [
+            "--settings",
+            "/synthetic/private/result-tool-settings.json",
             "--allowedTools",
             test_support::RESULT_TOOL,
             "--mcp-config",
@@ -58,6 +60,7 @@ fn normal_mode_arguments_and_input_frame_are_exact() {
             "xhigh",
             SESSION_ID,
             Path::new("/synthetic/private/system-prompt"),
+            Path::new("/synthetic/private/result-tool-settings.json"),
             Path::new("/synthetic/private/result-tool-mcp.json"),
         ),
         result

@@ -1,6 +1,6 @@
 //! The adapter's end of the Claude Code result tool: the private socket the relay reaches,
-//! the MCP configuration file that tells Claude Code to start the relay, the hello record,
-//! and the judgement of each submission.
+//! the MCP and Stop hook settings that connect Claude Code to it, the hello record, and the
+//! judgement of submissions and stop checks.
 
 use std::io;
 use std::num::NonZeroU64;
@@ -13,16 +13,21 @@ use serde_json::{Value, json};
 use super::result_tool::{
     MAXIMUM_REQUEST_FRAME_BYTES, ROLE_ENVIRONMENT, ROLE_VALUE, ResultChannelAnswer,
     ResultChannelFailure, ResultChannelRequest, SERVER_NAME, SOCKET_ENVIRONMENT,
+    STOP_CHECK_ROLE_ARGUMENT,
 };
 use crate::workflow::admission::{CancellationReason, CancellationSource};
 use crate::workflow::agent::{
-    AgentFailureCause, AgentObservation, AgentValueKind, CapturedJson, PositiveDuration,
+    AgentDiagnosticLevel, AgentFailureCause, AgentObservation, AgentOutcome, AgentValueKind,
+    CapturedJson, PositiveDuration,
 };
 use crate::workflow::agent_result_socket::{
     self, bind_result_socket, remove_materialized_file, remove_result_socket,
     validate_result_endpoint_directory, write_private_file,
 };
 use crate::workflow::coordinator::CoordinatorClock;
+use crate::workflow::result_record::{
+    ResultEndReason, ResultEvent, ResultEvents, ResultRecord, ResultReturned,
+};
 use crate::workflow::result_validation::{
     AuthoritativeResultValidator, ResultValidationDecision, ResultValidationOutcome,
     ResultValidationWorker,
@@ -31,6 +36,7 @@ use crate::workflow::socket_alias::{SOCKET_ALIAS_ROOT, random_socket_alias_direc
 
 const SOCKET_FILE_NAME: &str = "result-tool.sock";
 const CONFIGURATION_FILE_NAME: &str = "result-tool-mcp.json";
+const SETTINGS_FILE_NAME: &str = "result-tool-settings.json";
 const SOCKET_ALIAS_PREFIX: &str = ".szc-";
 const MISSING_RESULT_FEEDBACK: &str = "Submission rejected: give the value as \
     `submission.result`, as in {\"submission\": {\"result\": <value>}}.\n";
@@ -59,6 +65,7 @@ impl ResultChannelHello {
 #[derive(Debug)]
 pub(super) struct PreparedResultChannel {
     configuration_path: PathBuf,
+    settings_path: PathBuf,
     socket_path: PathBuf,
     socket_alias_directory: PathBuf,
     server: ResultChannelServer,
@@ -67,7 +74,7 @@ pub(super) struct PreparedResultChannel {
 
 impl PreparedResultChannel {
     /// Binds the socket (0600) in the private `directory` through a short alias and writes the
-    /// MCP configuration file (0400) that starts the internal worker as the relay.
+    /// MCP configuration and Stop hook settings (0400).
     pub(super) fn prepare<Clock: CoordinatorClock>(
         directory: &Path,
         receive_deadline: PositiveDuration,
@@ -82,20 +89,35 @@ impl PreparedResultChannel {
             random_socket_alias_directory(Path::new(SOCKET_ALIAS_ROOT), SOCKET_ALIAS_PREFIX)
         })?;
         let configuration_path = directory.join(CONFIGURATION_FILE_NAME);
-        let written = socket
-            .address
-            .to_str()
-            .ok_or_else(|| invalid_channel("socket path is not UTF-8"))
-            .and_then(|address| {
-                serde_json::to_vec(&mcp_configuration(executable, address)).map_err(io::Error::from)
-            })
-            .and_then(|bytes| {
-                write_private_file(&configuration_path, &bytes).map_err(|error| {
-                    io::Error::new(error.kind(), format!("MCP configuration write: {error}"))
-                })
-            });
+        let settings_path = directory.join(SETTINGS_FILE_NAME);
+        let written = (|| {
+            let address = socket
+                .address
+                .to_str()
+                .ok_or_else(|| invalid_channel("socket path is not UTF-8"))?;
+            for (path, document, stage) in [
+                (
+                    &configuration_path,
+                    mcp_configuration(executable, address),
+                    "MCP configuration",
+                ),
+                (
+                    &settings_path,
+                    stop_hook_settings(executable, address),
+                    "Stop hook settings",
+                ),
+            ] {
+                let bytes = serde_json::to_vec(&document).map_err(io::Error::from)?;
+                write_private_file(path, &bytes).map_err(|error| {
+                    io::Error::new(error.kind(), format!("{stage} write: {error}"))
+                })?;
+            }
+            Ok::<_, io::Error>(())
+        })();
         if let Err(error) = written {
             drop(socket.listener);
+            let _ = remove_materialized_file(&configuration_path);
+            let _ = remove_materialized_file(&settings_path);
             let _ = remove_result_socket(&socket.socket_path, &socket.alias_directory);
             return Err(error);
         }
@@ -107,6 +129,7 @@ impl PreparedResultChannel {
         );
         Ok(Self {
             configuration_path,
+            settings_path,
             socket_path: socket.socket_path,
             socket_alias_directory: socket.alias_directory,
             server,
@@ -117,6 +140,11 @@ impl PreparedResultChannel {
     /// The file `--mcp-config` names.
     pub(super) fn configuration_path(&self) -> &Path {
         &self.configuration_path
+    }
+
+    /// The file `--settings` names.
+    pub(super) fn settings_path(&self) -> &Path {
+        &self.settings_path
     }
 
     pub(super) fn hello(&self) -> ResultChannelHello {
@@ -135,12 +163,16 @@ impl PreparedResultChannel {
         event
     }
 
-    /// Stops serving and removes the socket, its alias and the configuration file.
+    /// Stops serving and removes the socket, its alias and the configuration files.
     pub(super) async fn shutdown(self) -> io::Result<()> {
         let server_result = self.server.shutdown().await;
         let configuration_result = remove_materialized_file(&self.configuration_path);
+        let settings_result = remove_materialized_file(&self.settings_path);
         let socket_result = remove_result_socket(&self.socket_path, &self.socket_alias_directory);
-        server_result.and(configuration_result).and(socket_result)
+        server_result
+            .and(configuration_result)
+            .and(settings_result)
+            .and(socket_result)
     }
 }
 
@@ -160,6 +192,18 @@ fn mcp_configuration(executable: &str, socket_address: &str) -> Value {
                 },
                 "alwaysLoad": true,
             },
+        },
+    })
+}
+
+fn stop_hook_settings(executable: &str, socket_address: &str) -> Value {
+    json!({
+        "hooks": {
+            "Stop": [{"hooks": [{
+                "type": "command",
+                "command": executable,
+                "args": [STOP_CHECK_ROLE_ARGUMENT, socket_address],
+            }]}],
         },
     })
 }
@@ -188,6 +232,10 @@ pub(super) enum SubmissionJudgement {
 /// value.
 pub(super) struct ResultSubmissions {
     accepted: Option<CapturedJson>,
+    asked: bool,
+    submitted_since_stop: bool,
+    corrections: u32,
+    events: ResultEvents,
     maximum_feedback_bytes: NonZeroU64,
 }
 
@@ -195,12 +243,32 @@ impl ResultSubmissions {
     pub(super) fn new(maximum_feedback_bytes: NonZeroU64) -> Self {
         Self {
             accepted: None,
+            asked: false,
+            submitted_since_stop: false,
+            corrections: 0,
+            events: ResultEvents::default(),
             maximum_feedback_bytes,
         }
     }
 
     pub(super) fn accepted(&self) -> Option<&CapturedJson> {
         self.accepted.as_ref()
+    }
+
+    pub(super) fn into_record(self, outcome: &AgentOutcome) -> ResultRecord {
+        let missing_result_reason = matches!(outcome, AgentOutcome::Failed(failure)
+            if failure.cause() == &AgentFailureCause::MissingResult)
+        .then_some(if self.asked {
+            ResultEndReason::AskLimitReached
+        } else {
+            ResultEndReason::NotAsked
+        });
+        ResultRecord::new(
+            self.events,
+            u32::from(self.asked),
+            self.corrections,
+            missing_result_reason,
+        )
     }
 
     /// Judges one request. A submission's `submission.result` goes to the validator as
@@ -223,14 +291,18 @@ impl ResultSubmissions {
                     observation: None,
                 };
             }
+            ResultChannelRequest::StopCheck { idle } => {
+                return self.judge_stop(*idle);
+            }
             ResultChannelRequest::Submission { arguments } => arguments,
         };
+        self.submitted_since_stop = true;
         let Some(candidate) = submitted_result(arguments) else {
             let maximum_bytes =
                 usize::try_from(self.maximum_feedback_bytes.get()).unwrap_or(usize::MAX);
             let feedback = &MISSING_RESULT_FEEDBACK
                 [..MISSING_RESULT_FEEDBACK.floor_char_boundary(maximum_bytes)];
-            return rejected(Arc::from(feedback));
+            return self.reject(ResultReturned::Malformed, Arc::from(feedback));
         };
         match validator
             .validate(Arc::new(candidate.clone()), cancellation)
@@ -239,14 +311,17 @@ impl ResultSubmissions {
             ResultValidationOutcome::Cancelled { reason } => SubmissionJudgement::Cancelled(reason),
             ResultValidationOutcome::Decided(ResultValidationDecision::Valid(value)) => {
                 self.accepted = Some(value);
+                self.events
+                    .push(ResultEvent::Returned(ResultReturned::Accepted));
                 SubmissionJudgement::Answer {
                     answer: ResultChannelAnswer::Accepted,
                     observation: None,
                 }
             }
-            ResultValidationOutcome::Decided(ResultValidationDecision::Rejected { feedback }) => {
-                rejected(feedback)
-            }
+            ResultValidationOutcome::Decided(ResultValidationDecision::Rejected {
+                reason,
+                feedback,
+            }) => self.reject(reason.into(), feedback),
             ResultValidationOutcome::Decided(ResultValidationDecision::Fatal(fatal)) => {
                 SubmissionJudgement::Fatal {
                     answer: ResultChannelAnswer::Failed {
@@ -257,22 +332,50 @@ impl ResultSubmissions {
             }
         }
     }
+
+    fn judge_stop(&mut self, idle: bool) -> SubmissionJudgement {
+        let submitted = std::mem::take(&mut self.submitted_since_stop);
+        if idle && self.accepted.is_none() {
+            if !submitted {
+                self.events
+                    .push(ResultEvent::Returned(ResultReturned::NoResult));
+            }
+            if !self.asked {
+                self.asked = true;
+                self.events.push(ResultEvent::Asked);
+                return SubmissionJudgement::Answer {
+                    answer: ResultChannelAnswer::Ask,
+                    observation: Some(AgentObservation::Diagnostic {
+                        level: AgentDiagnosticLevel::Information,
+                        message: Arc::from("Asked Claude Code for its missing result."),
+                    }),
+                };
+            }
+        }
+        SubmissionJudgement::Answer {
+            answer: ResultChannelAnswer::Proceed,
+            observation: None,
+        }
+    }
+
+    fn reject(&mut self, kind: ResultReturned, feedback: Arc<str>) -> SubmissionJudgement {
+        self.events.push(ResultEvent::Returned(kind));
+        self.events.push(ResultEvent::Corrected);
+        self.corrections = self.corrections.saturating_add(1);
+        SubmissionJudgement::Answer {
+            answer: ResultChannelAnswer::Rejected {
+                feedback: feedback.to_string(),
+            },
+            observation: Some(AgentObservation::ValueRejected {
+                kind: AgentValueKind::Result,
+                feedback,
+            }),
+        }
+    }
 }
 
 fn submitted_result(arguments: &Value) -> Option<&Value> {
     arguments.get("submission")?.as_object()?.get("result")
-}
-
-fn rejected(feedback: Arc<str>) -> SubmissionJudgement {
-    SubmissionJudgement::Answer {
-        answer: ResultChannelAnswer::Rejected {
-            feedback: feedback.to_string(),
-        },
-        observation: Some(AgentObservation::ValueRejected {
-            kind: AgentValueKind::Result,
-            feedback,
-        }),
-    }
 }
 
 #[cfg(test)]

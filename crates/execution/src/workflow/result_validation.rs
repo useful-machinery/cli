@@ -102,8 +102,17 @@ pub(crate) enum ResultValidationOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ResultValidationDecision {
     Valid(CapturedJson),
-    Rejected { feedback: Arc<str> },
+    Rejected {
+        reason: ResultRejectionReason,
+        feedback: Arc<str>,
+    },
     Fatal(ResultValidationFatal),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResultRejectionReason {
+    TooLarge,
+    Schema,
 }
 
 impl From<ResultValidationDecision> for ResultValidationOutcome {
@@ -175,6 +184,7 @@ where
                     return ResultValidationOutcome::Cancelled { reason };
                 }
                 return ResultValidationDecision::Rejected {
+                    reason: ResultRejectionReason::TooLarge,
                     feedback: bounded_feedback(
                         format!(
                             "Result rejected: canonical JSON exceeds the {}-byte limit.\n",
@@ -283,7 +293,10 @@ where
                 CapturedJson::from_validated(candidate, canonical_json, self.schema.clone()),
             ),
             Ok(ValidationWorkerDecision::Rejected { feedback }) => {
-                ResultValidationDecision::Rejected { feedback }
+                ResultValidationDecision::Rejected {
+                    reason: ResultRejectionReason::Schema,
+                    feedback,
+                }
             }
             Err(()) => ResultValidationDecision::Fatal(ResultValidationFatal::WorkerFailed),
         }

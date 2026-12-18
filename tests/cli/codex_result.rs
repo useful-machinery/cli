@@ -8,7 +8,7 @@ use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
 
 use crate::codex_harness::{
-    CORRECTION_TURN_ID, CodexFrame, CodexProtocol, CodexScript, CodexStandIn, LEAD_THREAD, TURN_ID,
+    CodexFrame, CodexProtocol, CodexScript, CodexStandIn, FOLLOW_UP_TURN_ID, LEAD_THREAD, TURN_ID,
     client_frames, lead_thread_id,
 };
 use crate::harness::{RecordedLaunch, activity_observations, assert_exit, only_recorded_launch};
@@ -28,9 +28,9 @@ const INITIAL: Turn = Turn {
     thread: LEAD_THREAD,
     id: TURN_ID,
 };
-const CORRECTION: Turn = Turn {
+const FOLLOW_UP: Turn = Turn {
     thread: LEAD_THREAD,
-    id: CORRECTION_TURN_ID,
+    id: FOLLOW_UP_TURN_ID,
 };
 
 struct Turn {
@@ -87,19 +87,19 @@ fn protocol(turn: impl IntoIterator<Item = CodexFrame>) -> CodexProtocol {
     protocol
 }
 
-fn with_correction(
+fn with_follow_up(
     turn: impl IntoIterator<Item = CodexFrame>,
-    correction: impl IntoIterator<Item = CodexFrame>,
+    follow_up: impl IntoIterator<Item = CodexFrame>,
 ) -> CodexProtocol {
     let mut protocol = protocol(turn);
-    protocol.correction = correction.into_iter().collect();
+    protocol.follow_up = follow_up.into_iter().collect();
     protocol
 }
 
-fn corrected_result(text: &str) -> impl Iterator<Item = CodexFrame> {
+fn follow_up_result(text: &str) -> impl Iterator<Item = CodexFrame> {
     [CodexFrame::Reply, CodexFrame::TurnStarted]
         .into_iter()
-        .chain(CORRECTION.result(text))
+        .chain(FOLLOW_UP.result(text))
 }
 
 struct ResultRun {
@@ -216,10 +216,10 @@ impl ResultRun {
                 }),
             );
         }
-        if let Some(correction) = turns.get(1) {
-            let input = correction["params"]["input"].as_array().unwrap();
+        if let Some(follow_up) = turns.get(1) {
+            let input = follow_up["params"]["input"].as_array().unwrap();
             let [text] = input.as_slice() else {
-                panic!("expected one correction input: {input:?}");
+                panic!("expected one follow-up input: {input:?}");
             };
             assert_eq!(text["type"], "text");
             let feedback = text["text"].as_str().unwrap();
@@ -241,6 +241,22 @@ impl ResultRun {
     #[track_caller]
     fn assert_input_closed(&self) {
         assert!(self.launch.directory.join("client-eof").is_file());
+    }
+
+    fn result_record(&self) -> Value {
+        let directories = fs::read_dir(
+            self.result_directory
+                .parent()
+                .unwrap()
+                .join("diagnostics/codex-app-server-v1"),
+        )
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+        let [invocation] = directories.as_slice() else {
+            panic!("expected one Codex diagnostic invocation: {directories:?}");
+        };
+        serde_json::from_slice(&fs::read(invocation.join("result-record.json")).unwrap()).unwrap()
     }
 }
 
@@ -286,10 +302,19 @@ fn malformed_or_schema_invalid_envelopes_get_one_correction() {
     ] {
         let run = ResultRun::run(
             schema.clone(),
-            with_correction(INITIAL.result(malformed), corrected_result(SEVEN)),
+            with_follow_up(INITIAL.result(malformed), follow_up_result(SEVEN)),
         );
         run.assert_export(&json!(7));
         run.assert_turns(2, 1);
+        let rejection = if malformed == ZERO {
+            "schema_rejected"
+        } else {
+            "malformed"
+        };
+        assert_eq!(
+            run.result_record()["events"],
+            json!([rejection, "corrected", "accepted"]),
+        );
     }
 }
 
@@ -297,13 +322,13 @@ fn malformed_or_schema_invalid_envelopes_get_one_correction() {
 fn two_distinct_final_messages_require_one_correction() {
     let run = ResultRun::run(
         integer_schema(),
-        with_correction(
+        with_follow_up(
             [
                 INITIAL.message("first", r#"{"result":"1"}"#),
                 INITIAL.message("second", SEVEN),
                 INITIAL.completed(),
             ],
-            corrected_result(SEVEN),
+            follow_up_result(SEVEN),
         ),
     );
     run.assert_export(&json!(7));
@@ -314,18 +339,53 @@ fn two_distinct_final_messages_require_one_correction() {
 fn a_second_rejection_exhausts_the_correction_and_closes_input() {
     let run = ResultRun::run(
         integer_schema(),
-        with_correction(INITIAL.result(ZERO), corrected_result(ZERO)),
+        with_follow_up(INITIAL.result(ZERO), follow_up_result(ZERO)),
     );
     run.assert_failure("missing_result");
     run.assert_turns(2, 2);
     run.assert_input_closed();
+    assert_eq!(
+        run.result_record(),
+        json!({
+            "schemaVersion": 1,
+            "disposition": "schema_rejected",
+            "reason": "correction_limit_reached",
+            "asks": 0,
+            "corrections": 1,
+            "events": ["schema_rejected", "corrected", "schema_rejected"],
+        }),
+    );
+}
+
+#[test]
+fn the_result_record_omits_rejected_values_and_feedback() {
+    let marker = "private-result-marker";
+    let rejected = json!({"result": json!(marker).to_string()}).to_string();
+    let run = ResultRun::run(
+        integer_schema(),
+        with_follow_up(INITIAL.result(&rejected), follow_up_result(SEVEN)),
+    );
+    run.assert_export(&json!(7));
+    let record = run.result_record();
+    assert!(!record.to_string().contains(marker));
+    assert_eq!(
+        record,
+        json!({
+            "schemaVersion": 1,
+            "disposition": "accepted",
+            "reason": "accepted",
+            "asks": 0,
+            "corrections": 1,
+            "events": ["schema_rejected", "corrected", "accepted"],
+        }),
+    );
 }
 
 #[test]
 fn a_correction_start_error_is_a_protocol_failure_during_execution() {
     let run = ResultRun::run(
         integer_schema(),
-        with_correction(INITIAL.result(ZERO), [CodexFrame::ReplyError(-32603)]),
+        with_follow_up(INITIAL.result(ZERO), [CodexFrame::ReplyError(-32603)]),
     );
     run.assert_failure("harness_protocol_failed");
     run.assert_turns(2, 1);
@@ -336,13 +396,13 @@ fn a_failed_or_interrupted_correction_preserves_its_terminal_failure() {
     for (status, failure) in [("failed", "model_error"), ("interrupted", "model_aborted")] {
         let run = ResultRun::run(
             integer_schema(),
-            with_correction(
+            with_follow_up(
                 INITIAL.result(ZERO),
                 [
                     CodexFrame::Reply,
                     CodexFrame::TurnStarted,
-                    CORRECTION.message("final", SEVEN),
-                    CORRECTION.terminal(status, json!([])),
+                    FOLLOW_UP.message("final", SEVEN),
+                    FOLLOW_UP.terminal(status, json!([])),
                 ],
             ),
         );
@@ -357,10 +417,14 @@ fn an_oversized_result_gets_one_correction() {
     let envelope = json!({"result": inner}).to_string();
     let run = ResultRun::run(
         json!({"type": ["integer", "string"], "minimum": 1}),
-        with_correction(INITIAL.result(&envelope), corrected_result(SEVEN)),
+        with_follow_up(INITIAL.result(&envelope), follow_up_result(SEVEN)),
     );
     run.assert_export(&json!(7));
     run.assert_turns(2, 1);
+    assert_eq!(
+        run.result_record()["events"],
+        json!(["too_large", "corrected", "accepted"]),
+    );
 }
 
 #[test]
@@ -378,6 +442,36 @@ fn async_message(text: &str) -> CodexFrame {
     let mut message = final_message("async", text);
     message["delivery"] = json!("async");
     INITIAL.item(message)
+}
+
+fn unanswered_ask() -> [CodexFrame; 3] {
+    [
+        CodexFrame::Reply,
+        CodexFrame::TurnStarted,
+        FOLLOW_UP.completed(),
+    ]
+}
+
+#[test]
+fn sc_agentoutcome_7_a_codex_lead_can_answer_an_ask_for_its_result() {
+    // SC-AGENTOUTCOME-7
+    let run = ResultRun::run(
+        integer_schema(),
+        with_follow_up([INITIAL.completed()], follow_up_result(SEVEN)),
+    );
+    run.assert_export(&json!(7));
+    run.assert_turns(2, 0);
+    assert_eq!(
+        run.result_record(),
+        json!({
+            "schemaVersion": 1,
+            "disposition": "accepted",
+            "reason": "accepted",
+            "asks": 1,
+            "corrections": 0,
+            "events": ["no_result", "asked", "accepted"],
+        }),
+    );
 }
 
 #[test]
@@ -399,9 +493,12 @@ fn result_candidates_require_an_ordinary_final_item_completion() {
         vec![async_message(SEVEN), INITIAL.completed()],
         vec![INITIAL.completed()],
     ] {
-        let run = ResultRun::integer(frames);
+        let run = ResultRun::run(integer_schema(), with_follow_up(frames, unanswered_ask()));
         run.assert_failure("missing_result");
-        run.assert_turns(1, 0);
+        run.assert_turns(2, 0);
+        let record = run.result_record();
+        assert_eq!(record["disposition"], "no_result");
+        assert_eq!(record["reason"], "ask_limit_reached");
     }
 }
 
@@ -454,18 +551,19 @@ fn sc_agentoutcome_4_the_leads_result_decides_when_a_builder_reports() {
 #[test]
 fn a_builder_result_does_not_replace_an_absent_or_failed_lead_result() {
     for status in ["completed", "failed"] {
-        let run = ResultRun::integer(
-            BUILDER
-                .result(r#"{"result":"99"}"#)
-                .into_iter()
-                .chain([INITIAL.terminal(status, json!([]))]),
-        );
+        let turn = BUILDER
+            .result(r#"{"result":"99"}"#)
+            .into_iter()
+            .chain([INITIAL.terminal(status, json!([]))]);
         if status == "completed" {
+            let run = ResultRun::run(integer_schema(), with_follow_up(turn, unanswered_ask()));
             run.assert_failure("missing_result");
+            run.assert_turns(2, 0);
         } else {
+            let run = ResultRun::integer(turn);
             run.assert_model_failure("model_error");
+            run.assert_turns(1, 0);
         }
-        run.assert_turns(1, 0);
     }
 }
 
