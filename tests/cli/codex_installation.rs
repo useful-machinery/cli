@@ -241,7 +241,7 @@ fn doctor_reports_exact_codex_identity_without_credentials_or_native_configurati
     let config = codex_home.path().join("config.toml");
     let native_config = b"model_provider = \"native-sentinel\"\n";
     fs::write(&config, native_config).unwrap();
-    let fixture = CodexFixture::new("0.178.0", true, true);
+    let fixture = CodexFixture::new("0.179.0", true, true);
     let unselected = CodexFixture::new("0.147.23", true, true);
     let path =
         std::env::join_paths([fixture.path_directory(), unselected.path_directory()]).unwrap();
@@ -267,10 +267,10 @@ fn doctor_reports_exact_codex_identity_without_credentials_or_native_configurati
     let check = &report["checks"][0];
     assert_eq!(check["id"], CODEX_CHECK_ID);
     assert_eq!(check["status"], "pass");
-    assert_eq!(check["details"]["version"], "0.178.0");
+    assert_eq!(check["details"]["version"], "0.179.0");
     assert_eq!(check["details"]["profile"], "CodexAppServerV1");
-    assert_eq!(check["details"]["supportedRange"], ">=0.147.0 <0.179.0");
-    assert_eq!(check["details"]["qualificationVersion"], "0.178.0");
+    assert_eq!(check["details"]["supportedRange"], ">=0.147.0 <0.180.0");
+    assert_eq!(check["details"]["qualificationVersion"], "0.179.0");
     assert_eq!(check["details"]["qualification"], "supported_range");
     assert_eq!(check["details"]["capabilities"], REQUIRED_CAPABILITIES);
     assert_eq!(
@@ -295,8 +295,8 @@ fn doctor_reports_exact_codex_identity_without_credentials_or_native_configurati
 fn doctor_accepts_the_reviewed_codex_range_endpoints() {
     // The in-process installation unit test admits every reviewed minor line;
     // the command only needs to prove it reports the range's endpoints. The
-    // upper endpoint is newer than the 0.178.0 anchor, so it is untested.
-    for (version, qualification) in [("0.147.0", "supported_range"), ("0.178.999", "untested")] {
+    // upper endpoint is newer than the 0.179.0 anchor, so it is untested.
+    for (version, qualification) in [("0.147.0", "supported_range"), ("0.179.999", "untested")] {
         let fixture = CodexFixture::new(version, true, true);
         let output = doctor_json(fixture.path_directory(), &[]);
         assert!(output.status.success(), "{version}");
@@ -313,7 +313,7 @@ fn doctor_accepts_the_reviewed_codex_range_endpoints() {
 
 #[test]
 fn doctor_passes_a_newer_codex_as_untested_and_reports_qualification() {
-    for version in ["0.178.1", "0.179.0", "1.0.0"] {
+    for version in ["0.179.1", "0.180.0", "1.0.0"] {
         let fixture = CodexFixture::new(version, true, true);
         let output = doctor_json(fixture.path_directory(), &[]);
         assert_eq!(output.status.code(), Some(0), "{version}");
@@ -322,7 +322,7 @@ fn doctor_passes_a_newer_codex_as_untested_and_reports_qualification() {
         assert_eq!(check["code"], "ok", "{version}");
         assert_eq!(check["details"]["version"], version, "{version}");
         assert_eq!(check["details"]["qualification"], "untested", "{version}");
-        assert_eq!(check["details"]["qualificationVersion"], "0.178.0");
+        assert_eq!(check["details"]["qualificationVersion"], "0.179.0");
         assert_eq!(fixture.recorded_probes(), CLOSED_PROBES, "{version}");
     }
 }
@@ -399,7 +399,7 @@ fn doctor_isolates_the_environment_and_working_directory_of_both_codex_probes() 
 #[test]
 fn doctor_does_not_fall_back_after_the_first_path_candidate_fails() {
     let incompatible = CodexFixture::new("0.146.99", true, true);
-    let fallback = CodexFixture::new("0.178.0", true, true);
+    let fallback = CodexFixture::new("0.179.0", true, true);
     let path =
         std::env::join_paths([incompatible.path_directory(), fallback.path_directory()]).unwrap();
 
@@ -542,7 +542,7 @@ fn doctor_requires_sandbox_and_review_capabilities() {
             variants.remove(index);
         }
         let contents = serde_json::to_string(&schema).unwrap();
-        let fixture = CodexFixture::build("0.178.0", "", Some((file, &contents)), true, None, None);
+        let fixture = CodexFixture::build("0.179.0", "", Some((file, &contents)), true, None, None);
 
         let output = doctor_json(fixture.path_directory(), &[]);
 

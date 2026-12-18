@@ -2286,9 +2286,9 @@ is validated once and retained as an immutable executable, exact-version, profil
 capability snapshot for the process lifetime: Pi admits `>=0.84.2 <0.88.0` or exactly
 `0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, `1.7.0`, `1.8.0`, or `1.10.0`, Claude Code admits
 `>=2.1.234 <2.2.0`, and Codex admits capability-compatible stable
-`>=0.147.0 <0.179.0` with exact repository qualification anchor `0.178.0`. Each also
+`>=0.147.0 <0.180.0` with exact repository qualification anchor `0.179.0`. Each also
 keeps, as an untested compatible harness, a capability-compatible stable release newer
-than its qualification release (Pi `1.10.0`, Claude Code `2.1.351`, Codex `0.178.0`), and
+than its qualification release (Pi `1.10.0`, Claude Code `2.1.351`, Codex `0.179.0`), and
 Runner Serve records one `runner.harness_untested` telemetry event per untested
 installation on its stderr telemetry stream at startup, before its first connection
 attempt. Admission and invocation never repeat a lookup or probe. A missing
@@ -2583,11 +2583,11 @@ and does not claim that every admitted release or unexecuted host received exact
 conformance. The report never exposes environment values, credentials, or loaded Claude
 settings. The JSON report has no `ready` field.
 
-The Codex check selects `codex` independently, accepts stable `>=0.147.0 <0.179.0` and,
-as untested, any stable release newer than `0.178.0`, and requires the generated App Server schema capability used by CodexAppServerV1. Its
+The Codex check selects `codex` independently, accepts stable `>=0.147.0 <0.180.0` and,
+as untested, any stable release newer than `0.179.0`, and requires the generated App Server schema capability used by CodexAppServerV1. Its
 isolated version and schema probes do not read ambient `CODEX_HOME`, provider
 credentials, or native configuration. The report contains the exact observed version,
-supported range, exact repository qualification version `0.178.0`, qualification
+supported range, exact repository qualification version `0.179.0`, qualification
 (`supported_range` or `untested`), closed capabilities, and canonical executable without starting a thread. At execution, async-delivery
 messages, structured asynchronous questions, form elicitation, and bounded additive
 events remain unattended and cannot settle, approve, assign a project, persist, or
@@ -3069,7 +3069,7 @@ executable candidate in inherited `PATH` and pins its canonical absolute path, e
 observed version, profile, and capabilities for the run. Each harness admits a
 canonical stable release in its qualified range, `>=2.1.234 <2.2.0` for Claude Code, and
 also admits, as untested, any capability-compatible stable release newer than its
-qualification release (Pi 1.10.0, Claude Code 2.1.351, Codex 0.178.0); Claude Code's
+qualification release (Pi 1.10.0, Claude Code 2.1.351, Codex 0.179.0); Claude Code's
 first initialization frame must report the pinned observed version exactly. After
 admission succeeds and before any step runs, the command writes one stderr advisory line
 per selected untested harness naming the harness, the installed version, and the
