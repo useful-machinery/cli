@@ -3693,7 +3693,7 @@ mod untested_advisory_tests {
         assert!(output.ends_with('\n'));
         for (line, (version, qualification)) in lines
             .iter()
-            .zip([("1.11.0", "1.10.0"), ("2.2.0", "2.1.351")])
+            .zip([("1.11.0", "1.10.0"), ("2.2.0", "2.1.352")])
         {
             assert!(
                 line.contains(version) && line.contains(qualification),

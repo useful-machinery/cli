@@ -58,9 +58,9 @@ const TESTING_SUBAGENT_DESCRIPTION: &str = "Run the tests";
 const DIRECT_SESSION_ID: &str = "00000000-0000-4000-8000-000000000001";
 const FIRST_TEXT_BLOCK: &str = "first text block";
 const SECOND_TEXT_BLOCK: &str = "second text block";
-/// What the pinned release's `result` carries for a final message of several text blocks:
-/// the last block's text alone.
-const SEVERAL_BLOCK_RESPONSE: &str = SECOND_TEXT_BLOCK;
+/// The pinned release's `result` carries every text block of the final message,
+/// with a blank line where the reasoning block stood.
+const SEVERAL_BLOCK_RESPONSE: &str = "first text block\n\nsecond text block";
 
 async fn launch_response_lifecycle(
     executable: PathBuf,
