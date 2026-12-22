@@ -133,9 +133,12 @@ impl TerminalSession {
         self.child.try_wait().unwrap()
     }
 
+    pub(crate) fn pid(&self) -> Pid {
+        Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap()
+    }
+
     pub(crate) fn signal(&self, signal: Signal) {
-        let pid = Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap();
-        kill_process(pid, signal).unwrap();
+        kill_process(self.pid(), signal).unwrap();
     }
 
     pub(crate) fn resize(&self, rows: u16, cols: u16) {
@@ -160,8 +163,33 @@ impl TerminalSession {
         // Hold the model lock while applying the size so the reader interprets the
         // candidate's redraw against the new grid.
         let mut model = self.model.lock().unwrap();
+        self.set_size_with_model(&mut model, rows, cols);
+    }
+
+    fn set_size_with_model(&self, model: &mut TerminalModel, rows: u16, cols: u16) {
         tcsetwinsize(self.slave(), winsize(rows, cols)).unwrap();
         model.resize(rows, cols);
+    }
+
+    /// The reader can pick up one chunk before it blocks on the model lock. A larger
+    /// redraw fills the PTY and holds the candidate in its write until we drain again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resize_with_output_paused(
+        &mut self,
+        rows: u16,
+        cols: u16,
+        while_paused: impl FnOnce(&mut Self),
+    ) {
+        let model = Arc::clone(&self.model);
+        let mut model = model.lock().unwrap();
+        self.set_size_with_model(&mut model, rows, cols);
+        self.signal(Signal::WINCH);
+        while_paused(self);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pending_output_bytes(&self) -> u64 {
+        rustix::io::ioctl_fionread(&self.master).unwrap()
     }
 
     /// Resize, then wait for the redraw. A candidate can miss a notification that

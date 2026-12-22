@@ -40,7 +40,7 @@ pub(super) async fn next_terminal_event(
             biased;
             event = events.next() => break event,
             _ = size_check.tick() => {
-                // Crossterm can drop a resize notification queued behind a key.
+                // A window size can change without a resize signal.
                 if read_window_size().is_ok_and(|area| area != surface_area) {
                     return Ok(TerminalInputEvent::Resize);
                 }

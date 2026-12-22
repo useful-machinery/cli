@@ -29,6 +29,37 @@ fn assert_restored(exit: TerminalExit, code: i32) {
     assert!(exit.stderr.is_empty(), "{exit:?}");
 }
 
+fn write_long_lines(path: &Path) {
+    use std::fmt::Write as _;
+
+    let mut lines = String::new();
+    let long_payload = "x".repeat(400);
+    for index in 0..90 {
+        writeln!(lines, "discard line-{index:03} {long_payload}").unwrap();
+    }
+    fs::write(path, lines).unwrap();
+}
+
+fn winch_pending_in_status(status: &Path, field: &str) -> bool {
+    let status = match fs::read_to_string(status) {
+        Ok(status) => status,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => panic!("read {}: {error}", status.display()),
+    };
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .unwrap();
+    u64::from_str_radix(mask.trim(), 16).unwrap() & (1 << (libc::SIGWINCH - 1)) != 0
+}
+
+fn winch_pending(process: &Path) -> bool {
+    winch_pending_in_status(&process.join("status"), "ShdPnd:")
+        || fs::read_dir(process.join("task"))
+            .unwrap()
+            .any(|task| winch_pending_in_status(&task.unwrap().path().join("status"), "SigPnd:"))
+}
+
 fn archive_timestamp(timestamp: &serde_json::Value) -> String {
     // The archive shows UTC to the second. The retained record can have fractional seconds.
     format!("{}Z", timestamp.as_str().unwrap()[..19].replace('T', " "))
@@ -330,13 +361,7 @@ steps:
       argv: ["sh", "-c", "cat lines", "line\nbreak", "line\\x0abreak"]
 "#,
     );
-    let mut lines = String::new();
-    let long_payload = "x".repeat(400);
-    for index in 0..90 {
-        use std::fmt::Write as _;
-        writeln!(lines, "discard line-{index:03} {long_payload}").unwrap();
-    }
-    fs::write(bundle.execution_root().join("lines"), lines).unwrap();
+    write_long_lines(&bundle.execution_root().join("lines"));
     let directory = bundle.result("archive-resize");
     let output = run(&bundle.args(&directory));
     assert!(output.status.success(), "{output:?}");
@@ -459,4 +484,59 @@ steps:
     );
     view.signal(Signal::TERM);
     assert_restored(view.finish(), 143);
+}
+
+#[test]
+fn a_key_behind_a_resize_notification_is_read() {
+    let bundle = RunBundle::new(
+        r#"schemaVersion: 1
+steps:
+  inspect:
+    kind: cmd
+    command:
+      argv: [cat, lines]
+"#,
+    );
+    write_long_lines(&bundle.execution_root().join("lines"));
+    let directory = bundle.result("archive-resize-key");
+    let output = run(&bundle.args(&directory));
+    assert!(output.status.success(), "{output:?}");
+
+    let mut view = open(&directory, &[]);
+    checkpoint(&mut view, "inspect selected", &["▏ ✓ inspect", "q quit"]);
+    view.press(b"\r");
+    checkpoint(
+        &mut view,
+        "retained output before resize",
+        &["RETAINED OUTPUT · inspect", "discard line-000"],
+    );
+
+    let process = Path::new("/proc").join(view.pid().as_raw_pid().to_string());
+    view.resize_with_output_paused(100, 500, |view| {
+        // At this size the retained lines cannot fit in the PTY's output queue.
+        super::poll_until(
+            "the viewer starts the resize redraw",
+            || view.pending_output_bytes(),
+            |pending| *pending > 0,
+        );
+        // Deliver the second notification before the key, while the viewer is
+        // still drawing and cannot poll for either one.
+        view.signal(Signal::WINCH);
+        super::poll_until(
+            "the second resize signal is delivered",
+            || winch_pending(&process),
+            |pending| !pending,
+        );
+        view.press(b"?");
+    });
+
+    view.wait_for("help opens after the resize", |screen| {
+        screen.size() == (100, 500) && screen.contains("? — all commands")
+    });
+    view.press(b"\x1b");
+    view.wait_for("help closes on Escape", |screen| {
+        screen.contains("RETAINED OUTPUT · inspect") && !screen.contains("? — all commands")
+    });
+    view.press(b"q");
+    assert_restored(view.finish(), 0);
 }

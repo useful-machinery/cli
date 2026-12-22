@@ -18,7 +18,7 @@ Rust standard library and the crates it is built from | MIT OR Apache-2.0, with 
 musl libc | MIT | https://musl.libc.org | linked into the Linux release executables
 
 ==============================================================================
-Rust crates (263)
+Rust crates (266)
 ==============================================================================
 
 adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2
@@ -78,6 +78,7 @@ equivalent 1.0.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent
 errno 0.3.14 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno
 fancy-regex 0.18.0 | MIT | https://github.com/fancy-regex/fancy-regex
 fastrand 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/fastrand
+filedescriptor 0.8.3 | MIT | https://github.com/wezterm/wezterm
 find-msvc-tools 0.1.9 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 flate2 1.1.9 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs
 fluent-uri 0.4.1 | MIT | https://github.com/yescallop/fluent-uri-rs
@@ -233,7 +234,9 @@ syn 3.0.3 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn
 sync_wrapper 1.0.2 | Apache-2.0 | https://github.com/Actyx/sync_wrapper
 synstructure 0.13.2 | MIT | https://github.com/mystor/synstructure
 tempfile 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile
+thiserror 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror
 thiserror 2.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror
+thiserror-impl 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror
 thiserror-impl 2.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror
 time 0.3.54 | MIT OR Apache-2.0 | https://github.com/time-rs/time
 time-core 0.1.9 | MIT OR Apache-2.0 | https://github.com/time-rs/time
@@ -541,7 +544,9 @@ Applies to:
   serde_json 1.0.151 (LICENSE-MIT)
   syn 2.0.119 (LICENSE-MIT)
   syn 3.0.3 (LICENSE-MIT)
+  thiserror 1.0.69 (LICENSE-MIT)
   thiserror 2.0.19 (LICENSE-MIT)
+  thiserror-impl 1.0.69 (LICENSE-MIT)
   thiserror-impl 2.0.19 (LICENSE-MIT)
   unicode-ident 1.0.24 (LICENSE-MIT)
   zmij 1.0.23 (LICENSE-MIT)
@@ -3174,6 +3179,33 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+------------------------------------------------------------------------------
+Applies to:
+  filedescriptor 0.8.3 (LICENSE.md)
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2018 Wez Furlong
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ------------------------------------------------------------------------------
 Applies to:
@@ -9171,7 +9203,9 @@ Applies to:
   serde_urlencoded 0.7.1 (LICENSE-APACHE)
   syn 2.0.119 (LICENSE-APACHE)
   syn 3.0.3 (LICENSE-APACHE)
+  thiserror 1.0.69 (LICENSE-APACHE)
   thiserror 2.0.19 (LICENSE-APACHE)
+  thiserror-impl 1.0.69 (LICENSE-APACHE)
   thiserror-impl 2.0.19 (LICENSE-APACHE)
   unicode-ident 1.0.24 (LICENSE-APACHE)
   utf8parse 0.2.2 (LICENSE-APACHE)
