@@ -398,7 +398,8 @@ async fn pinned_real_claude_code_02_production_driver_returns_one_normalized_res
         let admitted_root = AdmittedExecutionRoot::admit(root.project()).unwrap();
         let working_directory = admitted_root.select_working_directory(None).unwrap();
         let observations = RecordingObservationSink::default();
-        let png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2xZcAAAAASUVORK5CYII=";
+        // Use a decodable PNG because Claude Code replaces an unreadable image with a text note.
+        let png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         let png = BASE64.decode(png_base64).unwrap();
         let attachment_specs: [(&str, &[u8]); 4] = [
             ("text/plain", b"native text attachment"),
