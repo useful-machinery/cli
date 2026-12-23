@@ -3293,6 +3293,7 @@ pub(super) mod exact_binary {
                             || request_line.starts_with("GET /ps/plugins/")
                             || request_line.starts_with("GET /plugins/featured")
                             || request_line.starts_with("POST /codex/analytics-events/")
+                            || request_line.starts_with("POST /api/codex/statsig/bootstrap ")
                             || request_line.starts_with("GET /api/codex/ps/mcp ")
                             || request_line.starts_with("GET /mcp ")
                             || request_line.starts_with("GET /api/codex/settings/user "),
