@@ -164,7 +164,7 @@ fn doctor_reports_the_qualified_claude_code_snapshot_without_ambient_values() {
         quote(ambient_config.path().to_str().unwrap())
     );
     let fixture = ClaudeCodeFixture::with_execution_and_capability_hook(
-        "2.1.354 (Claude Code)",
+        "2.1.356 (Claude Code)",
         COMPLETE_HELP,
         true,
         "exit 97",
@@ -192,9 +192,9 @@ fn doctor_reports_the_qualified_claude_code_snapshot_without_ambient_values() {
     let check = &report["checks"][0];
     assert_eq!(check["id"], CLAUDE_CODE_CHECK_ID);
     assert_eq!(check["status"], "pass");
-    assert_eq!(check["details"]["version"], "2.1.354");
+    assert_eq!(check["details"]["version"], "2.1.356");
     assert_eq!(check["details"]["supportedRange"], ">=2.1.234 <2.2.0");
-    assert_eq!(check["details"]["qualificationVersion"], "2.1.354");
+    assert_eq!(check["details"]["qualificationVersion"], "2.1.356");
     assert_eq!(check["details"]["profile"], "ClaudeCodeStreamJsonV1");
     assert_eq!(check["details"]["capabilities"], REQUIRED_CAPABILITIES);
     assert_eq!(
@@ -471,7 +471,7 @@ fn doctor_reports_each_claude_code_installation_failure_without_fallback() {
         assert_eq!(report_code(&output), expected_code, "{version}");
         let details = &report(&output)["checks"][0]["details"];
         assert_eq!(details["supportedRange"], ">=2.1.234 <2.2.0");
-        assert_eq!(details["qualificationVersion"], "2.1.354");
+        assert_eq!(details["qualificationVersion"], "2.1.356");
         if expected_code == "unsupported_claude_code_version" {
             assert_eq!(
                 details["version"],
@@ -501,8 +501,8 @@ fn doctor_admits_supported_and_untested_claude_code_versions() {
     for (version, qualification) in [
         ("2.1.234", "supported_range"),
         ("2.1.303", "supported_range"),
-        ("2.1.354", "supported_range"),
-        ("2.1.355", "untested"),
+        ("2.1.356", "supported_range"),
+        ("2.1.357", "untested"),
         ("2.2.0", "untested"),
         ("3.0.0", "untested"),
     ] {
@@ -525,7 +525,7 @@ fn doctor_admits_supported_and_untested_claude_code_versions() {
             "{version}"
         );
         assert_eq!(check["details"]["version"], version);
-        assert_eq!(check["details"]["qualificationVersion"], "2.1.354");
+        assert_eq!(check["details"]["qualificationVersion"], "2.1.356");
         assert_eq!(check["details"]["supportedRange"], ">=2.1.234 <2.2.0");
         assert_eq!(fixture.recorded_probes(), CLOSED_PROBES, "{version}");
 
