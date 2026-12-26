@@ -107,8 +107,8 @@ only so an environment-based launcher can resolve its interpreter; they never us
 select another harness candidate.
 
 Pi maps canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`,
-`1.3.0`, `1.6.1`, `1.7.0`, `1.8.0`, `1.10.0`, or `1.11.0` into `ValidatedPiInstallation`.
-The repository separately qualifies exact release `1.11.0`.
+`1.3.0`, `1.6.1`, `1.7.0`, `1.8.0`, `1.10.0`, `1.11.0`, or `1.12.0` into
+`ValidatedPiInstallation`. The repository separately qualifies exact release `1.12.0`.
 Claude Code maps canonical stable versions in
 `>=2.1.234 <2.2.0` into `ValidatedClaudeCodeInstallation`; the repository separately
 qualifies exact release `2.1.358`. Codex maps stable `>=0.147.0 <0.181.0`

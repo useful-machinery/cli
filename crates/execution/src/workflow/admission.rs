@@ -3828,8 +3828,8 @@ mod untested_advisory_tests {
             )))
             .with_pi_installation(ValidatedPiInstallation::fixture_with_version(
                 PathBuf::from("/bin/pi"),
-                (1, 12, 0),
-                "1.12.0",
+                (1, 13, 0),
+                "1.13.0",
             ));
         let advisories = untested.untested_harness_advisories();
         let named = advisories
@@ -3844,7 +3844,7 @@ mod untested_advisory_tests {
             .collect::<Vec<_>>();
         assert_eq!(
             named,
-            [("Pi", "1.12.0", "1.11.0"), ("Codex", "0.181.0", "0.180.0")]
+            [("Pi", "1.13.0", "1.12.0"), ("Codex", "0.181.0", "0.180.0")]
         );
     }
 }

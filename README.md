@@ -2284,11 +2284,11 @@ Runner startup selects `pi`, `claude`, and `codex` independently from its inheri
 operator-controlled `PATH`. Useful Machinery installs none of them. Each successful installation
 is validated once and retained as an immutable executable, exact-version, profile, and
 capability snapshot for the process lifetime: Pi admits `>=0.84.2 <0.88.0` or exactly
-`0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, `1.7.0`, `1.8.0`, `1.10.0`, or `1.11.0`, Claude
-Code admits `>=2.1.234 <2.2.0`, and Codex admits capability-compatible stable
+`0.99.1`, `1.2.0`, `1.3.0`, `1.6.1`, `1.7.0`, `1.8.0`, `1.10.0`, `1.11.0`, or `1.12.0`,
+Claude Code admits `>=2.1.234 <2.2.0`, and Codex admits capability-compatible stable
 `>=0.147.0 <0.181.0` with exact repository qualification anchor `0.180.0`. Each also
 keeps, as an untested compatible harness, a capability-compatible stable release newer
-than its qualification release (Pi `1.11.0`, Claude Code `2.1.358`, Codex `0.180.0`), and
+than its qualification release (Pi `1.12.0`, Claude Code `2.1.358`, Codex `0.180.0`), and
 Runner Serve records one `runner.harness_untested` telemetry event per untested
 installation on its stderr telemetry stream at startup, before its first connection
 attempt. Admission and invocation never repeat a lookup or probe. A missing
@@ -2557,8 +2557,8 @@ the captured inherited `PATH`, fresh temporary Pi state and working-directory pa
 the required isolation controls. Retaining `PATH` lets an environment-based launcher
 resolve its interpreter without allowing another `pi` selection. It admits
 canonical stable versions in `>=0.84.2 <0.88.0` or exactly `0.99.1`, `1.2.0`, `1.3.0`,
-`1.6.1`, `1.7.0`, `1.8.0`, `1.10.0`, or `1.11.0`;
-the repository qualifies exact Pi 1.11.0, and any stable release above 1.3.0 outside the qualified range is
+`1.6.1`, `1.7.0`, `1.8.0`, `1.10.0`, `1.11.0`, or `1.12.0`;
+the repository qualifies exact Pi 1.12.0, and any stable release above 1.3.0 outside the qualified range is
 admitted as untested when its capabilities pass. The capability probe accepts both the 0.84.2
 `pi [options] [@files...] [messages...]` usage line and the 0.84.3+
 `pi [options] [--] [@files...] [messages...]` line, while still requiring the JSON
@@ -3072,7 +3072,7 @@ executable candidate in inherited `PATH` and pins its canonical absolute path, e
 observed version, profile, and capabilities for the run. Each harness admits a
 canonical stable release in its qualified range, `>=2.1.234 <2.2.0` for Claude Code, and
 also admits, as untested, any capability-compatible stable release newer than its
-qualification release (Pi 1.11.0, Claude Code 2.1.358, Codex 0.180.0); Claude Code's
+qualification release (Pi 1.12.0, Claude Code 2.1.358, Codex 0.180.0); Claude Code's
 first initialization frame must report the pinned observed version exactly. After
 admission succeeds and before any step runs, the command writes one stderr advisory line
 per selected untested harness naming the harness, the installed version, and the
